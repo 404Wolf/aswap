@@ -14,6 +14,7 @@
   - F4: "exhausted" means every usable account (not reserved or signed out) has no usable quota now. Ranking uses the boundary that brings quota back.
   - F5: a redeemed reset wakes waiting sessions at once and releases a hold on that account.
   - F6: Codex's `ordinaryUsageAllowed` is honoured: null or false never counts as recovery.
+  - Review rounds: weekly-only by default (a 5-hour-only or denied-with-weekly-room pool never spends; `reset-session-windows on` opts in); the journal rebuilds every ended request, the money halt and a retry even with a lost or missing snapshot; `reset retry` reconciles a lost reply without sending, and resends only under the new-spend checks; waiting sessions wake on a fresh post-reset reading (`recovered`); `reset retry|dismiss` are Codex-only.
   - End-to-end tests against a fake app-server; no real reset is ever used.
 
 ## 0.2.2-preview.agy.10 (2026-11-23)
