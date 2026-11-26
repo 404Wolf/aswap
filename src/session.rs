@@ -314,6 +314,33 @@ const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(60);
 // counts are unchanged: a process can replace an fd without changing its count.
 const FD_CHECK: Duration = Duration::from_secs(20);
 
+/// The model a Codex session last ran with: its rollout's newest
+/// `turn_context` model (written per turn; it follows an in-session /model),
+/// else its `session_meta` model. None when the rollout is missing,
+/// unreadable or names none. Only the last 256 KiB are read.
+pub(crate) fn rollout_model(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(std::io::SeekFrom::Start(len.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let text = String::from_utf8_lossy(&tail);
+    let model_of = |kind: &str| {
+        text.lines().rev().find_map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).ok()?;
+            if v.get("type")?.as_str()? != kind {
+                return None;
+            }
+            v.pointer("/payload/model")?
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    model_of("turn_context").or_else(|| model_of("session_meta"))
+}
 #[cfg(test)]
 thread_local! {
     static TRANSCRIPT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -648,6 +675,10 @@ impl Tracker {
         })();
     }
     /// The cached path, if the conversation and its transcript are known.
+    /// The Codex rollout this session's own CLI writes, once identified.
+    pub(crate) fn rollout(&self) -> Option<&Path> {
+        self.rollout_writer.as_ref().map(|(_, path)| path.as_path())
+    }
     pub(crate) fn transcript(&self) -> Option<PathBuf> {
         self.transcript.clone()
     }

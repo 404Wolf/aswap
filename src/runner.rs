@@ -484,6 +484,14 @@ pub fn run(
                         rejected_as = Some(limit);
                     }
                     view.sync(store, &account)?;
+                    // At a switch only: resume the model the session last ran.
+                    models.follow(
+                        tracker
+                            .as_ref()
+                            .and_then(|t| t.rollout())
+                            .and_then(crate::session::rollout_model),
+                        auto_args.as_mut().map(|a| &mut a.sticky),
+                    );
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
                     let entries = models.filter(store, &account.label, entries);
@@ -683,6 +691,14 @@ pub fn run(
             }
             if target.is_none() {
                 let decided = (|| -> Result<Option<Account>> {
+                    // At a switch only: resume the model the session last ran.
+                    models.follow(
+                        tracker
+                            .as_ref()
+                            .and_then(|t| t.rollout())
+                            .and_then(crate::session::rollout_model),
+                        auto_args.as_mut().map(|a| &mut a.sticky),
+                    );
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
                     let entries = models.filter(store, &account.label, entries);
@@ -743,6 +759,14 @@ pub fn run(
                             usage::mark_limited(store, &account)?;
                             rejected_as = Some(true);
                         }
+                        // At a switch only: resume the model the session last ran.
+                        models.follow(
+                            tracker
+                                .as_ref()
+                                .and_then(|t| t.rollout())
+                                .and_then(crate::session::rollout_model),
+                            auto_args.as_mut().map(|a| &mut a.sticky),
+                        );
                         let (entries, settings) = observations(store, provider)?;
                         wake.schedule(&entries, rejected.next_lapse(now()), now());
                         let entries = models.filter(store, &account.label, entries);

@@ -221,6 +221,45 @@ impl Gate {
         self.required = Some(model_name(&model)?);
         Ok(())
     }
+    /// At a switch, follow the model the session itself last ran with
+    /// (`model`, its rollout's newest turn_context), so the resume runs the
+    /// session's effective model. Precedence: that model, then the launch's
+    /// --model, then the model resolved from config at launch; the target
+    /// account's own config never decides. None (no rollout, unreadable, or
+    /// naming no model) keeps the launch model. `sticky` is the restart's
+    /// sticky arguments: its model flags are replaced by `--model <model>`.
+    pub fn follow(&mut self, model: Option<String>, sticky: Option<&mut Vec<String>>) {
+        let Some(model) = model.and_then(|m| model_name(&m).ok()) else {
+            return;
+        };
+        if self.required.is_none() || self.required.as_deref() == Some(model.as_str()) {
+            // Not a Codex auto session, or nothing changed.
+            return;
+        }
+        self.required = Some(model.clone());
+        // Support was checked, and rejections made, for the old model.
+        self.checked.clear();
+        self.rejected.clear();
+        if let Some(sticky) = sticky {
+            let mut kept = Vec::with_capacity(sticky.len() + 2);
+            let mut i = 0;
+            while i < sticky.len() {
+                let arg = &sticky[i];
+                if arg == "-m" || arg == "--model" {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with("--model=") || (arg.starts_with("-m") && arg.len() > 2) {
+                    i += 1;
+                    continue;
+                }
+                kept.push(arg.clone());
+                i += 1;
+            }
+            kept.extend(["--model".into(), model]);
+            *sticky = kept;
+        }
+    }
     pub fn reject(&mut self, account: &Account) {
         self.rejected.insert(account.label.clone());
     }
@@ -369,5 +408,59 @@ mod tests {
         assert!(model_name("synthetic-sol").is_ok());
         assert!(model_name("synthetic\nsecret").is_err());
         assert!(model_name("\u{1b}[31m").is_err());
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    fn gate(required: &str) -> Gate {
+        Gate {
+            required: Some(required.into()),
+            ..Gate::default()
+        }
+    }
+    #[test]
+    fn the_sessions_own_model_replaces_every_model_flag_and_keeps_the_rest() {
+        for flags in [
+            vec!["--model", "x"],
+            vec!["-m", "x"],
+            vec!["--model=x"],
+            vec!["-mx"],
+            vec![],
+        ] {
+            let mut sticky: Vec<String> = ["-c", "service_tier=\"ultrafast\""]
+                .into_iter()
+                .chain(flags.clone())
+                .chain(["--search"])
+                .map(str::to_owned)
+                .collect();
+            let mut g = gate("x");
+            g.follow(Some("y".into()), Some(&mut sticky));
+            assert_eq!(g.required.as_deref(), Some("y"));
+            assert_eq!(
+                sticky,
+                [
+                    "-c",
+                    "service_tier=\"ultrafast\"",
+                    "--search",
+                    "--model",
+                    "y"
+                ],
+                "{flags:?}"
+            );
+        }
+    }
+    #[test]
+    fn no_session_model_keeps_the_launch_model() {
+        let mut sticky: Vec<String> = vec!["--model".into(), "x".into()];
+        let mut g = gate("x");
+        g.follow(None, Some(&mut sticky));
+        assert_eq!(g.required.as_deref(), Some("x"));
+        assert_eq!(sticky, ["--model", "x"]);
+        // Not a Codex auto session: nothing to follow.
+        let mut none = Gate::default();
+        none.follow(Some("y".into()), None);
+        assert_eq!(none.required, None);
     }
 }

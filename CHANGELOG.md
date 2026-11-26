@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A Codex session switched to another account keeps the model it was running.** On an automatic switch, the resume now passes the model the session itself last ran: the newest `turn_context` model in its own rollout, which follows an in-session `/model`. That wins over the launch's `--model` and over the model resolved from config at launch; the target account's own config never decides. With no readable model in the rollout, the launch model is kept. Healthy sessions are untouched: this only acts at a switch. Before, a session started without `--model` could resume on the model of whatever the next account's config named, and an in-session `/model` change was lost on a switch.
+
 ## 0.2.2-preview.agy.10 (2026-11-23)
 
 agy.9 with its review's changes (t4j5; t2kg). Not a release.
