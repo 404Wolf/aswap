@@ -757,61 +757,33 @@ impl Store {
             || !matches!(legacy_marker(&self.root), Ok(false))
     }
 
+    /// The provider's own home: for agy the user's `~/.gemini`, whose
+    /// conversations, config, plugins and skills plain `agy` shares, even
+    /// with a separate account store (as Claude and Codex share theirs).
     pub fn provider_home(&self, provider: Provider) -> Result<PathBuf> {
         self.check_provider(provider)?;
-        if let Some(root) = self.agy_private_root() {
-            let home = root.join("home/.gemini");
-            no_links(&home)?;
-            Ok(home)
-        } else {
-            provider.current_home()
-        }
+        provider.current_home()
     }
 
-    /// Set agy's inherited directories while keeping XDG_CONFIG_HOME on
-    /// the per-launch view selected by Provider::command.
-    pub fn apply_agy_environment(&self, command: &mut Command) -> Result<()> {
-        if let Some(root) = self.agy_private_root() {
-            // Reuse the data home installed by the standalone wrapper when
-            // its parent is private. A custom store may have a shared parent.
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: geteuid takes no arguments.
-            let uid = unsafe { libc::geteuid() };
-            let data = self.root.parent().filter(|p| {
-                self.root.file_name().is_some_and(|name| name == "aswap")
-                    && fs::metadata(p).is_ok_and(|m| m.uid() == uid && m.mode() & 0o7777 == 0o700)
-            });
-            let data = match data {
-                Some(path) => path.to_owned(),
-                None => {
-                    let path = root.join("data");
-                    private_dir(&path)?;
-                    path
-                }
-            };
-            // XDG_RUNTIME_DIR stays the session's own: it holds the sockets
-            // of the user's session services, such as herdr-core's, which
-            // `hc` inside agy finds there. A private one hid them, and a
-            // tool could start a second, empty service in it.
-            for (key, path) in [
-                ("HOME", root.join("home")),
-                ("XDG_CACHE_HOME", root.join("cache")),
-                ("XDG_STATE_HOME", root.join("state")),
-            ] {
-                private_dir(&path)?;
-                command.env(key, path);
-            }
-            command.env("XDG_DATA_HOME", data);
-        }
-        Ok(())
+    /// Where a separate agy store kept its conversations before they moved
+    /// to the provider home: `<private_root>/home/.gemini`, if it is
+    /// another directory. Its conversations are copied over when resumed.
+    pub fn agy_legacy_home(&self) -> Option<PathBuf> {
+        let home = self.agy_private_root()?.join("home/.gemini");
+        let current = Provider::Agy.current_home().ok()?;
+        let same = |a: &Path, b: &Path| {
+            a.canonicalize()
+                .ok()
+                .is_some_and(|a| b.canonicalize().ok() == Some(a))
+        };
+        (home.is_dir() && !same(&home, &current)).then_some(home)
     }
 
     pub fn command(&self, provider: Provider, profile: &Path) -> Result<Command> {
         self.check_provider(provider)?;
-        let mut command = provider.command_with_bin(profile, self.agy_program());
+        let command = provider.command_with_bin(profile, self.agy_program());
         if provider == Provider::Agy {
             crate::agy::check_view_settings(profile)?;
-            self.apply_agy_environment(&mut command)?;
         }
         Ok(command)
     }

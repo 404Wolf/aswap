@@ -806,17 +806,7 @@ impl View {
         if !agy {
             names.insert("history.jsonl".into());
         } else {
-            let config_home = if let Some(root) = store.agy_private_root() {
-                let path = root.join("config");
-                crate::store::no_links(&path)?;
-                path
-            } else {
-                std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .map_or_else(|| provider::home().map(|h| h.join(".config")), Ok)?
-            };
-            crate::agy::prepare_view(&path, &home, &config_home)?;
+            crate::agy::prepare_view(&path, &home)?;
             crate::agy::sweep_finished_views(&store.root.join("runtimes").join("agy"));
         }
         drop(lock);

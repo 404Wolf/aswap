@@ -89,10 +89,10 @@ impl Provider {
         // launch is already supervised so it executes the native CLI directly.
         cmd.env(self.bin_var(), &bin);
         if self == Self::Agy {
-            // The view is agy's whole root; its plugin secrets live in the
-            // view too, and without a session bus the login stays a file.
+            // The view is agy's whole root, and without a session bus the
+            // login stays the view's own file. Everything else (HOME, the
+            // XDG directories, the runtime directory) is the user's.
             cmd.arg(format!("--gemini_dir={}", profile.display()));
-            cmd.env("XDG_CONFIG_HOME", profile.join(crate::agy::CONFIG));
             cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             for key in crate::agy::SCRUBBED {
                 cmd.env_remove(key);

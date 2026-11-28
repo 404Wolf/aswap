@@ -62,12 +62,13 @@ if '--settings' in args:
     override=pathlib.Path(args[args.index('--settings')+1])
     assert override.name.startswith('aswap-agy-settings-')
     assert json.loads(override.read_text())=={'useG1Credits':False,'modelProvider':''}
+# agy and the tools it runs see the user's own home and config (gh here,
+# and agy's plugin secrets, as plain agy does); only the login is the view's.
 config=pathlib.Path(os.environ['XDG_CONFIG_HOME'])
-assert config==root/'.config'
-# Tools agy runs see the user's config (gh here), but agy's own secrets
-# are the view's.
+assert config==control/'config', config
+assert pathlib.Path(os.environ['HOME'])==control/'home'
 assert (config/'gh'/'hosts.yml').read_text()=='synthetic: gh\n'
-assert not (config/'antigravity'/'plugin-secrets.json').exists()
+assert (config/'antigravity'/'plugin-secrets.json').exists()
 assert (root/'antigravity-cli'/'jetski_state.pbtxt').is_file() and not (root/'antigravity-cli'/'jetski_state.pbtxt').is_symlink()
 assert os.environ['AGY_CLI_DISABLE_AUTO_UPDATE']=='true'
 app=root/'antigravity-cli'

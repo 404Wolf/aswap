@@ -257,7 +257,7 @@ fn the_legacy_fence_survives_missing_and_alternate_config() {
 }
 
 #[test]
-fn persistent_config_reuses_the_existing_private_view_and_child_environment() {
+fn a_separate_store_runs_agy_in_the_users_own_home_and_environment() {
     let t = Sandbox::new();
     let agy_store = t.path("agy-data/aswap");
     let private_root = t.path(".local/state/agy-private");
@@ -280,10 +280,7 @@ fn persistent_config_reuses_the_existing_private_view_and_child_environment() {
         ".local/state/agy-private/home/.gemini/antigravity-cli/settings.json",
         "{}",
     );
-    t.write(
-        ".local/state/agy-private/config/synthetic",
-        "private config",
-    );
+    t.write("config/synthetic", "user config");
     let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("sh"))
         .find(|path| path.is_file())
@@ -294,16 +291,17 @@ fn persistent_config_reuses_the_existing_private_view_and_child_environment() {
             r#"#!{}
 set -eu
 view=${{1#--gemini_dir=}}
-test "$HOME" = "$TEST_PRIVATE/home"
-test "$XDG_DATA_HOME" = "$TEST_AGY_DATA"
-test "$XDG_CONFIG_HOME" = "$view/.config"
-test "$XDG_STATE_HOME" = "$TEST_PRIVATE/state"
+test "$HOME" = "$TEST_HOME"
+test "$XDG_DATA_HOME" = "$TEST_HOME/data"
+test "$XDG_CONFIG_HOME" = "$TEST_HOME/config"
+test "$XDG_STATE_HOME" = "$TEST_HOME/state"
 test "$XDG_RUNTIME_DIR" = "$TEST_RUNTIME"
-test "$XDG_CACHE_HOME" = "$TEST_PRIVATE/cache"
+test "$XDG_CACHE_HOME" = "$TEST_HOME/cache"
 test -z "${{DBUS_SESSION_BUS_ADDRESS+x}}"
 test -f "$view/antigravity-cli/antigravity-oauth-token"
 test "$(readlink "$view/antigravity-cli/brain")" = "$HOME/.gemini/antigravity-cli/brain"
-test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'private config'
+test "$(readlink "$view/config")" = "$HOME/.gemini/config"
+test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'user config'
 "#,
             shell.display()
         ),
@@ -315,8 +313,9 @@ test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'private config'
         .command(native, &["run", "agy"])
         .env("ASWAP_AGY_BIN", t.path("invalid-wrapper"))
         .env("DBUS_SESSION_BUS_ADDRESS", "synthetic")
-        .env("TEST_PRIVATE", &private_root)
-        .env("TEST_AGY_DATA", t.path("agy-data"))
+        .env("TEST_HOME", t.path("data").parent().unwrap())
+        .env("XDG_STATE_HOME", t.path("state"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .env("XDG_RUNTIME_DIR", t.path("session-runtime"))
         .env("TEST_RUNTIME", t.path("session-runtime"))
         .output()
@@ -326,11 +325,17 @@ test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'private config'
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    // The user's own login is never touched; conversations are shared there.
     assert_eq!(
         fs::read_to_string(t.path(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap(),
         "unmanaged sentinel"
     );
-    assert!(!t.path(".gemini/antigravity-cli/brain").exists());
+    assert!(t.path(".gemini/antigravity-cli/brain").is_dir());
+    assert!(
+        !private_root
+            .join("home/.gemini/antigravity-cli/brain")
+            .exists()
+    );
     assert_eq!(
         providers(&checked(
             t.command(native, &["list", "--json"]).output().unwrap()
@@ -340,7 +345,7 @@ test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'private config'
 }
 
 #[test]
-fn a_conversation_plain_agy_started_resumes_in_the_separate_store() {
+fn a_conversation_the_private_home_kept_resumes_from_the_shared_one() {
     let t = Sandbox::new();
     let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
     t.write(
@@ -355,12 +360,8 @@ fn a_conversation_plain_agy_started_resumes_in_the_separate_store() {
     std::os::unix::fs::symlink(t.path("managed.toml"), t.path("config/aswap/config.toml")).unwrap();
     fs::set_permissions(t.path("agy-data"), fs::Permissions::from_mode(0o700)).unwrap();
     t.write(
-        &format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"),
+        &format!(".local/state/agy-private/home/.gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"),
         "{}\n",
-    );
-    t.write(
-        ".local/state/agy-private/home/.gemini/antigravity-cli/settings.json",
-        "{}",
     );
     let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("sh"))
@@ -390,7 +391,7 @@ test "$(cat "$view/antigravity-cli/brain/{id}/.system_generated/logs/transcript.
         stderr.contains(&format!("copied agy conversation {id}")),
         "{stderr}"
     );
-    // The copy is the store's; the original stays where it was.
+    // The copy is in the shared ~/.gemini; the original stays where it was.
     assert!(
         t.path(&format!(
             ".local/state/agy-private/home/.gemini/antigravity-cli/brain/{id}"

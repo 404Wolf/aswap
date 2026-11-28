@@ -307,9 +307,8 @@ fn ensure_dir(path: &Path) -> Result<()> {
 /// Lay out a launch view at `view` for the user's `home` (`~/.gemini`).
 /// The login, settings and first-run state are the view's own; everything
 /// else agy shares across accounts is linked from `home`, created there
-/// first if missing. `config_home` is the user's real `XDG_CONFIG_HOME`: the
-/// view's own one links all of it except agy's plugin secrets.
-pub fn prepare_view(view: &Path, home: &Path, config_home: &Path) -> Result<()> {
+/// first if missing.
+pub fn prepare_view(view: &Path, home: &Path) -> Result<()> {
     use std::os::unix::fs::symlink;
     ensure_dir(&home.join(APP))?;
     ensure_dir(&home.join("config"))?;
@@ -344,31 +343,6 @@ pub fn prepare_view(view: &Path, home: &Path, config_home: &Path) -> Result<()> 
     if summaries.is_file() {
         // The picker's index; a stale or missing one costs only the picker.
         let _ = crate::shared::sqlite_snapshot(&summaries, &app.join(SUMMARIES));
-    }
-    config_shim(&view.join(CONFIG), config_home)
-}
-
-/// The view's `XDG_CONFIG_HOME`, as agy and every tool it runs see it.
-pub const CONFIG: &str = ".config";
-/// agy's own entry there: plugin and MCP sign-in secrets, per account.
-const CONFIG_OWN: &str = "antigravity";
-
-/// `shim` links every entry of the user's `config_home` (gh, git, herdr,
-/// ...) except agy's own, which is the view's. Entries the user adds to
-/// `config_home` later appear in the next run's view.
-fn config_shim(shim: &Path, config_home: &Path) -> Result<()> {
-    use std::os::unix::fs::symlink;
-    store::private_dir(shim)?;
-    store::private_dir(&shim.join(CONFIG_OWN))?;
-    let Ok(entries) = std::fs::read_dir(config_home) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == CONFIG_OWN {
-            continue;
-        }
-        symlink(entry.path(), shim.join(&name)).safe("cannot link the user's config")?;
     }
     Ok(())
 }
@@ -594,8 +568,8 @@ fn conversation_id(id: &str) -> bool {
         })
 }
 
-/// Bring a conversation that agy started outside aswap (under `native`,
-/// the user's own `~/.gemini`) into `home`, the store's provider home, so
+/// Bring a conversation kept under `native` (the private home an earlier
+/// separate store used) into `home`, the provider home (`~/.gemini`), so
 /// `aswap run agy -- --conversation <id>` resumes it. Only a conversation
 /// `home` lacks is copied: its database (through SQLite, so a write in
 /// progress can't tear it), its annotations and its brain directory, each

@@ -70,12 +70,15 @@ pub fn run(
     if provider == Provider::Agy
         && let Some(id) = crate::agy::conversation_arg(args)
     {
-        // A conversation a plain `agy` started resumes here too.
-        let native = provider.current_home()?;
-        if crate::agy::import_conversation(&native, &store.provider_home(provider)?, id)? {
+        // A conversation an older aswap kept in its private home resumes
+        // from the shared one.
+        if let Some(legacy) = store.agy_legacy_home()
+            && crate::agy::import_conversation(&legacy, &store.provider_home(provider)?, id)?
+        {
             eprintln!(
-                "aswap: copied agy conversation {id} from {} into this store",
-                native.display()
+                "aswap: copied agy conversation {id} from {} into {}",
+                legacy.display(),
+                store.provider_home(provider)?.display()
             );
         }
     }

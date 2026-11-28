@@ -120,7 +120,8 @@ After signing in, use `aswap add agy <label>` and
 Set the absolute paths in `$XDG_CONFIG_HOME/aswap/config.toml` (normally
 `~/.config/aswap/config.toml`). Point `root` at the existing Agy account
 store itself and `private_root` at the existing private state directory.
-Pin the native Agy executable with `program` when PATH contains a wrapper.
+Pin the native Agy executable with `program` only when a PATH wrapper
+doesn't hand aswap its real binary through `ASWAP_AGY_BIN`.
 
 ```toml
 [stores.agy]
@@ -130,15 +131,16 @@ program = "/opt/antigravity/bin/agy"
 ```
 
 `private_root` defaults to `~/.local/state/agy-private`.
-`aswap run agy -- --conversation <id>` copies a conversation that plain
-`agy` started in `~/.gemini` into the separate store the first time, so it
-resumes there; the original is left as it was. One still open in an agy
-outside aswap is refused.
 `ASWAP_AGY_HOME` and `ASWAP_AGY_PRIVATE_ROOT` override the two paths.
 Use the same configuration for interactive launches, Herdr revival, and
-noninteractive services that need Agy. Existing Agy credentials and
-conversation data stay in place. Capture new logins from the private
-`home/.gemini` under `private_root`.
+noninteractive services that need Agy. Only the accounts live in the
+separate store. agy runs in your own home and environment, with the
+conversations, config, plugins and skills of your `~/.gemini`, as plain
+`agy` does. `aswap add agy` captures the login from `~/.gemini`. Earlier
+versions kept conversations in `home/.gemini` under `private_root`. The first
+`aswap run agy -- --conversation <id>` for one of those copies it into
+`~/.gemini` and leaves the original in place. A conversation still open in
+an agy that uses the old location is refused.
 
 Before starting a candidate binary on a shared Claude/Codex root, use that
 binary with the separate Agy configuration and run `aswap list claude --json`.
@@ -159,27 +161,23 @@ configuration keep the standalone behavior.
   or a Cloud project login is refused: those are billed. A launch also
   refuses settings with `useG1Credits` on (paid credits once quota runs
   out).
-- **Isolated per account.** Each run gets its own `--gemini_dir`, its own
-  `XDG_CONFIG_HOME` and no D-Bus session bus, so the login is that
+- **Isolated per account: the login only.** Each run gets its own
+  `--gemini_dir` and no D-Bus session bus, so the login is that
   directory's file, never the shared keyring.
 - **What's shared.** Conversations (`brain/`, `conversations/`,
   `presence/`, `cache/`, `history.jsonl`) and `config/` (plugins, hooks,
-  MCP servers, skills) are linked from the configured provider home.
-- **Tools agy runs** see the provider's config (the private `config/` with
-  a separate Agy store, or your XDG config in standalone mode) through the
-  view's own config directory, except `antigravity/` (agy's per-account
-  plugin secrets). They don't see a D-Bus session bus, so a tool that keeps
-  its secrets in the Secret Service (libsecret) can't reach them from inside
-  agy. That is the price of agy's login staying a per-account file.
+  MCP servers, skills) are linked from `~/.gemini`.
+- **Tools agy runs** see your own `HOME`, XDG directories and runtime
+  directory (gh, git, `hc`, ...), and agy's plugin secrets in
+  `$XDG_CONFIG_HOME/antigravity` are shared by all accounts, as with plain
+  agy. They don't see a D-Bus session bus, so a tool that keeps its secrets
+  in the Secret Service (libsecret) can't reach them from inside agy. That
+  is the price of agy's login staying a per-account file.
 - **Refused options.** `--gemini_dir` and `--app_data_dir` would leave the
   view. Saved and session settings must leave credits off and use the
   personal sign-in. Pass `--settings` as inline JSON or a regular JSON
   file, which aswap checks and copies privately for the run.
   Flags a wrapper on PATH adds are not seen by aswap.
-- **New config entries.** The view's config directory links the provider's
-  config entries when the run starts. A new top-level entry that a tool
-  inside agy creates, or one it replaces by rename, lands in the view and is
-  gone after the run.
 - **Refreshing.** agy refreshes its own login; aswap never contacts
   Google's token endpoint. A view's newer login is written back to its
   profile, and the view's copy is removed when the run ends.
