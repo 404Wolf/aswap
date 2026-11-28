@@ -44,8 +44,53 @@ fn agy_display_keeps_bucket_ids_and_explains_expired_access() {
         );
         assert!(rendered.contains("gemini-5h"));
         assert!(rendered.contains("3p-weekly"));
-        assert!(rendered.contains("run this Agy account to renew access"));
+        assert!(rendered.contains("Agy access token expired"));
+        assert!(rendered.contains("aswap remove agy synthetic && aswap add agy synthetic"));
         assert!(rendered.contains("last known quota"));
+    }
+}
+
+/// An idle account's access token ages out hourly; its refresh token still
+/// works, so the row must not call it expired or ask for remove/add.
+#[test]
+fn agy_display_calls_aged_out_access_stale_without_readd() {
+    let c = Cached {
+        error: Some("agy-usage-access-stale".into()),
+        fetched_at: 1000,
+        usage: aswap::usage::Usage {
+            windows: vec![aswap::usage::Window {
+                name: "gemini-5h".into(),
+                used_percent: 50.0,
+                duration_minutes: Some(300),
+                resets_at: Some(2000),
+                codex_slot: None,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(c.diagnostic().unwrap()["class"], "agy-usage-access-stale");
+    for compact in [false, true] {
+        let rendered = display::render(
+            &[Row {
+                provider: "agy",
+                label: "synthetic",
+                active: false,
+                reserved: false,
+                identity: &identity::Identity::default(),
+                duplicates: &[],
+                cached: &c,
+            }],
+            compact,
+            100,
+            false,
+            1000 + 21 * 3600,
+        );
+        assert!(rendered.contains("renews when this account next runs"), "{rendered}");
+        assert!(!rendered.contains("expired"), "{rendered}");
+        assert!(!rendered.contains("aswap remove"), "{rendered}");
+        assert!(!rendered.contains("aswap add"), "{rendered}");
+        assert!(rendered.contains("last known quota"), "{rendered}");
     }
 }
 

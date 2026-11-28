@@ -686,6 +686,29 @@ mod tests {
             panic!("expired access must not start the CLI")
         })
         .unwrap_err();
+        assert_eq!(error.kind, "agy-usage-access-stale");
+    }
+
+    /// An access token that aged out while no session ran is stale, not
+    /// expired: agy renews it from the refresh token on the account's next
+    /// run. Only a login without a refresh token is really expired.
+    #[test]
+    fn aged_out_access_is_stale_while_a_refresh_token_remains() {
+        let profile = tempfile::tempdir().unwrap();
+        let login_path = profile.path().join(AUTH_FILE);
+        let mut login = login("one@example.com", "2026-11-27T04:59:56Z");
+        store::json_write(&login_path, &login).unwrap();
+        let later = expires_at(&login).unwrap() + 21 * 3600;
+        let never = |_: &Path| -> Command { panic!("stale access must not start the CLI") };
+        let error = quota_response_with(profile.path(), later, never).unwrap_err();
+        assert_eq!(error.kind, "agy-usage-access-stale");
+        login["token"]["refresh_token"] = "".into();
+        store::json_write(&login_path, &login).unwrap();
+        let error = quota_response_with(profile.path(), later, never).unwrap_err();
+        assert_eq!(error.kind, "agy-usage-access-expired");
+        login["token"].as_object_mut().unwrap().remove("refresh_token");
+        store::json_write(&login_path, &login).unwrap();
+        let error = quota_response_with(profile.path(), later, never).unwrap_err();
         assert_eq!(error.kind, "agy-usage-access-expired");
     }
 
