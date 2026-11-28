@@ -506,9 +506,17 @@ pub(crate) fn check_view_settings(view: &Path) -> Result<()> {
 }
 
 /// agy's quota notices, as normalize() leaves them (lowercase, trimmed).
+/// Antigravity CLI 1.5 draws its personal-plan limit as a warning row,
+/// "⚠ Individual quota reached. Please upgrade your subscription ...
+/// Resets in 3h48m45s.", followed by an "Error ID: ..." row; only that
+/// marked form counts, so prose quoting the sentence never does.
 pub fn limit_notice(line: &str) -> bool {
-    line.strip_prefix("model ")
-        .is_some_and(|rest| rest.contains(" is out of quota until "))
+    line.strip_prefix('\u{26a0}')
+        .map(|rest| rest.trim_start_matches('\u{fe0f}').trim_start())
+        .is_some_and(|rest| rest.starts_with("individual quota reached"))
+        || line
+            .strip_prefix("model ")
+            .is_some_and(|rest| rest.contains(" is out of quota until "))
         || line == "quota exhausted"
         || line.starts_with("quota exhausted.")
         || line.starts_with("quota exhausted ·")
@@ -516,6 +524,39 @@ pub fn limit_notice(line: &str) -> bool {
         || line
             .strip_prefix("error:")
             .is_some_and(|rest| rest.contains("resource_exhausted"))
+}
+
+/// The id on the "Error ID: <id>" row agy draws under an error notice (as
+/// normalize() leaves it). A conversation agy resumes redraws its earlier
+/// errors with their original ids.
+pub fn error_id(line: &str) -> Option<&str> {
+    let id = line.strip_prefix("error id:")?.trim();
+    (!id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        .then_some(id)
+}
+
+/// Whether agy moved on since an early quota notice made at `since`: a
+/// model step or user input in the transcript after it. System messages
+/// and failed steps don't count, so an error agy logs there isn't progress.
+pub fn worked_since(transcript: &Path, since: std::time::SystemTime) -> bool {
+    let Ok(text) = std::fs::read_to_string(transcript) else {
+        return false;
+    };
+    let since: chrono::DateTime<chrono::Utc> = since.into();
+    text.lines().rev().any(|line| {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let kind = entry.get("type").and_then(Value::as_str);
+        let status = entry.get("status").and_then(Value::as_str);
+        let at = entry
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        matches!(kind, Some("PLANNER_RESPONSE" | "GENERIC" | "USER_INPUT"))
+            && !matches!(status, Some("ERROR" | "FAILED" | "CANCELED"))
+            && at.is_some_and(|at| at > since)
+    })
 }
 
 /// Whether `args` already pick a conversation (so aswap mustn't track a
@@ -748,6 +789,10 @@ mod tests {
             "quota exhausted. it resets in 2h",
             "resource_exhausted",
             "error: 429 resource_exhausted",
+            // Antigravity CLI 1.5.14, whole and wrapped at 80 columns.
+            "\u{26a0} individual quota reached. please upgrade your subscription to increase your limits. resets in 3h48m53s.",
+            "\u{26a0} individual quota reached. please upgrade your subscription to increase your",
+            "\u{26a0}\u{fe0f} individual quota reached.",
         ] {
             assert!(limit_notice(notice), "{notice}");
         }
@@ -755,9 +800,61 @@ mod tests {
             "the model is out of quota until tomorrow, they said",
             "what does resource_exhausted mean?",
             "quota exhausted? not yet",
+            // Quoted by an agent message, or wrapped onto a row of its own.
+            "> <hc from=\"t85c\">t85c hit an error: individual quota reached. please upgrade",
+            "individual quota reached. please upgrade your subscription to increase your",
+            "t7xt is out again: its neon quota is reached, resetting in about 3h49m",
         ] {
             assert!(!limit_notice(prose), "{prose}");
         }
+    }
+
+    #[test]
+    fn error_ids_under_notices() {
+        assert_eq!(
+            error_id("error id: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18"),
+            Some("9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18")
+        );
+        for row in [
+            "error id:",
+            "error id: see the log",
+            "error: 429",
+            "limits. resets in 3h48m45s.",
+        ] {
+            assert_eq!(error_id(row), None, "{row}");
+        }
+    }
+
+    #[test]
+    fn only_model_work_after_a_notice_is_progress() {
+        let t = tempfile::tempdir().unwrap();
+        let transcript = t.path().join("transcript.jsonl");
+        let notice =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let entry = |kind: &str, status: &str, at: &str| {
+            json!({"type":kind,"status":status,"created_at":at,"source":"MODEL"}).to_string()
+        };
+        let before = "2027-01-15T08:00:00Z"; // before the notice
+        let after = "2027-01-15T08:00:30Z";
+        let write = |lines: &[String]| std::fs::write(&transcript, lines.join("\n")).unwrap();
+        write(&[entry("PLANNER_RESPONSE", "DONE", before)]);
+        assert!(!worked_since(&transcript, notice));
+        write(&[
+            entry("SYSTEM_MESSAGE", "DONE", after),
+            entry("GENERIC", "ERROR", after),
+        ]);
+        assert!(
+            !worked_since(&transcript, notice),
+            "errors and system messages are not work"
+        );
+        write(&[
+            entry("SYSTEM_MESSAGE", "DONE", after),
+            entry("GENERIC", "DONE", after),
+        ]);
+        assert!(worked_since(&transcript, notice));
+        write(&[entry("USER_INPUT", "DONE", after)]);
+        assert!(worked_since(&transcript, notice));
+        assert!(!worked_since(&t.path().join("missing"), notice));
     }
 
     #[test]

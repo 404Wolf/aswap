@@ -1032,8 +1032,18 @@ fn limit_seen(
     let notice =
         screen.notice || (failed && terminal.is_some_and(Terminal::notice_in_final_screen));
     if account.provider == Provider::Agy {
+        // The reading updates status; the notice itself decides the limit.
         limits.observe_agy_quota(notice, failed, fresh, cancelled);
-        return false;
+        let progressed = |at: Instant, wall: std::time::SystemTime| {
+            let typed = terminal
+                .and_then(|t| t.input_activity().last_forwarded)
+                .is_some_and(|input| input > at);
+            let worked = tracker
+                .and_then(crate::session::Tracker::transcript)
+                .is_some_and(|path| crate::agy::worked_since(&path, wall));
+            typed || worked
+        };
+        return limits.check_agy(screen.notice, failed, progressed);
     }
     // A notice counts once a fresh quota read confirms it.
     let gate = |limits: &mut crate::limits::Limits, rotated: bool| {
@@ -1492,6 +1502,53 @@ fn recovery_target<'a>(
         .and_then(usable)
         .or_else(|| usage::choose(current, entries, settings, at, true, pinned))
         .or_else(|| usable(current))
+        .or_else(|| untested_agy(current, entries, settings, at, pinned))
+}
+
+/// agy renews its own login only while it runs, so an account no session
+/// ran for an hour holds an expired access token and its quota can't be read
+/// (`agy-usage-access-stale`), or its reading has simply aged. Rather than
+/// leave a session stuck at its limit, an agy session may move to such an
+/// account when none with known room is left, provided its last reading
+/// shows no bucket exhausted until a reset still ahead and it was not
+/// itself found at its limit. If it is out as well, its own notice rejects
+/// it for the run, so the search is bounded by the pool.
+fn untested_agy<'a>(
+    current: &str,
+    entries: &'a [(Account, usage::Cached)],
+    settings: &store::Auto,
+    at: u64,
+    pinned: Option<&str>,
+) -> Option<&'a Account> {
+    let last_known = |cache: &usage::Cached| {
+        cache
+            .usage
+            .windows
+            .iter()
+            .filter(|w| w.resets_at.is_none_or(|reset| reset > at))
+            .map(|w| w.used_percent)
+            .fold(0.0_f64, f64::max)
+    };
+    entries
+        .iter()
+        .filter(|(a, cache)| {
+            a.provider == Provider::Agy
+                && a.label != current
+                && settings.allows(&a.label, pinned)
+                && cache.used(at).is_none()
+                && cache
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| error == "agy-usage-access-stale")
+                && cache.unverified_limits.is_empty()
+                && last_known(cache) < 100.0
+        })
+        .min_by(|(a, x), (b, y)| {
+            last_known(x)
+                .total_cmp(&last_known(y))
+                .then_with(|| a.label.cmp(&b.label))
+        })
+        .map(|(a, _)| a)
 }
 
 /// Pure wall-clock schedule, also used with synthetic time in tests. Shared
@@ -2128,6 +2185,85 @@ mod wake_tests {
                 label(recovery_target("current", &entries, &headroom, AT, None)),
                 Some("unknown".into())
             );
+        }
+    }
+
+    #[test]
+    fn agy_recovery_tries_an_unread_account_only_when_none_has_known_room() {
+        let stale = |label: &str, used: f64, error: Option<&str>| {
+            let (account, mut cache) = entry(
+                Provider::Agy,
+                label,
+                used,
+                Some(AT + 3600),
+                AT - 2 * usage::TTL,
+            );
+            cache.fetched_at = AT - usage::STALE_AFTER - 1;
+            cache.error = error.map(str::to_owned);
+            (account, cache)
+        };
+        let settings = store::Auto::default();
+        let label = |a: Option<&Account>| a.map(|a| a.label.clone());
+        let current = entry(Provider::Agy, "current", 100.0, Some(AT + 3600), AT);
+        // A known account with room wins over an unread one.
+        let entries = [
+            current.clone(),
+            stale("unread", 0.0, Some("agy-usage-access-stale")),
+            entry(Provider::Agy, "room", 40.0, Some(AT + 3600), AT),
+        ];
+        assert_eq!(
+            label(recovery_target("current", &entries, &settings, AT, None)),
+            Some("room".into())
+        );
+        // None with known room: the unread one with the most last-known
+        // room, never one last seen out (until a reset still ahead), found
+        // at its limit, or whose login cannot renew.
+        let entries = [
+            current.clone(),
+            stale("aged", 60.0, None),
+            stale("unread", 20.0, Some("agy-usage-access-stale")),
+            stale("out", 100.0, None),
+            stale("limited", 0.0, Some("provider-limit")),
+            stale("expired", 0.0, Some("agy-usage-access-expired")),
+        ];
+        assert_eq!(
+            label(recovery_target("current", &entries, &settings, AT, None)),
+            Some("unread".into())
+        );
+        let mut reset = stale("reset", 100.0, None);
+        reset.1.usage.windows[0].resets_at = Some(AT - 1);
+        assert_eq!(
+            label(recovery_target(
+                "current",
+                &[current.clone(), reset],
+                &settings,
+                AT,
+                None
+            )),
+            Some("reset".into())
+        );
+        for left in [
+            stale("out", 100.0, None),
+            stale("limited", 0.0, Some("provider-limit")),
+            stale("expired", 0.0, Some("agy-usage-access-expired")),
+        ] {
+            assert!(
+                recovery_target("current", &[current.clone(), left], &settings, AT, None).is_none()
+            );
+        }
+        // Reserved accounts stay out; Claude and Codex never guess.
+        let reserved = store::Auto {
+            reserved: vec!["unread".into()],
+            ..Default::default()
+        };
+        let pair = [current.clone(), stale("unread", 0.0, None)];
+        assert!(recovery_target("current", &pair, &reserved, AT, None).is_none());
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut pair = pair.clone();
+            for (account, _) in &mut pair {
+                account.provider = provider;
+            }
+            assert!(recovery_target("current", &pair, &settings, AT, None).is_none());
         }
     }
 

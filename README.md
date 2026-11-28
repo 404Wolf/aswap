@@ -180,12 +180,20 @@ configuration keep the standalone behavior.
   Google's token endpoint. A view's newer login is written back to its
   profile, and the view's copy is removed when the run ends.
   `aswap add agy` reads the login from the configured provider home.
-- **Quota and resuming.** Agy reports quota by model family. Those readings
-  inform status but cannot establish that another account can serve the
-  current model. Automatic cross-account quota failover is disabled for
-  Agy. To choose a different account, select it explicitly and ask Agy to
-  resume with `--conversation <id>`. Agy determines whether the selected
-  account can open that conversation.
+- **Quota and resuming.** Under `aswap run agy --auto`, agy's own quota
+  notice ("⚠ Individual quota reached ..." in Antigravity CLI 1.5) moves the
+  session to another account, which resumes the same conversation with
+  `--conversation <id>`. Agy reports quota by model family, and those
+  readings can't confirm that the session's model ran out, so the notice
+  decides. A redraw doesn't count: agy redraws the conversation it resumes,
+  including the error that ended it, with the same "Error ID". A notice in
+  the first 15 seconds after a launch counts only if agy then exits with a
+  failure or does no work. aswap prefers an account with known room. An
+  account that no session ran for an hour has an aged-out access token, so
+  its quota is unknown until it runs. When no account has known room, the
+  session may move to such an account unless it was last seen out. If it is
+  out too, its notice rejects it for the run. A new `--auto` launch starts on
+  the selected default; cached buckets never choose the launch account.
 - **Usage.** Antigravity CLI 1.1.11 and later versions in the 1.x series
   report model quota buckets through their headless `/usage` command,
   without starting a model turn. aswap uses the profile's current access

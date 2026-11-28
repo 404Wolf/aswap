@@ -41,6 +41,9 @@ pub const CODEX_CONFIRM: Duration = Duration::from_secs(300);
 const CODEX_RETRY: [u64; 6] = [0, 10, 30, 60, 120, 240];
 /// After a failed exit with a notice unconfirmed: how long to start retries.
 pub const CODEX_EXIT_VERIFY: Duration = Duration::from_secs(30);
+/// An agy quota notice this soon after a launch or resume may be a redraw
+/// of the conversation it resumed (see `Limits::check_agy`).
+pub const AGY_EARLY: Duration = Duration::from_secs(15);
 
 pub struct Limits {
     launched: Instant,
@@ -67,6 +70,10 @@ pub struct Limits {
     last_read: Option<Instant>,
     /// Codex: a quota notice was seen this run (re-checked at a failed exit).
     noticed: bool,
+    /// agy: when the first early notice was seen (monotonic, wall clock),
+    /// and whether the end of the early window has judged it.
+    agy_early: Option<(Instant, SystemTime)>,
+    agy_judged: bool,
     /// Codex: a notice came with a login rotated since launch.
     rotated_notice: bool,
 }
@@ -162,6 +169,8 @@ impl Limits {
             owner_quota: false,
             last_read: None,
             noticed: false,
+            agy_early: None,
+            agy_judged: false,
             rotated_notice: false,
         }
     }
@@ -381,6 +390,46 @@ impl Limits {
         if due {
             self.start_read(fresh);
         }
+    }
+
+    /// Whether an agy quota notice is live. agy's headless quota is per model
+    /// family and cannot confirm the session's model ran out, so its notice
+    /// decides: one shown `AGY_EARLY` after launch counts at once (the
+    /// terminal already dropped redraws of notices this run has shown, by
+    /// their error id). One before that may redraw the conversation agy
+    /// resumed: it counts when agy exits with a failure, or when the window
+    /// ends without progress since the notice (`progressed(at, wall)`: the
+    /// transcript gained work, or the user typed, after it). So a stuck,
+    /// unattended agy is switched, and a redraw followed by work isn't.
+    pub fn check_agy(
+        &mut self,
+        notice: bool,
+        gone: bool,
+        progressed: impl FnOnce(Instant, SystemTime) -> bool,
+    ) -> bool {
+        if self.screen_seen {
+            return true;
+        }
+        if gone && (notice || (self.agy_early.is_some() && !self.agy_judged)) {
+            self.screen_seen = true;
+            return true;
+        }
+        let early = self.launched.elapsed() < AGY_EARLY;
+        if notice {
+            if !early {
+                self.screen_seen = true;
+            } else if self.agy_early.is_none() {
+                self.agy_early = Some((Instant::now(), SystemTime::now()));
+            }
+        }
+        if !early
+            && !self.agy_judged
+            && let Some((at, wall)) = self.agy_early
+        {
+            self.agy_judged = true;
+            self.screen_seen |= !progressed(at, wall);
+        }
+        self.screen_seen
     }
 
     /// Agy reports quota by model family. A notice triggers one read to update
@@ -700,6 +749,57 @@ pub fn limit_entry(entry: &Value, since: SystemTime) -> bool {
                 }),
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod agy_tests {
+    use super::*;
+
+    fn launched(ago: Duration) -> Limits {
+        let mut limits = Limits::new(None);
+        limits.launched = Instant::now() - ago;
+        limits
+    }
+
+    #[test]
+    fn an_early_agy_notice_counts_unless_agy_moves_on() {
+        let early = Duration::from_secs(2);
+        let unasked = |_: Instant, _: SystemTime| -> bool { panic!("asked") };
+        // A stuck, unattended agy: the notice, then nothing until the window
+        // ends. It counts then.
+        let mut limits = launched(early);
+        assert!(!limits.check_agy(true, false, unasked));
+        assert!(!limits.check_agy(false, false, unasked));
+        limits.launched = Instant::now() - AGY_EARLY;
+        assert!(limits.check_agy(false, false, |_, _| false));
+        // A redraw on resume, then normal work: the transcript grew after
+        // the notice. Ignored.
+        let mut limits = launched(early);
+        assert!(!limits.check_agy(true, false, unasked));
+        limits.launched = Instant::now() - AGY_EARLY;
+        let mut asked = None;
+        assert!(!limits.check_agy(false, false, |at, _| {
+            asked = Some(at);
+            true
+        }));
+        assert!(asked.is_some());
+        // Asked once only; a later failed exit without a notice is not a
+        // limit; shown again later, it counts.
+        assert!(!limits.check_agy(false, false, unasked));
+        assert!(!limits.check_agy(false, true, unasked));
+        assert!(limits.check_agy(true, false, unasked));
+        // A failed exit after an early notice counts.
+        let mut limits = launched(early);
+        assert!(!limits.check_agy(true, false, unasked));
+        assert!(limits.check_agy(false, true, unasked));
+        // No notice: nothing, even at a failed exit or after the window.
+        assert!(!launched(early).check_agy(false, true, unasked));
+        assert!(!launched(AGY_EARLY).check_agy(false, false, unasked));
+        // After the window: at once, and it stays counted.
+        let mut limits = launched(AGY_EARLY);
+        assert!(limits.check_agy(true, false, unasked));
+        assert!(limits.check_agy(false, false, unasked));
+    }
 }
 
 #[cfg(test)]

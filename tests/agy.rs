@@ -1,5 +1,6 @@
 //! agy (Antigravity CLI) accounts: capture, an isolated launch, failover on
-//! native quota observations, and login write-back.
+//! a quota notice with resume by conversation, native quota observations,
+//! and login write-back.
 //! Synthetic logins and a fake agy only; no network.
 use aswap::{
     provider::{self, Provider},
@@ -22,7 +23,11 @@ fn token_path(home: &Path) -> std::path::PathBuf {
 
 /// A fake agy: checks its isolation, holds presence/<id>.lock as agy does,
 /// and logs each launch. `ASWAP_TEST_MODE`:
-/// - partial/all/offline: account one prints a quota notice and exits;
+/// - partial/all/offline/stale: account one prints a quota notice and waits
+///   (its quota read shows one or all buckets out, or fails; under stale,
+///   account two's access token has aged out, so its quota is unknown);
+/// - individual: account one shows Antigravity 1.5.14's notice after the
+///   early window and waits; account two redraws it on resume, then exits;
 /// - redraw: account one prints the notice, then keeps working;
 /// - refresh: account one writes a refreshed login (later expiry), exits.
 const FAKE_AGY: &str = r##"import json, os, pathlib, sys, time
@@ -41,12 +46,14 @@ if args==['--version']:
     print('1.5.13'); sys.exit(0)
 if args==['-p','/usage','--output-format','json']:
     mode=(control/'mode').read_text()
-    with (control/'usage-reads').open('a') as f: f.write('quota\n')
-    if mode=='offline': sys.exit(7)
-    buckets=[{'id':'gemini-weekly','window':'weekly','remaining_fraction':0,
+    reader=json.loads((root/'antigravity-cli'/'antigravity-oauth-token').read_text())['id_token_email'].split('@')[0]
+    with (control/'usage-reads').open('a') as f: f.write(reader+'\n')
+    if mode=='offline' and reader=='one': sys.exit(7)
+    left=1 if reader=='two' else 0
+    buckets=[{'id':'gemini-weekly','window':'weekly','remaining_fraction':left,
               'reset_time':'2099-01-01T00:00:00Z'}]
     if mode=='all':
-        buckets.append({'id':'3p-5h','window':'5h','remaining_fraction':0,
+        buckets.append({'id':'3p-5h','window':'5h','remaining_fraction':left,
                         'reset_time':'2099-01-01T00:00:00Z'})
     print(json.dumps({'status':'SUCCESS','conversation_id':'','num_turns':0,
                       'command':{'name':'usage','data':{'groups':[{'buckets':buckets}]}}}))
@@ -73,7 +80,13 @@ with log.open('a') as f: f.write(json.dumps({'account':who,'args':args})+'\n')
 # Shared state is linked in, the login and settings are the view's own.
 assert (app/'brain').is_symlink() and (app/'presence').is_symlink() and (root/'config').is_symlink()
 assert not token.is_symlink()
-if '--conversation' in args: sys.exit(0)
+notice='\u26a0 Individual quota reached. Please upgrade your subscription to increase your\r\nlimits. Resets in 3h48m45s.\r\nError ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18\r\n'
+if '--conversation' in args:
+    if mode=='individual' and who=='two':
+        # The resumed conversation redraws the error that ended it.
+        sys.stdout.write(notice); sys.stdout.flush()
+        time.sleep(17)
+    sys.exit(0)
 (app/'presence').mkdir(exist_ok=True)
 held=open(app/'presence'/(os.environ['ASWAP_TEST_ID']+'.lock'),'w')
 transcript=app/'brain'/os.environ['ASWAP_TEST_ID']/'.system_generated'/'logs'/'transcript.jsonl'
@@ -87,8 +100,14 @@ if mode=='refresh':
     time.sleep(2.5)
     sys.exit(0)
 if mode=='launch': sys.exit(0)
+if mode=='individual':
+    time.sleep(16)
+    sys.stdout.write(notice); sys.stdout.flush()
+    time.sleep(40); sys.exit(9)
 print('Quota exhausted', flush=True)
-if mode in ('partial', 'all', 'offline'): sys.exit(9)
+if mode in ('partial', 'all', 'offline', 'stale'):
+    # agy stays up at its prompt; aswap stops it to resume elsewhere.
+    time.sleep(30); sys.exit(9)
 for _ in range(3):
     time.sleep(1)
     step={'type':'PLANNER_RESPONSE','status':'DONE','source':'MODEL',
@@ -268,31 +287,70 @@ fn capture_child() {
     );
 }
 
+fn resumed_on_two(launches: &[Value], mode: &str) {
+    assert_eq!(launches.len(), 2, "{mode}: {launches:?}");
+    assert_eq!(launches[0]["account"], "one");
+    assert_eq!(launches[1]["account"], "two");
+    let first: Vec<String> = serde_json::from_value(launches[0]["args"].clone()).unwrap();
+    assert!(first.contains(&"synthetic first prompt".to_owned()));
+    // The same conversation, and the user's first prompt is never replayed.
+    let resumed: Vec<String> = serde_json::from_value(launches[1]["args"].clone()).unwrap();
+    assert_eq!(resumed[..2], ["--conversation".to_owned(), ID.to_owned()]);
+    assert!(
+        resumed[2].starts_with("--prompt-interactive="),
+        "{resumed:?}"
+    );
+    assert_eq!(resumed.len(), 3, "{resumed:?}");
+    assert!(!resumed.iter().any(|a| a.contains("synthetic first prompt")));
+}
+
 #[test]
-fn an_agy_notice_records_only_observed_buckets_and_never_rejects_the_account() {
-    for (mode, count) in [("partial", 1), ("all", 2), ("offline", 0)] {
+fn an_agy_quota_notice_fails_over_and_resumes_the_conversation() {
+    // Account two with room, two whose quota is unknown (aged-out access
+    // token), and an account one whose own quota read fails: the notice
+    // decides, whatever the per-family buckets say.
+    for (mode, count) in [("partial", 1), ("all", 2), ("offline", 0), ("stale", 1)] {
         let (launches, home, temp, stderr) =
             child_with("run_child", mode, r#"["-i","synthetic first prompt"]"#);
-        assert_eq!(launches.len(), 1, "{mode}: {launches:?}");
-        assert_eq!(launches[0]["account"], "one");
-        let first: Vec<String> = serde_json::from_value(launches[0]["args"].clone()).unwrap();
-        assert!(first.contains(&"synthetic first prompt".to_owned()));
+        resumed_on_two(&launches, mode);
         assert_eq!(
             stderr.matches("runs without the D-Bus session bus").count(),
             1
         );
-        assert_eq!(
-            fs::read_to_string(temp.path().join("usage-reads")).unwrap(),
-            "quota\n"
-        );
+        // The notice still records what one's quota read observed.
+        let reads = fs::read_to_string(temp.path().join("usage-reads")).unwrap();
+        assert!(reads.starts_with("one\n"), "{mode}: {reads}");
+        assert_eq!(reads.contains("two"), mode != "stale", "{mode}: {reads}");
         let data = home.parent().unwrap().join("data/aswap/profiles/agy");
         let cache: aswap::usage::Cached =
             store::json_read(&data.join("one/usage-cache.json")).unwrap();
-        assert_ne!(cache.error.as_deref(), Some("provider-limit"));
         assert_eq!(cache.usage.windows.len(), count, "{mode}");
         assert!(cache.usage.windows.iter().all(|w| w.used_percent == 100.0));
-        assert!(!data.join("two/usage-cache.json").exists());
+        let two: aswap::usage::Cached =
+            store::json_read(&data.join("two/usage-cache.json")).unwrap();
+        if mode == "stale" {
+            assert_eq!(two.error.as_deref(), Some("agy-usage-access-stale"));
+        } else {
+            assert!(two.usage.windows.iter().all(|w| w.used_percent == 0.0));
+        }
     }
+}
+
+#[test]
+fn an_individual_quota_notice_switches_once_and_its_redraw_never_again() {
+    let (launches, _, _t, stderr) = child_with(
+        "run_child",
+        "individual",
+        r#"["-i","synthetic first prompt"]"#,
+    );
+    resumed_on_two(&launches, "individual");
+    // Two redrew one's error (same id) in its early window and then sat
+    // idle: that is not a limit of two's.
+    assert!(
+        !stderr.contains("agy:two is waiting on a usage limit"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("quota available on agy:two"), "{stderr}");
 }
 
 #[test]
@@ -346,6 +404,14 @@ fn run_child() {
     let args: Vec<String> =
         serde_json::from_str(&std::env::var("ASWAP_TEST_ARGS").unwrap_or("[]".into())).unwrap();
     let mode = std::env::var("ASWAP_TEST_MODE").unwrap();
+    if mode == "stale" {
+        // No session ran two for an hour: agy renews it when it runs.
+        let path = store
+            .profile(Provider::Agy, "two")
+            .unwrap()
+            .join(Provider::Agy.auth_file());
+        store::json_write(&path, &login("two@example.com", "2020-01-01T00:00:00Z")).unwrap();
+    }
     if mode == "launch" {
         let mut state = store.load().unwrap();
         state.active.insert(Provider::Agy, "one".into());
@@ -378,14 +444,8 @@ fn run_child() {
     }
     let pinned = (mode != "launch").then_some("one");
     let code = aswap::runner::run(&store, Provider::Agy, pinned, &args, true).unwrap();
-    assert_eq!(
-        code,
-        if matches!(mode.as_str(), "partial" | "all" | "offline") {
-            9
-        } else {
-            0
-        }
-    );
+    // Every failover ends with account two's clean exit.
+    assert_eq!(code, 0, "{mode}");
 }
 
 #[test]

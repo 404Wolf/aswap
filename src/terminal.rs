@@ -222,6 +222,7 @@ impl Terminal {
         self.diagnostics = Diagnostics {
             codex: self.codex,
             agy: self.agy,
+            agy_errors: std::mem::take(&mut self.diagnostics.agy_errors),
             ..Diagnostics::default()
         };
         self.last_input = None;
@@ -272,8 +273,11 @@ impl Terminal {
         wait_ms: i32,
         child: &mut Child,
     ) -> Result<ScreenLimits> {
-        self.pump_inner(wait_ms, !self.childless, Some(child))
-            .map(|(limits, _)| limits)
+        let mut limits = self
+            .pump_inner(wait_ms, !self.childless, Some(child))
+            .map(|(limits, _)| limits)?;
+        limits.notice |= self.diagnostics.agy_settle(AGY_ID_WAIT);
+        Ok(limits)
     }
     pub fn child_exited(&mut self) -> Result<bool> {
         self.child_exit_signals().map(ScreenLimits::any)
@@ -449,6 +453,12 @@ struct Diagnostics {
     codex_rows: Option<(String, u8)>,
     /// The last limit notice's text (whitespace removed), if any.
     notice_text: Option<String>,
+    /// agy: rows read since a quota notice whose "Error ID" row is still
+    /// to come (the notice counts once it is known not to be a redraw).
+    agy_pending: Option<(u8, std::time::Instant)>,
+    /// agy: the error ids of the quota notices this run has shown, kept
+    /// across its relaunches: a resumed conversation redraws its old ones.
+    agy_errors: std::collections::BTreeSet<String>,
     /// The rendered screen (what the user sees), to tell whether a notice
     /// is still in the final screen: not erased, not scrolled far up.
     screen: Option<vt100::Parser>,
@@ -471,7 +481,9 @@ impl Diagnostics {
                         self.escape = 0;
                         // Codex draws its notice cell and then moves the
                         // cursor (or clears): that ends the row too.
-                        if self.codex && matches!(byte, b'H' | b'f' | b'J') && !self.line.is_empty()
+                        if (self.codex || self.agy)
+                            && matches!(byte, b'H' | b'f' | b'J')
+                            && !self.line.is_empty()
                         {
                             self.finish_row(&mut signals);
                         }
@@ -514,6 +526,8 @@ impl Diagnostics {
     fn finish(&mut self) -> (ScreenLimits, bool, bool) {
         let mut signals = (ScreenLimits::default(), false, false);
         self.finish_row(&mut signals);
+        // An agy notice whose error id never came counts as it is.
+        signals.0.notice |= self.agy_pending.take().is_some();
         signals
     }
 
@@ -521,7 +535,12 @@ impl Diagnostics {
         let text = squash(&normalize(&self.line));
         let mut row = (ScreenLimits::default(), false, false);
         self.finish_row_inner(&mut row);
-        if row.0.notice {
+        if self.agy {
+            // The notice's own row is the needle, though it counts later.
+            if self.agy_pending.is_some_and(|(rows, _)| rows == 0) && !text.is_empty() {
+                self.notice_text = Some(text.chars().take(NEEDLE).collect());
+            }
+        } else if row.0.notice {
             // Codex's notice spans rows; its sentence is the needle.
             let needle = if self.codex {
                 CODEX_LIMIT_SQUASHED.to_owned()
@@ -577,7 +596,7 @@ impl Diagnostics {
         if self.agy {
             // agy's own notices only; Claude's and Codex's wording would
             // misread its tool output.
-            signals.0.notice |= crate::agy::limit_notice(line);
+            self.agy_row(line, signals);
             return;
         }
         let (limit, auth, model) = diagnostic_line(line, self.codex);
@@ -601,7 +620,52 @@ impl Diagnostics {
         }
     }
 }
+/// How many rows after an agy quota notice its "Error ID" row may come
+/// (the notice wraps over two or three rows on a narrow terminal).
+const AGY_ID_ROWS: u8 = 4;
+/// Error ids remembered per run, at most.
+const AGY_ERRORS: usize = 4096;
+/// How long an agy notice waits for its "Error ID" row (drawn with it).
+const AGY_ID_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl Diagnostics {
+    /// An agy notice still waiting for its id `wait` after it was drawn
+    /// counts as it is (agy draws none for it).
+    fn agy_settle(&mut self, wait: std::time::Duration) -> bool {
+        let settled = self.agy_pending.is_some_and(|(_, at)| at.elapsed() >= wait);
+        if settled {
+            self.agy_pending = None;
+        }
+        settled
+    }
+    /// agy: a quota notice counts once its "Error ID" row shows it is new to
+    /// this run. One whose id was already shown is a redraw (a resumed
+    /// conversation, a resize). A notice without an id row counts as it is.
+    fn agy_row(&mut self, line: &str, signals: &mut (ScreenLimits, bool, bool)) {
+        if crate::agy::limit_notice(line) {
+            signals.0.notice |= self.agy_pending.is_some();
+            self.agy_pending = Some((0, std::time::Instant::now()));
+            return;
+        }
+        let Some((rows, at)) = self.agy_pending else {
+            return;
+        };
+        if let Some(id) = crate::agy::error_id(line) {
+            self.agy_pending = None;
+            if !self.agy_errors.contains(id) {
+                if self.agy_errors.len() < AGY_ERRORS {
+                    self.agy_errors.insert(id.to_owned());
+                }
+                signals.0.notice = true;
+            }
+        } else if !line.is_empty() {
+            if rows + 1 >= AGY_ID_ROWS {
+                self.agy_pending = None;
+                signals.0.notice = true;
+            } else {
+                self.agy_pending = Some((rows + 1, at));
+            }
+        }
+    }
     /// Codex: whether a marked diagnostic (`■ ...`, the cell Codex draws its
     /// errors in) says the usage limit was hit, on its first row or wrapped
     /// over the next few (at any width, split anywhere, with or without the
@@ -1173,6 +1237,90 @@ mod review_fixture_tests {
         }
         seen.merge(detector.finish().0);
         seen
+    }
+
+    fn agy() -> Diagnostics {
+        Diagnostics {
+            agy: true,
+            ..Default::default()
+        }
+    }
+    fn agy_feed(detector: &mut Diagnostics, bytes: &[u8]) -> bool {
+        let mut seen = false;
+        for byte in bytes {
+            seen |= detector.feed(&[*byte]).0.notice;
+        }
+        seen
+    }
+    /// Antigravity CLI 1.5.14's notice as it drew it at 80 columns.
+    const AGY_NOTICE: &str = "\x1b[33m\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\x1b[0m\r\nlimits. Resets in 3h48m45s.\r\nError ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18\r\n\r\n";
+
+    #[test]
+    fn an_agy_quota_notice_counts_once_per_error_id() {
+        let mut detector = agy();
+        assert!(!agy_feed(&mut detector, "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\r\nlimits. Resets in 3h48m45s.\r\n".as_bytes()));
+        assert!(agy_feed(
+            &mut detector,
+            b"Error ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18\r\n"
+        ));
+        // The same error redrawn (a resize, or the resumed conversation on
+        // the next account) is not a new limit.
+        assert!(!agy_feed(&mut detector, AGY_NOTICE.as_bytes()));
+        let mut relaunched = Diagnostics {
+            agy: true,
+            agy_errors: std::mem::take(&mut detector.agy_errors),
+            ..Default::default()
+        };
+        assert!(!agy_feed(&mut relaunched, AGY_NOTICE.as_bytes()));
+        // A new error in that conversation is.
+        let next = AGY_NOTICE.replace("-18", "-20");
+        assert!(agy_feed(&mut relaunched, next.as_bytes()));
+        // Unwrapped, at a wider terminal.
+        assert!(agy_feed(&mut agy(), "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h48m53s.\r\nError ID: e431cc3e-5950-4b6e-9e58-42c78d4e6fa6-72\r\n".as_bytes()));
+        // Without an id row: after a few rows, or when output ends.
+        let mut detector = agy();
+        assert!(!agy_feed(
+            &mut detector,
+            "\u{26a0} Individual quota reached.\r\none\r\ntwo\r\n".as_bytes()
+        ));
+        assert!(agy_feed(&mut detector, b"three\r\nfour\r\n"));
+        let mut detector = agy();
+        assert!(!agy_feed(
+            &mut detector,
+            "\u{26a0} Individual quota reached.\r\n".as_bytes()
+        ));
+        assert!(detector.finish().0.notice);
+        // Or when none comes for a while (a stuck agy draws nothing more).
+        let mut detector = agy();
+        assert!(!agy_feed(&mut detector, b"Quota exhausted\r\n"));
+        assert!(!detector.agy_settle(std::time::Duration::from_secs(60)));
+        assert!(detector.agy_settle(std::time::Duration::ZERO));
+        assert!(!detector.agy_settle(std::time::Duration::ZERO));
+        // agy's older notices still count at once... after their id window.
+        let mut detector = agy();
+        assert!(!agy_feed(&mut detector, b"Quota exhausted\r\n"));
+        assert!(detector.finish().0.notice);
+        // Prose quoting it, on an agy or any other terminal, never does.
+        let quoted = "> <hc from=\"t2x8\">t85c hit an error: Individual quota reached. Please\r\n  upgrade. Resets in 3h48m45s. See: hc read t85c</hc>\r\nError ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-30\r\n";
+        let mut detector = agy();
+        assert!(!agy_feed(&mut detector, quoted.as_bytes()));
+        assert!(!detector.finish().0.notice);
+        for codex in [false, true] {
+            let mut other = Diagnostics {
+                codex,
+                ..Default::default()
+            };
+            assert!(!agy_feed(&mut other, AGY_NOTICE.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn an_agy_notice_on_the_final_screen_is_found_by_its_own_row() {
+        let mut detector = agy();
+        detector.reset_screen((24, 80));
+        detector.render(AGY_NOTICE.as_bytes(), (24, 80));
+        agy_feed(&mut detector, AGY_NOTICE.as_bytes());
+        assert!(detector.notice_in_final_screen());
     }
 
     #[test]
