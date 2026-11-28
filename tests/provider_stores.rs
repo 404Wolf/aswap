@@ -298,7 +298,7 @@ test "$HOME" = "$TEST_PRIVATE/home"
 test "$XDG_DATA_HOME" = "$TEST_AGY_DATA"
 test "$XDG_CONFIG_HOME" = "$view/.config"
 test "$XDG_STATE_HOME" = "$TEST_PRIVATE/state"
-test "$XDG_RUNTIME_DIR" = "$TEST_PRIVATE/runtime"
+test "$XDG_RUNTIME_DIR" = "$TEST_RUNTIME"
 test "$XDG_CACHE_HOME" = "$TEST_PRIVATE/cache"
 test -z "${{DBUS_SESSION_BUS_ADDRESS+x}}"
 test -f "$view/antigravity-cli/antigravity-oauth-token"
@@ -317,6 +317,8 @@ test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'private config'
         .env("DBUS_SESSION_BUS_ADDRESS", "synthetic")
         .env("TEST_PRIVATE", &private_root)
         .env("TEST_AGY_DATA", t.path("agy-data"))
+        .env("XDG_RUNTIME_DIR", t.path("session-runtime"))
+        .env("TEST_RUNTIME", t.path("session-runtime"))
         .output()
         .unwrap();
     assert!(

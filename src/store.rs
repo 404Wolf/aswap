@@ -789,11 +789,14 @@ impl Store {
                     path
                 }
             };
+            // XDG_RUNTIME_DIR stays the session's own: it holds the sockets
+            // of the user's session services, such as herdr-core's, which
+            // `hc` inside agy finds there. A private one hid them, and a
+            // tool could start a second, empty service in it.
             for (key, path) in [
                 ("HOME", root.join("home")),
                 ("XDG_CACHE_HOME", root.join("cache")),
                 ("XDG_STATE_HOME", root.join("state")),
-                ("XDG_RUNTIME_DIR", root.join("runtime")),
             ] {
                 private_dir(&path)?;
                 command.env(key, path);
