@@ -129,9 +129,12 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         "refresh-invalid-grant" | "expired-or-invalid-token" => {
             (format!("login expired ({detail})"), Some(readd))
         }
-        "agy-usage-access-expired" => (
-            "Agy access token expired".into(),
-            Some(format!("run this Agy account to renew access, or {readd}")),
+        // No refresh token: running the account cannot renew it.
+        "agy-usage-access-expired" => ("Agy access token expired".into(), Some(readd)),
+        // The refresh token remains; agy renews the access token itself.
+        "agy-usage-access-stale" => (
+            "Agy access token stale; renews when this account next runs".into(),
+            None,
         ),
         "agy-usage-auth-unavailable" => ("Agy quota access unavailable".into(), Some(readd)),
         "forbidden" => (format!("usage forbidden ({detail}) · {retry}"), None),

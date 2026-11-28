@@ -144,7 +144,19 @@ fn quota_response_with(
     }
     let expiry = expires_at(&login).ok_or_else(|| Failure::new("agy-usage-auth-unavailable"))?;
     if expiry <= at {
-        return Err(Failure::new("agy-usage-access-expired"));
+        // aswap never refreshes agy logins itself (agy does, in a running
+        // view), so an account no session ran for an hour holds an aged-out
+        // access token. With its refresh token that is only stale: the
+        // account's next run renews it. Without one it really expired.
+        let refreshable = login
+            .pointer("/token/refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty());
+        return Err(Failure::new(if refreshable {
+            "agy-usage-access-stale"
+        } else {
+            "agy-usage-access-expired"
+        }));
     }
     let access = login
         .pointer("/token/access_token")
@@ -706,7 +718,10 @@ mod tests {
         store::json_write(&login_path, &login).unwrap();
         let error = quota_response_with(profile.path(), later, never).unwrap_err();
         assert_eq!(error.kind, "agy-usage-access-expired");
-        login["token"].as_object_mut().unwrap().remove("refresh_token");
+        login["token"]
+            .as_object_mut()
+            .unwrap()
+            .remove("refresh_token");
         store::json_write(&login_path, &login).unwrap();
         let error = quota_response_with(profile.path(), later, never).unwrap_err();
         assert_eq!(error.kind, "agy-usage-access-expired");

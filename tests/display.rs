@@ -86,7 +86,10 @@ fn agy_display_calls_aged_out_access_stale_without_readd() {
             false,
             1000 + 21 * 3600,
         );
-        assert!(rendered.contains("renews when this account next runs"), "{rendered}");
+        assert!(
+            rendered.contains("renews when this account next runs"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("expired"), "{rendered}");
         assert!(!rendered.contains("aswap remove"), "{rendered}");
         assert!(!rendered.contains("aswap add"), "{rendered}");
