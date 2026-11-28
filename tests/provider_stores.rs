@@ -340,6 +340,70 @@ test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'private config'
 }
 
 #[test]
+fn a_conversation_plain_agy_started_resumes_in_the_separate_store() {
+    let t = Sandbox::new();
+    let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+    t.write(
+        "managed.toml",
+        &format!(
+            "[stores.agy]\nroot = {:?}\nprogram = {:?}\n",
+            t.path("agy-data/aswap").display().to_string(),
+            t.path("fake-agy").display().to_string()
+        ),
+    );
+    fs::create_dir_all(t.path("config/aswap")).unwrap();
+    std::os::unix::fs::symlink(t.path("managed.toml"), t.path("config/aswap/config.toml")).unwrap();
+    fs::set_permissions(t.path("agy-data"), fs::Permissions::from_mode(0o700)).unwrap();
+    t.write(
+        &format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"),
+        "{}\n",
+    );
+    t.write(
+        ".local/state/agy-private/home/.gemini/antigravity-cli/settings.json",
+        "{}",
+    );
+    let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("sh"))
+        .find(|path| path.is_file())
+        .unwrap();
+    t.write(
+        "fake-agy",
+        &format!(
+            r#"#!{}
+set -eu
+view=${{1#--gemini_dir=}}
+test "$2 $3" = "--conversation {id}"
+test "$(cat "$view/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl")" = '{{}}'
+"#,
+            shell.display()
+        ),
+    );
+    fs::set_permissions(t.path("fake-agy"), fs::Permissions::from_mode(0o700)).unwrap();
+    let native = Path::new(env!("CARGO_BIN_EXE_aswap"));
+    let result = t
+        .command(native, &["run", "agy", "--", "--conversation", id])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("copied agy conversation {id}")),
+        "{stderr}"
+    );
+    // The copy is the store's; the original stays where it was.
+    assert!(
+        t.path(&format!(
+            ".local/state/agy-private/home/.gemini/antigravity-cli/brain/{id}"
+        ))
+        .is_dir()
+    );
+    assert!(
+        t.path(&format!(".gemini/antigravity-cli/brain/{id}"))
+            .is_dir()
+    );
+}
+
+#[test]
 #[ignore = "requires ASWAP_V021_BIN built from the exact v0.2.1 tag"]
 fn v021_supervisor_and_writers_share_the_legacy_state() {
     let old = PathBuf::from(std::env::var_os("ASWAP_V021_BIN").expect("set ASWAP_V021_BIN"));

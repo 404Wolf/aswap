@@ -130,6 +130,10 @@ program = "/opt/antigravity/bin/agy"
 ```
 
 `private_root` defaults to `~/.local/state/agy-private`.
+`aswap run agy -- --conversation <id>` copies a conversation that plain
+`agy` started in `~/.gemini` into the separate store the first time, so it
+resumes there; the original is left as it was. One still open in an agy
+outside aswap is refused.
 `ASWAP_AGY_HOME` and `ASWAP_AGY_PRIVATE_ROOT` override the two paths.
 Use the same configuration for interactive launches, Herdr revival, and
 noninteractive services that need Agy. Existing Agy credentials and

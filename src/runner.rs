@@ -67,6 +67,18 @@ pub fn run(
         .then(|| crate::agy::check_args(args))
         .transpose()?;
     let args = checked_args.as_ref().map_or(args, |checked| &checked.args);
+    if provider == Provider::Agy
+        && let Some(id) = crate::agy::conversation_arg(args)
+    {
+        // A conversation a plain `agy` started resumes here too.
+        let native = provider.current_home()?;
+        if crate::agy::import_conversation(&native, &store.provider_home(provider)?, id)? {
+            eprintln!(
+                "aswap: copied agy conversation {id} from {} into this store",
+                native.display()
+            );
+        }
+    }
     let pinned = name;
     // Nothing runs yet: wait out a full disk or a busy store rather than exit.
     store::set_patience(PREPARE_PATIENCE);

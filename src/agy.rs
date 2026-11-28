@@ -568,6 +568,150 @@ pub fn names_session(args: &[String]) -> bool {
     })
 }
 
+/// The conversation `args` name with `--conversation <id>` (or Go's
+/// `-conversation`, or `=id`), before any `--`.
+pub fn conversation_arg(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return None;
+        }
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if matches!(flag, "--conversation" | "-conversation") {
+            return value.or_else(|| args.next().map(String::as_str));
+        }
+    }
+    None
+}
+
+fn conversation_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            matches!(i, 8 | 13 | 18 | 23) == (b == b'-') && (b == b'-' || b.is_ascii_hexdigit())
+        })
+}
+
+/// Bring a conversation that agy started outside aswap (under `native`,
+/// the user's own `~/.gemini`) into `home`, the store's provider home, so
+/// `aswap run agy -- --conversation <id>` resumes it. Only a conversation
+/// `home` lacks is copied: its database (through SQLite, so a write in
+/// progress can't tear it), its annotations and its brain directory, each
+/// published by rename. The original is never changed. A conversation that
+/// a running agy holds open there is refused (the copy would fork it).
+/// Returns whether anything was imported.
+pub fn import_conversation(native: &Path, home: &Path, id: &str) -> Result<bool> {
+    if !conversation_id(id) {
+        return Ok(false);
+    }
+    let (from, to) = (native.join(APP), home.join(APP));
+    let same = |a: &Path, b: &Path| {
+        a.canonicalize()
+            .ok()
+            .is_some_and(|a| b.canonicalize().ok() == Some(a))
+    };
+    let database = |root: &Path| root.join("conversations").join(format!("{id}.db"));
+    let brain = |root: &Path| root.join("brain").join(id);
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if same(&from, &to) || exists(&database(&to)) || exists(&brain(&to)) {
+        return Ok(false);
+    }
+    let is_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if !is_file(&database(&from)) && !is_dir(&brain(&from)) {
+        return Ok(false);
+    }
+    if held_open(&from.join("presence").join(format!("{id}.lock"))) {
+        return Err(Error(
+            "this agy conversation is open in an agy outside aswap; quit it there first",
+        ));
+    }
+    for dir in ["conversations", "annotations", "brain"] {
+        store::private_dir(&to.join(dir))?;
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".aswap-import-")
+        .tempdir_in(&to)
+        .safe("cannot stage the agy conversation")?;
+    let mut ready = Vec::new();
+    if is_dir(&brain(&from)) {
+        let staged = staging.path().join("brain");
+        copy_tree(&brain(&from), &staged)?;
+        ready.push((staged, brain(&to)));
+    }
+    if is_file(&database(&from)) {
+        let staged = staging.path().join("conversation.db");
+        crate::shared::sqlite_snapshot(&database(&from), &staged)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+            .safe("cannot secure the agy conversation")?;
+        ready.push((staged, database(&to)));
+    }
+    let annotations = |root: &Path| root.join("annotations").join(format!("{id}.pbtxt"));
+    if is_file(&annotations(&from)) {
+        let staged = staging.path().join("annotations.pbtxt");
+        copy_file(&annotations(&from), &staged)?;
+        ready.push((staged, annotations(&to)));
+    }
+    // The database last: it is what makes agy list the conversation.
+    ready.sort_by_key(|(_, to)| to.extension().is_some_and(|e| e == "db"));
+    for (staged, target) in ready {
+        if exists(&target) {
+            continue;
+        }
+        std::fs::rename(&staged, &target).safe("cannot publish the agy conversation")?;
+    }
+    Ok(true)
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut source = std::fs::File::open(from).safe("cannot read the agy conversation")?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+        .safe("cannot copy the agy conversation")?;
+    std::io::copy(&mut source, &mut target).safe("cannot copy the agy conversation")?;
+    target.sync_all().safe("cannot copy the agy conversation")
+}
+
+/// Regular files and directories only; links and anything else are left out.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    store::private_dir(to)?;
+    for entry in std::fs::read_dir(from).safe("cannot read the agy conversation")? {
+        let entry = entry.safe("cannot read the agy conversation")?;
+        let kind = entry.file_type().safe("cannot read the agy conversation")?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            copy_file(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether any process of this user holds `path` open (agy holds its
+/// conversation's presence lock for as long as it runs it).
+fn held_open(path: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    procs.flatten().any(|process| {
+        std::fs::read_dir(process.path().join("fd")).is_ok_and(|fds| {
+            fds.flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+        })
+    })
+}
+
 /// A conversation's transcript under a root.
 pub fn transcript(root: &Path, id: &str) -> PathBuf {
     root.join(APP)
@@ -807,6 +951,122 @@ mod tests {
         ] {
             assert!(!limit_notice(prose), "{prose}");
         }
+    }
+
+    #[test]
+    fn the_conversation_flag_in_every_form() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+        for named in [
+            args(&["--model", "m", "--conversation", id]),
+            args(&[&format!("--conversation={id}")]),
+            args(&["-conversation", id, "-i", "hi"]),
+        ] {
+            assert_eq!(conversation_arg(&named), Some(id), "{named:?}");
+        }
+        for unnamed in [args(&["--model", "m"]), args(&["--", "--conversation", id])] {
+            assert_eq!(conversation_arg(&unnamed), None, "{unnamed:?}");
+        }
+        assert!(conversation_id(id));
+        for bad in [
+            "../../etc",
+            "5b044f85de864f33b0b6035f3999b21a",
+            "5b044f85-de86-4f33-b0b6-035f3999b21/",
+        ] {
+            assert!(!conversation_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_native_conversation_is_copied_in_once_and_never_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let (native, home) = (t.path().join("native"), t.path().join("home"));
+        let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+        let app = native.join(APP);
+        let logs = app.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), "{\"type\":\"USER_INPUT\"}\n").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", app.join("brain").join(id).join("link")).unwrap();
+        std::fs::create_dir_all(app.join("annotations")).unwrap();
+        std::fs::write(
+            app.join("annotations").join(format!("{id}.pbtxt")),
+            "synthetic",
+        )
+        .unwrap();
+        std::fs::create_dir_all(app.join("conversations")).unwrap();
+        let db = app.join("conversations").join(format!("{id}.db"));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES ('synthetic');",
+        )
+        .unwrap();
+        let before = std::fs::read(&db).unwrap();
+        // Absent here, unknown ids and malformed ones: nothing.
+        assert!(
+            !import_conversation(&native, &home, "00000000-0000-4000-8000-000000000000").unwrap()
+        );
+        assert!(!import_conversation(&native, &home, "../x").unwrap());
+        assert!(!home.exists());
+        assert!(import_conversation(&native, &home, id).unwrap());
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "the original is untouched"
+        );
+        let to = home.join(APP);
+        assert_eq!(
+            std::fs::read_to_string(transcript(&home, id)).unwrap(),
+            "{\"type\":\"USER_INPUT\"}\n"
+        );
+        assert!(
+            !to.join("brain").join(id).join("link").exists(),
+            "links stay out"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("annotations").join(format!("{id}.pbtxt"))).unwrap(),
+            "synthetic"
+        );
+        // Committed WAL rows are in the copy.
+        let copy =
+            rusqlite::Connection::open(to.join("conversations").join(format!("{id}.db"))).unwrap();
+        let x: String = copy.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(x, "synthetic");
+        let mode = std::fs::metadata(to.join("conversations").join(format!("{id}.db")))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+        assert!(std::fs::read_dir(&to).unwrap().flatten().all(|e| {
+            !e.file_name()
+                .to_string_lossy()
+                .starts_with(".aswap-import-")
+        }));
+        // Already here: never again, never overwritten.
+        std::fs::write(transcript(&home, id), "resumed\n").unwrap();
+        assert!(!import_conversation(&native, &home, id).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(transcript(&home, id)).unwrap(),
+            "resumed\n"
+        );
+        drop(conn);
+        // The same directory is not an import.
+        assert!(!import_conversation(&home, &home, id).unwrap());
+    }
+
+    #[test]
+    fn a_conversation_open_in_a_native_agy_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let (native, home) = (t.path().join("native"), t.path().join("home"));
+        let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+        let app = native.join(APP);
+        std::fs::create_dir_all(app.join("brain").join(id)).unwrap();
+        std::fs::create_dir_all(app.join("presence")).unwrap();
+        let lock = std::fs::File::create(app.join("presence").join(format!("{id}.lock"))).unwrap();
+        assert!(import_conversation(&native, &home, id).is_err());
+        assert!(!home.join(APP).join("brain").join(id).exists());
+        drop(lock);
+        assert!(import_conversation(&native, &home, id).unwrap());
     }
 
     #[test]
