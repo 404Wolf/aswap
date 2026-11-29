@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.2-preview.reset.1
+
+Automatic Codex usage-limit resets (opt-in) on top of the agy previews. Not a release.
 
 ### Fixed
 - **Conversations an earlier separate store kept still resume.** The first `aswap run agy -- --conversation <id>` for a conversation under `<private_root>/home/.gemini` copies it into `~/.gemini`: its database through SQLite, its annotations and its brain directory (links left out). It is copied only when `~/.gemini` lacks it, and the original is never changed. A conversation that an agy still has open there is refused, since the copy would fork it.
