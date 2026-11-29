@@ -168,6 +168,17 @@ fn deserialize_windows<'de, D: serde::Deserializer<'de>>(
             w.name = codex_window_name(w.duration_minutes);
         }
     }
+    // agy caches written before parse_agy knew agy's epoch for an unstarted
+    // window: upgrade them as parse_agy reads a fresh answer. Only agy's own
+    // bucket ids; Claude and Codex windows are left as stored.
+    windows.retain_mut(|w| {
+        let unstarted = crate::agy::bucket_family(&w.name).is_some()
+            && w.resets_at.is_some_and(|at| at < AGY_UNSTARTED_BEFORE);
+        if unstarted {
+            w.resets_at = None;
+        }
+        !(unstarted && w.used_percent >= 100.0)
+    });
     Ok(windows)
 }
 /// A reading older than this many seconds no longer drives selection.
