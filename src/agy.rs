@@ -610,8 +610,21 @@ pub fn worked_since(transcript: &Path, since: std::time::SystemTime) -> bool {
 /// Whether the transcript holds a user turn made after `since`: a new
 /// prompt of this run (typed, or sent by a tool), not a redraw.
 pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool {
-    let _ = (transcript, since);
-    false
+    let Ok(text) = std::fs::read_to_string(transcript) else {
+        return false;
+    };
+    let since: chrono::DateTime<chrono::Utc> = since.into();
+    text.lines().rev().any(|line| {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        entry.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+            && entry
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .is_some_and(|at| at > since)
+    })
 }
 
 /// Whether `args` already pick a conversation (so aswap mustn't track a

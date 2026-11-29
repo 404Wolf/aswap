@@ -1084,7 +1084,18 @@ fn limit_seen(
                 .is_some_and(|path| crate::agy::worked_since(&path, wall));
             typed || worked
         };
-        return limits.check_agy(screen.notice, failed, |_, _| false, progressed);
+        // A new turn of this run: input forwarded since launch, or a user
+        // turn the transcript logged after it (a prompt a tool sent).
+        let turned = |launched: Instant, wall: std::time::SystemTime| {
+            let typed = terminal
+                .and_then(|t| t.input_activity().last_forwarded)
+                .is_some_and(|input| input > launched);
+            typed
+                || tracker
+                    .and_then(crate::session::Tracker::transcript)
+                    .is_some_and(|path| crate::agy::user_turn_since(&path, wall))
+        };
+        return limits.check_agy(screen.notice, failed, turned, progressed);
     }
     // A notice counts once a fresh quota read confirms it.
     let gate = |limits: &mut crate::limits::Limits, rotated: bool| {

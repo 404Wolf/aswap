@@ -408,7 +408,6 @@ impl Limits {
         turned: impl FnOnce(Instant, SystemTime) -> bool,
         progressed: impl FnOnce(Instant, SystemTime) -> bool,
     ) -> bool {
-        let _ = turned;
         if self.screen_seen {
             return true;
         }
@@ -418,7 +417,10 @@ impl Limits {
         }
         let early = self.launched.elapsed() < AGY_EARLY;
         if notice {
-            if !early {
+            // After a new turn of this run, a notice answers that turn: it
+            // is no redraw of the resumed conversation.
+            let launched_wall = SystemTime::now() - self.launched.elapsed();
+            if !early || turned(self.launched, launched_wall) {
                 self.screen_seen = true;
             } else if self.agy_early.is_none() {
                 self.agy_early = Some((Instant::now(), SystemTime::now()));
