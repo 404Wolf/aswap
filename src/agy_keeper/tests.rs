@@ -1121,6 +1121,8 @@ fn a_deadline_kills_what_the_prompt_started_too() {
 fn the_prompt_dies_with_the_aswap_that_started_it() {
     // PR_SET_PDEATHSIG fires when the spawning thread ends, which stands
     // in here for aswap itself being killed.
+    // The child is reaped below with waitpid, once it has died.
+    #[allow(clippy::zombie_processes)]
     let pid = std::thread::spawn(|| {
         let child = guarded(Command::new("sleep").arg("30")).spawn().unwrap();
         child.id()
