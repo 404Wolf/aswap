@@ -1606,6 +1606,21 @@ fn untested_agy<'a>(
         .map(|(a, _)| a)
 }
 
+/// The one stale agy account a recovery pass may renew: the untested
+/// candidate `untested_agy` would rank first among those whose login is
+/// stale (or whose last renewal failed for now) and `may_renew` allows.
+fn renewal_candidate<'a>(
+    current: &str,
+    entries: &'a [(Account, usage::Cached)],
+    settings: &store::Auto,
+    at: u64,
+    pinned: Option<&str>,
+    may_renew: impl Fn(&Account) -> bool,
+) -> Option<&'a Account> {
+    let _ = (current, entries, settings, at, pinned, may_renew);
+    None
+}
+
 /// Pure wall-clock schedule, also used with synthetic time in tests. Shared
 /// quota caching serializes provider requests; per-supervisor jitter spreads
 /// the cache reads and resumed CLI launches after a common reset.
@@ -2241,6 +2256,38 @@ mod wake_tests {
                 Some("unknown".into())
             );
         }
+    }
+
+    #[test]
+    fn a_recovery_pass_renews_only_the_best_stale_candidate() {
+        let stale = |label: &str, used: f64, error: Option<&str>| {
+            let (account, mut cache) = entry(
+                Provider::Agy,
+                label,
+                used,
+                Some(AT + 3600),
+                AT - 2 * usage::TTL,
+            );
+            cache.fetched_at = AT - usage::STALE_AFTER - 1;
+            cache.error = error.map(str::to_owned);
+            (account, cache)
+        };
+        let entries = [
+            entry(Provider::Agy, "current", 100.0, Some(AT + 3600), AT),
+            stale("cooling", 5.0, Some("agy-usage-access-stale")),
+            stale("aged", 0.0, None),
+            stale("revoked", 0.0, Some("agy-refresh-invalid-grant")),
+            stale("busy", 60.0, Some("agy-usage-access-stale")),
+            stale("best", 30.0, Some("agy-refresh-unavailable")),
+            stale("spent", 100.0, Some("agy-usage-access-stale")),
+        ];
+        let settings = store::Auto::default();
+        let may_renew = |a: &Account| a.label != "cooling";
+        let chosen = renewal_candidate("current", &entries, &settings, AT, None, may_renew);
+        assert_eq!(chosen.map(|a| a.label.as_str()), Some("best"));
+        // Nothing renewable: none.
+        let none = renewal_candidate("current", &entries[..4], &settings, AT, None, may_renew);
+        assert!(none.is_none());
     }
 
     #[test]
