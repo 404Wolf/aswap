@@ -17,6 +17,8 @@
   - Review rounds: weekly-only by default (a 5-hour-only or denied-with-weekly-room pool never spends; `reset-session-windows on` opts in); the journal rebuilds every ended request, the money halt and a retry even with a lost or missing snapshot; `reset retry` reconciles a lost reply without sending, and resends only under the new-spend checks; waiting sessions wake on a fresh post-reset reading (`recovered`); `reset retry|dismiss` are Codex-only.
   - A waiting `run --auto` supervisor makes the reset step itself when no account has room, through the monitor's own step (same mode, refresh-owner check, reset lock and journal), so a reset no longer needs a monitor running. Monitors and supervisors together send one request per decision.
   - Builds before the journal never redeem: `state.json` keeps the real mode in `auto_reset_mode`, and `auto_reset` (all an older build reads) says `dry-run` instead of `on`. An older build's `reset off` still wins.
+  - A reset that doesn't bring the account's quota back is never followed by another: no other redemption while its account is re-read, the account is skipped until its weekly window ends, and two such resets in a row halt resets until `reset off`. All of it is rebuilt from the journal.
+  - The reset step reads usage the ordinary way (cache, failure backoff, Retry-After); only a reading from before a redemption, or an account aswap marked limited, is read again early.
   - End-to-end tests against a fake app-server; no real reset is ever used.
 
 ## 0.2.2-preview.agy.10 (2026-11-23)

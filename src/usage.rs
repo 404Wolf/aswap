@@ -1197,6 +1197,74 @@ where
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
 }
+/// The read a usage-reset step makes: the cached reading while it's due
+/// for no poll, as an ordinary read, except that it is due now when
+/// - it was taken before `since` (when a reset was redeemed, or a redeem
+///   request sent), or in that same second, without a failure since; or
+/// - it carries aswap's own limit mark (`provider-limit`), which only
+///   spaces out ordinary polls of an account a session just found limited.
+///
+/// A failure's backoff and a provider's Retry-After always hold, so this
+/// fetches at most once per redemption or limit mark.
+pub fn cached_for_reset(store: &Store, account: &Account, since: Option<u64>) -> Result<Cached> {
+    let cached = cached(store, account)?;
+    if reset_read_due(&cached, since, now()) {
+        return cached_force(store, account, true);
+    }
+    Ok(cached)
+}
+/// Whether [`cached_for_reset`] reads `cached` again now.
+fn reset_read_due(cached: &Cached, since: Option<u64>, at: u64) -> bool {
+    if cached.retry_after.is_some_and(|r| r > at) {
+        return false;
+    }
+    let before = since.is_some_and(|since| {
+        cached.error.is_none() && cached.last_attempt.max(cached.fetched_at) <= since
+    });
+    before || cached.error.as_deref() == Some("provider-limit")
+}
+#[cfg(test)]
+mod reset_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_read_fetches_only_a_reading_it_knows_is_out_of_date() {
+        const AT: u64 = 1_800_000_000;
+        let fresh = Cached {
+            fetched_at: AT - 10,
+            last_attempt: AT - 10,
+            next_poll_at: AT + 170,
+            ..Default::default()
+        };
+        // An ordinary reading is used as it is: no forced read.
+        assert!(!reset_read_due(&fresh, None, AT));
+        // Taken before (or in the second of) a redemption: due.
+        assert!(reset_read_due(&fresh, Some(AT - 10), AT));
+        assert!(reset_read_due(&fresh, Some(AT - 5), AT));
+        assert!(!reset_read_due(&fresh, Some(AT - 11), AT));
+        // aswap's own limit mark: due.
+        let marked = Cached {
+            error: Some("provider-limit".into()),
+            ..fresh.clone()
+        };
+        assert!(reset_read_due(&marked, None, AT));
+        // A failure's backoff holds, before a redemption or not.
+        let failed = Cached {
+            error: Some("codex-rpc-unavailable".into()),
+            ..fresh.clone()
+        };
+        assert!(!reset_read_due(&failed, None, AT));
+        assert!(!reset_read_due(&failed, Some(AT), AT));
+        // And a provider's Retry-After holds over everything.
+        for c in [&fresh, &marked] {
+            let throttled = Cached {
+                retry_after: Some(AT + 60),
+                ..c.clone()
+            };
+            assert!(!reset_read_due(&throttled, Some(AT), AT));
+        }
+    }
+}
 pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cached> {
     // agy accounts are local everywhere (never synced), so a follower reads
     // them like an owner does.

@@ -277,9 +277,21 @@ Read this before you enable it:
 - **Older aswap builds never redeem.** In `state.json` the mode is stored as
   `auto_reset_mode`; `auto_reset`, the field builds before the reset journal
   read, says `dry-run` when the mode is `on`, so an older monitor or
-  supervisor only logs. An older build's `reset off` still turns it off for
-  every build, and an `on` it wrote counts as `dry-run` here. Upgrade every
-  aswap on the refresh owner before relying on `on`.
+  supervisor only logs. From an older aswap, use `reset off`: it turns
+  resets off for every build. Its `reset on` counts only as `dry-run` here.
+  So `on` sticks only once every older aswap process on the refresh owner
+  is replaced: an older unit that runs `reset off` as it starts (the Home
+  Manager monitor does) turns it off again.
+- **A reset that doesn't bring quota back is not repeated.** After a
+  redemption, aswap re-reads the account until it shows usable quota, and
+  makes no other redemption meanwhile. Until then the account is skipped
+  until its weekly window ends; if the re-reads give up, it stays skipped.
+  Two redemptions in a row that never restored quota halt resets until
+  `reset off`.
+- **Reads.** The reset step reads usage the ordinary way: the cached
+  reading while it's fresh, honouring a failure's backoff and Codex's
+  Retry-After. It reads again early only a reading taken before a
+  redemption, or one aswap marked limited.
 
 Try the dry run first. It logs `would reset codex:LABEL (weekly resets in …)`
 to the monitor's output and to the reset log, and spends nothing:

@@ -59,11 +59,17 @@ pub enum Hold {
     Unsupported,
     /// A sync follower never redeems; the refresh owner decides.
     Follower,
-    /// A reset offer or response mentioned money; cleared by `reset off`.
+    /// A reset offer or response mentioned money, or resets in a row never
+    /// restored quota; cleared by `reset off`.
     Halted,
     NoAccounts,
     Cooldown {
         until: u64,
+    },
+    /// The last redemption's account hasn't read usable yet: no other
+    /// reset until it does, or its re-reads give up.
+    Verifying {
+        label: String,
     },
     /// This account's usage, or its weekly window, is unknown or stale.
     UsageUnknown {
@@ -320,7 +326,14 @@ pub struct ResetLog {
     /// short backoff (never a new spend) until it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifying: Option<Verifying>,
+    /// Redeemed resets in a row, pool-wide, whose account never read usable
+    /// afterwards. At [`UNVERIFIED_HALT`] resets halt.
+    pub unverified_streak: u32,
 }
+/// Resets in a row that never restored quota before resets halt.
+pub const UNVERIFIED_HALT: u32 = 2;
+/// Why a verification ended because its account is gone (not a failed reset).
+const ACCOUNT_REMOVED: &str = "account removed";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verifying {
     pub label: String,
@@ -329,6 +342,9 @@ pub struct Verifying {
     pub tries: u32,
     /// Stop re-reading after this (the account's weekly window end).
     pub until: u64,
+    /// When the reset was redeemed: a reading from before it is due.
+    #[serde(default)]
+    pub since: u64,
 }
 impl ResetLog {
     fn push(&mut self, record: Record) {
@@ -407,6 +423,7 @@ impl ResetLog {
     /// `abandon`). Returns whether anything changed, and the journal event.
     pub fn turn_off(&mut self, at: u64) -> (bool, Option<Event>) {
         let halted = self.halted.take().is_some();
+        self.unverified_streak = 0;
         let event = match self.pending.take() {
             Some(p) if p.paused.is_none() => {
                 Some(self.abandon(p, "usage resets were turned off", at))
@@ -623,6 +640,12 @@ pub fn decide(
     if let Some(until) = log.cooldown_until().filter(|until| *until > at) {
         return Err(Hold::Cooldown { until }.into());
     }
+    if let Some(v) = &log.verifying {
+        return Err(Hold::Verifying {
+            label: v.label.clone(),
+        }
+        .into());
+    }
     let usable = guard(entries, settings, at)?;
     let accounts = usable.len();
     // (boundary, credit expiry, label, credit) of the best known candidate,
@@ -698,8 +721,15 @@ impl From<Hold> for Refusal {
 
 /// The I/O a reset step needs.
 pub trait Port {
-    /// Re-reads one account's usage, bypassing the cache.
+    /// Reads one account's usage the normal way (`usage::cached_for_reset`):
+    /// the cache while it's due for no poll, honouring a failure's backoff
+    /// and Retry-After; never a forced read.
     fn refresh(&mut self, account: &Account) -> Result<Cached>;
+    /// The same, except that a reading from before `since` (when a reset was
+    /// redeemed, or a redeem request sent) is due now.
+    fn refresh_since(&mut self, account: &Account, _since: u64) -> Result<Cached> {
+        self.refresh(account)
+    }
     /// Sends `account/rateLimitResetCredit/consume` and returns its result.
     fn redeem(
         &mut self,
@@ -730,12 +760,19 @@ const VERIFY_TRIES: u32 = 8;
 
 /// Reads `label` until it shows usable quota, then journals Recovered so
 /// waiting supervisors wake on a fresh reading. Returns the last reading.
+///
+/// Until it does, its account is skipped until `until` (its weekly window
+/// end): a reset that didn't restore quota is never followed by another on
+/// that account, whatever the cooldown. A verification that ends without a
+/// usable reading (Unverified) counts toward [`UNVERIFIED_HALT`].
+#[allow(clippy::too_many_arguments)]
 fn verify(
     port: &mut impl Port,
     log: &mut ResetLog,
     account: &Account,
     key: &str,
     until: u64,
+    since: u64,
     at: u64,
     pauses: &[u64],
 ) -> Result<Option<Cached>> {
@@ -744,7 +781,7 @@ fn verify(
         if n > 0 {
             port.pause(pauses[n - 1]);
         }
-        if let Ok(fresh) = port.refresh(account) {
+        if let Ok(fresh) = port.refresh_since(account, since) {
             let usable = fresh
                 .used(fresh.fetched_at.max(at))
                 .is_some_and(|u| u < 100.0);
@@ -756,10 +793,14 @@ fn verify(
                     label: account.label.clone(),
                 })?;
                 log.verifying = None;
+                log.unverified_streak = 0;
+                log.skipped
+                    .retain(|s| !(s.label == account.label && s.until == until));
                 return Ok(last);
             }
         }
     }
+    log.skip(&account.label, until);
     let tries = log.verifying.as_ref().map_or(0, |v| v.tries) + 1;
     let delay = (VERIFY_BACKOFF << (tries - 1).min(5)).min(VERIFY_BACKOFF_CAP);
     if tries > VERIFY_TRIES || at >= until {
@@ -773,6 +814,18 @@ fn verify(
             },
         })?;
         log.verifying = None;
+        log.unverified_streak += 1;
+        if log.unverified_streak >= UNVERIFIED_HALT && log.halted.is_none() {
+            let why = format!(
+                "{} redeemed resets in a row never restored usable quota",
+                log.unverified_streak
+            );
+            port.journal(&Event::Halted {
+                at,
+                why: why.clone(),
+            })?;
+            log.halted = Some(why);
+        }
         return Ok(last);
     }
     log.verifying = Some(Verifying {
@@ -781,6 +834,7 @@ fn verify(
         next_at: at.saturating_add(delay),
         tries,
         until,
+        since,
     });
     Ok(last)
 }
@@ -908,13 +962,13 @@ pub fn step(
     {
         if let Some((account, _)) = entries.iter().find(|(a, _)| a.label == v.label) {
             let account = account.clone();
-            verify(port, log, &account, &v.key, v.until, at, &[])?;
+            verify(port, log, &account, &v.key, v.until, v.since, at, &[])?;
         } else {
             // Its account is gone: end it for good, or load would rebuild it.
             port.journal(&Event::Unverified {
                 at,
                 key: v.key.clone(),
-                why: "account removed".into(),
+                why: ACCOUNT_REMOVED.into(),
             })?;
             log.verifying = None;
         }
@@ -1049,7 +1103,7 @@ fn resume(
         // (a lost reply). Take it as redeemed and send nothing more.
         // Without a fresh, usable reading of the target, nothing is sent: a
         // resend can be a first spend if the earlier attempt never arrived.
-        let fresh = match port.refresh(&account) {
+        let fresh = match port.refresh_since(&account, pending.started_at) {
             Ok(fresh) if fresh.used(at).is_some() => fresh,
             _ => return repause(port, log, pending, "its usage is unknown", at),
         };
@@ -1149,7 +1203,7 @@ fn resume(
         return Ok(waiting);
     }
     let account = entries[index].0.clone();
-    let Ok(fresh) = port.refresh(&account) else {
+    let Ok(fresh) = port.refresh_since(&account, pending.started_at) else {
         return Ok(waiting);
     };
     let mut entries = entries.to_vec();
@@ -1315,6 +1369,7 @@ fn attempt(
                 account,
                 &pending.idempotency_key,
                 pending.weekly_resets_at,
+                at,
                 at,
                 &VERIFY_PAUSES,
             )?;
@@ -1545,7 +1600,7 @@ pub fn load(store: &Store) -> Result<ResetLog> {
             log.verifying = None;
         }
         if log.verifying.is_none()
-            && let Some((key, intent, _)) = closed
+            && let Some((key, intent, redeemed_at)) = closed
                 .iter()
                 .filter_map(|(key, (intent, end))| match end {
                     Event::Outcome { at, outcome, .. }
@@ -1559,18 +1614,51 @@ pub fn load(store: &Store) -> Result<ResetLog> {
                     _ => None,
                 })
                 .max_by_key(|(at, _, _)| *at)
-                .map(|(_, key, intent)| (key.clone(), intent.clone(), ()))
+                .map(|(at, key, intent)| (key.clone(), intent.clone(), at))
             && !recovered.contains(&key)
             && crate::now() < intent.weekly_resets_at
         {
+            log.skip(&intent.label, intent.weekly_resets_at);
             log.verifying = Some(Verifying {
                 label: intent.label.clone(),
                 key,
                 next_at: 0,
                 tries: 0,
                 until: intent.weekly_resets_at,
+                since: redeemed_at,
             });
         }
+        // A reset that ended Unverified skips its account until that weekly
+        // window ends, and resets in a row that did count toward the halt
+        // (cleared by a Recovered or by `reset off`), whatever the snapshot
+        // kept.
+        let mut streak = 0;
+        for event in text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+        {
+            match event {
+                Event::Unverified { key, why, .. } if why != ACCOUNT_REMOVED => {
+                    if let Some((intent, _)) = closed.get(&key) {
+                        streak += 1;
+                        if crate::now() < intent.weekly_resets_at {
+                            log.skip(&intent.label, intent.weekly_resets_at);
+                        }
+                    }
+                }
+                Event::Recovered { key, .. } => {
+                    streak = 0;
+                    if let Some((intent, _)) = closed.get(&key) {
+                        log.skipped.retain(|s| {
+                            !(s.label == intent.label && s.until == intent.weekly_resets_at)
+                        });
+                    }
+                }
+                Event::Unhalted { .. } => streak = 0,
+                _ => {}
+            }
+        }
+        log.unverified_streak = streak;
         // The journal's last halt event decides: a halt survives a lost
         // save, and `reset off` (Unhalted) clears it.
         let halt = text
@@ -1753,7 +1841,10 @@ struct StorePort<'a> {
 }
 impl Port for StorePort<'_> {
     fn refresh(&mut self, account: &Account) -> Result<Cached> {
-        usage::cached_force(self.store, account, true)
+        usage::cached_for_reset(self.store, account, None)
+    }
+    fn refresh_since(&mut self, account: &Account, since: u64) -> Result<Cached> {
+        usage::cached_for_reset(self.store, account, Some(since))
     }
     fn redeem(
         &mut self,
@@ -3392,6 +3483,7 @@ mod tests {
                 next_at: AT,
                 tries: 0,
                 until: AT + DAY,
+                since: AT,
             }),
             ..Default::default()
         };
@@ -3402,6 +3494,160 @@ mod tests {
             "{:?}",
             fake.journal
         );
+    }
+
+    /// Steps every 15 minutes for `hours` over `entries`, with every read
+    /// after a redeem showing `after`. Each reading is re-stamped as taken
+    /// at the step, its 5-hour window still an hour from resetting.
+    fn steps_over(fake: &mut Fake, log: &mut ResetLog, entries: &[(Account, Cached)], hours: u64) {
+        let restamp = |c: &mut Cached, at: u64| {
+            c.fetched_at = at;
+            c.usage.windows[0].resets_at = Some(at + 3600);
+        };
+        let mut at = AT;
+        while at < AT + hours * 3600 {
+            fake.clock = Some(at);
+            for c in [&mut fake.before, &mut fake.after].into_iter().flatten() {
+                restamp(c, at);
+            }
+            let mut now = entries.to_vec();
+            for (_, c) in &mut now {
+                restamp(c, at);
+            }
+            step(
+                fake,
+                Provider::Codex,
+                &settings(AutoReset::On),
+                now,
+                log,
+                false,
+                at,
+            )
+            .unwrap();
+            fake.pauses.clear();
+            at += 900;
+        }
+    }
+
+    #[test]
+    fn a_reset_that_never_restores_quota_is_not_followed_by_another() {
+        // Two credits on one account, and every read after the redeem still
+        // shows it exhausted: one redeem, never a credit an hour.
+        let six = cache(
+            100.0,
+            Some(6),
+            vec![credit("c6a", None), credit("c6b", None)],
+        );
+        let mut fake = Fake {
+            before: Some(six.clone()),
+            after: Some(cache(100.0, Some(6), vec![credit("c6b", None)])),
+            responses: vec![
+                Ok(serde_json::json!({"outcome": "reset"})),
+                Ok(serde_json::json!({"outcome": "reset"})),
+            ],
+            ..Default::default()
+        };
+        let mut log = ResetLog::default();
+        steps_over(&mut fake, &mut log, &[(codex("six"), six)], 48);
+        assert_eq!(fake.redeemed.len(), 1, "{:?}", fake.redeemed);
+        assert!(log.skipped("six", AT + 2 * DAY));
+        let last = serde_json::to_value(fake.journal.last().unwrap()).unwrap();
+        assert_eq!(last["event"], "unverified");
+        assert_eq!(log.unverified_streak, 1);
+        assert!(log.halted.is_none(), "one is not yet a halt");
+    }
+
+    #[test]
+    fn two_resets_in_a_row_that_never_restore_quota_halt_resets() {
+        // Every account stays exhausted after its reset: the farthest one,
+        // then (its account skipped) the next; then resets halt.
+        let mut fake = Fake {
+            before: Some(cache(100.0, Some(6), vec![credit("c", None)])),
+            after: Some(cache(100.0, Some(6), vec![credit("c", None)])),
+            responses: (0..3)
+                .map(|_| Ok(serde_json::json!({"outcome": "reset"})))
+                .collect(),
+            ..Default::default()
+        };
+        let mut log = ResetLog::default();
+        steps_over(&mut fake, &mut log, &exhausted(), 48);
+        let redeemed: Vec<&str> = fake.redeemed.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(redeemed, ["six", "three"]);
+        assert_eq!(log.unverified_streak, 2);
+        assert!(
+            log.halted
+                .as_deref()
+                .is_some_and(|w| w.contains("never restored"))
+        );
+        assert!(
+            fake.journal
+                .iter()
+                .any(|e| matches!(e, Event::Halted { .. }))
+        );
+        // `reset off` clears the halt and the count.
+        let (changed, _) = log.turn_off(AT + 3 * DAY);
+        assert!(changed);
+        assert_eq!(log.unverified_streak, 0);
+    }
+
+    #[test]
+    fn a_lost_snapshot_keeps_the_skip_and_the_count_of_unverified_resets() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let now = crate::now();
+        for (n, label) in [(1, "six"), (2, "three")] {
+            let mut intent = pending(0, now);
+            intent.label = label.into();
+            intent.weekly_resets_at = now + 6 * DAY;
+            let key = format!("synthetic-key-{n}");
+            intent.idempotency_key = key.clone();
+            for event in [
+                Event::Intent {
+                    at: now,
+                    pending: intent,
+                },
+                Event::Outcome {
+                    at: now,
+                    key: key.clone(),
+                    outcome: "reset".into(),
+                },
+                Event::Unverified {
+                    at: now,
+                    key,
+                    why: "no usable reading".into(),
+                },
+            ] {
+                append(&store, &event).unwrap();
+            }
+            let log = load(&store).unwrap();
+            assert!(log.skipped(label, now + DAY), "{label}");
+            assert_eq!(log.unverified_streak, n);
+        }
+        // A later Recovered resets the count and lifts that account's skip.
+        append(
+            &store,
+            &Event::Recovered {
+                at: now,
+                key: "synthetic-key-2".into(),
+                label: "three".into(),
+            },
+        )
+        .unwrap();
+        let log = load(&store).unwrap();
+        assert_eq!(log.unverified_streak, 0);
+        assert!(!log.skipped("three", now + DAY));
+        assert!(log.skipped("six", now + DAY));
+        // An account removed mid-verification is not a failed reset.
+        append(
+            &store,
+            &Event::Unverified {
+                at: now,
+                key: "synthetic-key-1".into(),
+                why: ACCOUNT_REMOVED.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&store).unwrap().unverified_streak, 0);
     }
 
     #[test]
