@@ -730,6 +730,13 @@ pub trait Port {
     fn refresh_since(&mut self, account: &Account, _since: u64) -> Result<Cached> {
         self.refresh(account)
     }
+    /// A re-read within one step, `after` seconds after the last read: the
+    /// same as [`Port::refresh_since`], except that a reading at least
+    /// `after` seconds old is due now too. A failure's backoff and a
+    /// Retry-After still hold.
+    fn reread(&mut self, account: &Account, since: u64, _after: u64) -> Result<Cached> {
+        self.refresh_since(account, since)
+    }
     /// Sends `account/rateLimitResetCredit/consume` and returns its result.
     fn redeem(
         &mut self,
@@ -778,10 +785,13 @@ fn verify(
 ) -> Result<Option<Cached>> {
     let mut last = None;
     for n in 0..=pauses.len() {
-        if n > 0 {
+        let read = if n == 0 {
+            port.refresh_since(account, since)
+        } else {
             port.pause(pauses[n - 1]);
-        }
-        if let Ok(fresh) = port.refresh_since(account, since) {
+            port.reread(account, since, pauses[n - 1])
+        };
+        if let Ok(fresh) = read {
             let usable = fresh
                 .used(fresh.fetched_at.max(at))
                 .is_some_and(|u| u < 100.0);
@@ -1846,6 +1856,10 @@ impl Port for StorePort<'_> {
     fn refresh_since(&mut self, account: &Account, since: u64) -> Result<Cached> {
         usage::cached_for_reset(self.store, account, Some(since))
     }
+    fn reread(&mut self, account: &Account, since: u64, after: u64) -> Result<Cached> {
+        let since = since.max(crate::now().saturating_sub(after));
+        usage::cached_for_reset(self.store, account, Some(since))
+    }
     fn redeem(
         &mut self,
         account: &Account,
@@ -2495,6 +2509,10 @@ mod tests {
         /// Reads after a redeem call that fail first.
         failing_reads: u32,
         pauses: Vec<u64>,
+        /// Each in-step re-read: (label, seconds since the last read).
+        rereads: Vec<(String, u64)>,
+        /// Reads after a redeem call, in order, before `after` applies.
+        after_reads: Vec<Cached>,
     }
     impl Port for Fake {
         /// `before` until a redeem call, then `after` if given.
@@ -2505,6 +2523,9 @@ mod tests {
                 return Err(Error("synthetic refresh failure"));
             }
             let next = match &self.after {
+                _ if !self.redeemed.is_empty() && !self.after_reads.is_empty() => {
+                    Some(self.after_reads.remove(0))
+                }
                 Some(after) if !self.redeemed.is_empty() => Some(after.clone()),
                 _ => self.before.clone(),
             };
@@ -2540,6 +2561,10 @@ mod tests {
         }
         fn pause(&mut self, secs: u64) {
             self.pauses.push(secs);
+        }
+        fn reread(&mut self, account: &Account, _since: u64, after: u64) -> Result<Cached> {
+            self.rereads.push((account.label.clone(), after));
+            self.refresh(account)
         }
     }
     /// One step over `exhausted()`, read just now.
@@ -3430,6 +3455,13 @@ mod tests {
         run(&mut fake, AutoReset::On, &mut log, AT);
         assert_eq!(kinds(&fake), ["intent", "attempt", "outcome", "recovered"]);
         assert_eq!(fake.pauses, VERIFY_PAUSES);
+        // Each re-read after a pause may read again: its last read is as old
+        // as the pause.
+        let rereads: Vec<_> = VERIFY_PAUSES
+            .iter()
+            .map(|&p| ("six".to_owned(), p))
+            .collect();
+        assert_eq!(fake.rereads, rereads);
         assert!(log.verifying.is_none());
         // Every read in the tick fails: no Recovered; later ticks re-read on
         // a short backoff and journal it then, with no second redeem.
@@ -3555,6 +3587,44 @@ mod tests {
         assert_eq!(last["event"], "unverified");
         assert_eq!(log.unverified_streak, 1);
         assert!(log.halted.is_none(), "one is not yet a halt");
+    }
+
+    #[test]
+    fn a_reset_that_restores_quota_later_clears_its_skip_and_the_count() {
+        // One earlier reset never restored quota: its account is skipped and
+        // the count is one.
+        let mut log = ResetLog {
+            unverified_streak: 1,
+            ..Default::default()
+        };
+        log.skip("one", AT + 2 * DAY);
+        // Every read in the redeeming step still shows the account
+        // exhausted; the next step's read shows room.
+        let still = cache(100.0, Some(6), vec![]);
+        let mut fake = Fake {
+            before: Some(cache(100.0, Some(6), vec![credit("c6", None)])),
+            after_reads: vec![still.clone(), still.clone(), still],
+            after: Some(cache(0.0, Some(7), vec![])),
+            responses: vec![Ok(serde_json::json!({"outcome": "reset"}))],
+            ..Default::default()
+        };
+        run(&mut fake, AutoReset::On, &mut log, AT);
+        assert_eq!(fake.redeemed.len(), 1);
+        assert!(log.verifying.is_some());
+        assert!(log.skipped("six", AT + DAY), "skipped while unverified");
+        assert_eq!(log.unverified_streak, 1);
+        let next = log.verifying.as_ref().unwrap().next_at;
+        run(&mut fake, AutoReset::On, &mut log, next);
+        assert!(
+            matches!(fake.journal.last(), Some(Event::Recovered { label, .. }) if label == "six"),
+            "{:?}",
+            fake.journal.last()
+        );
+        assert!(log.verifying.is_none());
+        assert_eq!(log.unverified_streak, 0, "a recovery resets the count");
+        assert!(!log.skipped("six", AT + DAY), "its skip is lifted");
+        assert!(log.skipped("one", AT + DAY), "another account's stays");
+        assert_eq!(fake.redeemed.len(), 1);
     }
 
     #[test]

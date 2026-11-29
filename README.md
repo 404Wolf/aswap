@@ -291,7 +291,8 @@ Read this before you enable it:
 - **Reads.** The reset step reads usage the ordinary way: the cached
   reading while it's fresh, honouring a failure's backoff and Codex's
   Retry-After. It reads again early only a reading taken before a
-  redemption, or one aswap marked limited.
+  redemption, one aswap marked limited, or, in the few seconds after a
+  redemption, a reading older than the pause before the next re-read.
 
 Try the dry run first. It logs `would reset codex:LABEL (weekly resets in …)`
 to the monitor's output and to the reset log, and spends nothing:

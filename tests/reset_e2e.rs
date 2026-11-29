@@ -41,7 +41,7 @@ label=auth.removeprefix('synthetic-')
 state=json.loads((dir/'state.json').read_text())
 weekly={'one':5,'two':2} if os.environ.get('ASWAP_TEST_FARTHEST')=='one' else {'one':2,'two':5}
 def limits(l):
-    used=100 if state.get(l,'exhausted')=='exhausted' else 0
+    used=0 if state.get(l,'exhausted')=='reset' else 100
     at=int(time.time())
     # Optionally the 5-hour window turns over within seconds, so a waiting
     # supervisor's next scheduled check comes soon.
@@ -62,11 +62,20 @@ if 'app-server' in args:
         if method=='initialize': result={}
         elif method=='model/list': result={'data':[{'id':'synthetic-model','model':'synthetic-model','isDefault':True}]}
         elif method=='account/rateLimits/read':
+            append('reads.jsonl',{'label':label,'state':state.get(label,'exhausted')})
+            if (dir/'reads-fail').exists():
+                print(json.dumps({'id':req['id'],'error':{'code':-32000,'message':'synthetic failure'}}),flush=True)
+                continue
             # Optionally, the first read after a reset is slow (3 s).
             if (dir/'slow-post-read').exists() and state.get(label)=='reset' and not (dir/'slow-read-done').exists():
                 (dir/'slow-read-done').write_text('')
                 time.sleep(3)
             result=limits(label)
+            # Optionally a reset shows only in the third read after it.
+            later={'late2':'late','late':'reset'}
+            if state.get(label) in later:
+                state[label]=later[state[label]]
+                (dir/'state.json').write_text(json.dumps(state))
         elif method=='account/rateLimitResetCredit/consume':
             if (dir/'slow-consume').exists(): time.sleep(2)
             key=req['params']['idempotencyKey']
@@ -79,7 +88,7 @@ if 'app-server' in args:
                 result={'outcome':'alreadyRedeemed'}
             else:
                 append('spends.jsonl',{'key':key,'label':label})
-                state[label]='reset'
+                state[label]='late2' if (dir/'late-recovery').exists() else 'reset'
                 (dir/'state.json').write_text(json.dumps(state))
                 result={'outcome':'reset'}
                 if spent_before_hang:
@@ -171,6 +180,13 @@ impl Fixture {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    /// Runs `child` and returns its stderr.
+    fn run_err(&self, child: &str) -> String {
+        let out = self.command(child, "0").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{child}\n{stderr}");
+        stderr
     }
     fn lines(&self, name: &str) -> Vec<Value> {
         fs::read_to_string(self.dir().join(name))
@@ -269,7 +285,12 @@ fn setup_child() {
     state.switch_interval_seconds = 0;
     let codex = state.auto.entry(Provider::Codex).or_default();
     codex.enabled = true;
-    codex.auto_reset = AutoReset::On;
+    let dir = PathBuf::from(std::env::var_os("ASWAP_TEST_DIR").unwrap());
+    codex.auto_reset = if dir.join("dry-run").exists() {
+        AutoReset::DryRun
+    } else {
+        AutoReset::On
+    };
     store.save(&state).unwrap();
 }
 
@@ -286,6 +307,20 @@ fn supervisor_child() {
         .collect();
     let code = aswap::runner::run(&store, Provider::Codex, Some("one"), &args, true).unwrap();
     assert_eq!(code, 0);
+}
+
+/// Reads every account's usage once, as an ordinary forced read would.
+#[test]
+fn usage_child() {
+    if !is_child("usage_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let state = store.load().unwrap();
+    for label in ["one", "two"] {
+        let account = store.account(&state, Provider::Codex, Some(label)).unwrap();
+        let _ = aswap::usage::cached_force(&store, &account, true);
+    }
 }
 
 #[test]
@@ -605,4 +640,61 @@ fn a_waiting_supervisor_redeems_at_a_later_check_when_its_first_step_was_skipped
     resumed_within(&fixture, supervisor, "two", 60);
     assert_eq!(fixture.lines("spends.jsonl").len(), 1);
     assert_eq!(fixture.lines("consumes.jsonl").len(), 1);
+}
+
+/// A reset step reads usage the ordinary way: an account whose reading is
+/// not due for a poll, or whose last read failed and is backing off, is not
+/// fetched.
+#[test]
+fn a_reset_step_fetches_no_reading_that_is_not_due() {
+    for failing in [false, true] {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir().join("dry-run"), "").unwrap();
+        if failing {
+            fs::write(fixture.dir().join("reads-fail"), "").unwrap();
+        }
+        fixture.run("setup_child", "0");
+        fixture.run("usage_child", "0");
+        let before = fixture.lines("reads.jsonl").len();
+        assert!(before >= 2, "{before}");
+        let step = fixture.run_err("tick_child");
+        if !failing {
+            assert!(step.contains("WouldReset"), "{step}");
+        }
+        assert_eq!(
+            fixture.lines("reads.jsonl").len(),
+            before,
+            "failing={failing}: {step}"
+        );
+        assert!(fixture.lines("consumes.jsonl").is_empty());
+    }
+}
+
+/// A reset that shows only in the third read after it is seen within the
+/// same step: each re-read after one of the step's pauses reads again
+/// rather than returning the reading taken before the pause.
+#[test]
+fn a_reset_that_shows_late_is_seen_by_the_steps_own_re_read() {
+    let fixture = Fixture::new();
+    fs::write(fixture.dir().join("late-recovery"), "").unwrap();
+    fixture.run("setup_child", "0");
+    fixture.run("usage_child", "0");
+    let step = fixture.run_err("tick_child");
+    assert_eq!(fixture.lines("spends.jsonl").len(), 1, "{step}");
+    let after: Vec<_> = fixture
+        .lines("reads.jsonl")
+        .into_iter()
+        .filter(|r| r["state"] != "exhausted")
+        .collect();
+    assert_eq!(after.len(), 3, "{after:?}");
+    let journal =
+        fs::read_to_string(fixture.dir().join("data/aswap/codex-resets.journal")).unwrap();
+    let events: Vec<Value> = journal
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|e| e["event"] == "recovered"),
+        "{events:?}\n{step}"
+    );
 }
