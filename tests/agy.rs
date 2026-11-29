@@ -100,7 +100,7 @@ if mode=='refresh':
     with token.open('w') as f: f.write(json.dumps(login))
     time.sleep(2.5)
     sys.exit(0)
-if mode=='launch': sys.exit(0)
+if mode.startswith('launch'): sys.exit(0)
 if mode=='individual':
     time.sleep(16)
     sys.stdout.write(notice); sys.stdout.flush()
@@ -360,12 +360,40 @@ fn a_redrawn_agy_notice_followed_by_work_never_switches() {
     assert_eq!(launches.len(), 1, "{launches:?}");
 }
 
-#[test]
-fn cached_agy_buckets_do_not_select_a_different_default_or_launch_account() {
-    let (launches, _, temp, _) = child("run_child", "launch");
-    assert_eq!(launches.len(), 1);
-    assert_eq!(launches[0]["account"], "one");
+/// Default `one` at 99% of its Gemini week (3p buckets: one unstarted, one
+/// at 10%), `two` healthy; threshold 90%. An --auto launch is judged by its
+/// model's family, from the cached readings (no quota read at launch). The
+/// monitor never moves the agy default.
+fn launch_with(mode: &str, args: &str) -> (Vec<Value>, tempfile::TempDir) {
+    let (launches, _, temp, _) = child_with("run_child", mode, args);
+    assert_eq!(launches.len(), 1, "{launches:?}");
     assert!(!temp.path().join("usage-reads").exists());
+    (launches, temp)
+}
+#[test]
+fn an_auto_gemini_launch_skips_a_default_over_the_threshold() {
+    let (launches, _) = launch_with("launch", r#"["--model","gemini-4-neon-xhigh"]"#);
+    assert_eq!(launches[0]["account"], "two");
+}
+#[test]
+fn an_auto_launch_without_a_model_judges_every_bucket() {
+    let (launches, _) = launch_with("launch", "[]");
+    assert_eq!(launches[0]["account"], "two");
+}
+#[test]
+fn an_auto_claude_launch_keeps_a_default_with_third_party_room() {
+    let (launches, _) = launch_with("launch", r#"["--model","claude-sonnet-4-6"]"#);
+    assert_eq!(launches[0]["account"], "one");
+}
+#[test]
+fn a_plain_launch_keeps_the_default() {
+    let (launches, _) = launch_with("launch-plain", r#"["--model","gemini-4-neon-xhigh"]"#);
+    assert_eq!(launches[0]["account"], "one");
+}
+#[test]
+fn an_explicit_account_is_kept_at_an_auto_launch() {
+    let (launches, _) = launch_with("launch-pinned", r#"["--model","gemini-4-neon-xhigh"]"#);
+    assert_eq!(launches[0]["account"], "one");
 }
 
 #[test]
@@ -413,21 +441,30 @@ fn run_child() {
             .join(Provider::Agy.auth_file());
         store::json_write(&path, &login("two@example.com", "2020-01-01T00:00:00Z")).unwrap();
     }
-    if mode == "launch" {
+    let launch = mode.starts_with("launch");
+    if launch {
         let mut state = store.load().unwrap();
         state.active.insert(Provider::Agy, "one".into());
         state.auto.entry(Provider::Agy).or_default().enabled = true;
         store.save(&state).unwrap();
-        for (label, percent) in [("one", 100.0), ("two", 5.0)] {
+        for (label, gemini, third_party) in [("one", 99.0, 10.0), ("two", 5.0, 0.0)] {
+            let window =
+                |name: &str, used: f64, minutes: u64, resets_at: u64| aswap::usage::Window {
+                    name: name.into(),
+                    used_percent: used,
+                    duration_minutes: Some(minutes),
+                    resets_at: Some(resets_at),
+                    codex_slot: None,
+                };
             let cache = aswap::usage::Cached {
                 usage: aswap::usage::Usage {
-                    windows: vec![aswap::usage::Window {
-                        name: "gemini-5h".into(),
-                        used_percent: percent,
-                        duration_minutes: Some(300),
-                        resets_at: Some(aswap::now() + 3600),
-                        codex_slot: None,
-                    }],
+                    windows: vec![
+                        window("gemini-weekly", gemini, 10080, aswap::now() + 86400),
+                        window("gemini-5h", 0.0, 300, aswap::now() + 3600),
+                        window("3p-weekly", third_party, 10080, aswap::now() + 86400),
+                        // Unstarted: agy's epoch.
+                        window("3p-5h", 0.0, 300, 0),
+                    ],
                     ..Default::default()
                 },
                 fetched_at: aswap::now(),
@@ -443,8 +480,9 @@ fn run_child() {
                 .is_none()
         );
     }
-    let pinned = (mode != "launch").then_some("one");
-    let code = aswap::runner::run(&store, Provider::Agy, pinned, &args, true).unwrap();
+    let pinned = (!launch || mode == "launch-pinned").then_some("one");
+    let auto = mode != "launch-plain";
+    let code = aswap::runner::run(&store, Provider::Agy, pinned, &args, auto).unwrap();
     // Every failover ends with account two's clean exit.
     assert_eq!(code, 0, "{mode}");
 }
