@@ -22,6 +22,9 @@ pub struct Gate {
     // Access token fingerprint prevents reusing a catalog after login replacement.
     checked: BTreeMap<String, (Vec<u8>, u64, bool)>,
     rejected: BTreeSet<String>,
+    /// An agy session's model family: its quota is judged by that family's
+    /// buckets only (None: unknown model, every bucket).
+    agy_family: Option<crate::agy::Family>,
 }
 fn request(home: &Path, overrides: &[String], method: &str, params: Value) -> Result<Value> {
     usage::codex_request(
@@ -73,6 +76,12 @@ fn option(arg: &str) -> (&str, Option<&str>) {
 }
 impl Gate {
     pub fn new(provider: Provider, args: &[String]) -> Result<Self> {
+        if provider == Provider::Agy {
+            return Ok(Self {
+                agy_family: crate::agy::session_model(args).and_then(crate::agy::model_family),
+                ..Self::default()
+            });
+        }
         if provider != Provider::Codex {
             return Ok(Self::default());
         }
@@ -322,6 +331,7 @@ impl Gate {
         current: &str,
         mut entries: Vec<(Account, Cached)>,
     ) -> Vec<(Account, Cached)> {
+        self.project(&mut entries);
         for (account, cache) in &mut entries {
             if account.label != current
                 && cache.used(now()).is_some()
@@ -338,12 +348,24 @@ impl Gate {
         current: &str,
         mut entries: Vec<(Account, Cached)>,
     ) -> Vec<(Account, Cached)> {
+        self.project(&mut entries);
         for (account, cache) in &mut entries {
             if account.label != current && !self.allows_cached(store, account) {
                 cache.error = Some("model-unavailable".into());
             }
         }
         entries
+    }
+    /// agy readings as the session's model family sees them.
+    fn project(&self, entries: &mut [(Account, Cached)]) {
+        let Some(family) = self.agy_family else {
+            return;
+        };
+        for (account, cache) in entries {
+            if account.provider == Provider::Agy {
+                crate::agy::for_family(cache, family);
+            }
+        }
     }
     pub fn report_none(&self) {
         if let Some(model) = &self.required {
