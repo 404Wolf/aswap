@@ -264,12 +264,14 @@ With Home Manager, on the designated host only:
 programs.aswap.agyKeepWeekly = {
   mode = "dry-run";        # then "on"; default "off" creates no unit
   host = "server";
-  # environment.XDG_DATA_HOME = "/home/me/.local/share/aswap-agy";  # the agy store, if separate
 };
 ```
 
 This adds the `aswap-agy-keep-weekly` service and a daily timer
-(`onCalendar`, default 06:00 UTC, plus up to an hour's random delay).
+(`onCalendar`, default 06:00 UTC, plus up to an hour's random delay). Like
+every agy command, the keeper opens the agy store that `[stores.agy]` in
+`~/.config/aswap/config.toml` names (or `ASWAP_AGY_HOME`); it needs no
+environment of its own.
 
 ## Codex usage-limit resets (opt-in)
 

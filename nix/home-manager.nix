@@ -230,12 +230,6 @@ in {
         default = "*-*-* 06:00:00 UTC";
         description = "When the daily check runs (systemd OnCalendar); a random delay of up to an hour is added.";
       };
-      environment = mkOption {
-        type = types.attrsOf types.str;
-        default = {};
-        example = { XDG_DATA_HOME = "/home/me/.local/share/aswap-agy"; };
-        description = "Environment for the keeper's aswap, so it opens the same store as the agy wrapper (for example a separate XDG_DATA_HOME).";
-      };
     };
   };
   config = mkIf cfg.enable {
@@ -289,8 +283,9 @@ in {
             "${cfg.package}/bin/aswap auto agy keep-weekly-model ${escapeExecArg cfg.agyKeepWeekly.model}"
             "${cfg.package}/bin/aswap auto agy keep-weekly ${cfg.agyKeepWeekly.mode}"
           ];
+          # Like every agy command, this opens the agy store that
+          # [stores.agy] in aswap's config.toml names; no extra environment.
           ExecStart = "${cfg.package}/bin/aswap auto agy keep-weekly-run";
-          Environment = lib.mapAttrsToList (name: value: "${name}=${value}") cfg.agyKeepWeekly.environment;
           # A prompt is bounded at 90 s; a run with several idle accounts
           # pauses 30 s between them.
           TimeoutStartSec = "30min";

@@ -99,7 +99,7 @@
                 autoswitch.codex = { enable = true; autoReset = "dry-run"; };
                 syncProfiles = { allow = [ "claude:personal" "codex:personal" ]; deny = [ "codex:personal" ]; };
                 retention = { enable = true; minAge = 3600; archiveDir = "/home/synthetic/retained"; ioPressureLimit = 24.5; };
-                agyKeepWeekly = { mode = "dry-run"; host = "synthetic-host"; environment.XDG_DATA_HOME = "/home/synthetic/agy-data"; };
+                agyKeepWeekly = { mode = "dry-run"; host = "synthetic-host"; };
               };
             } ];
           };
@@ -169,7 +169,6 @@
               "${package}/bin/aswap auto agy keep-weekly dry-run"
             ];
             assert pkgs.lib.hasSuffix " auto agy keep-weekly-run" (toString hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.ExecStart);
-            assert hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.Environment == [ "XDG_DATA_HOME=/home/synthetic/agy-data" ];
             assert hm.config.programs.waybar.settings.mainBar."custom/aswap".return-type == "json";
             pkgs.runCommand "aswap-home-manager" { nativeBuildInputs = [ pkgs.python3 ]; } ''
               python3 - ${hmPeer.config.xdg.configFile."aswap/config.toml".source} <<'PY'
