@@ -1522,8 +1522,14 @@ fn quota_fallback(
 
 fn report_quota_fallback(account: &Account, fallback: Option<(f64, f64)>) {
     if let Some((used, threshold)) = fallback {
+        // agy readings are judged by the session model's family.
+        let what = if account.provider == Provider::Agy {
+            "of the session model family's quota used"
+        } else {
+            "used"
+        };
         eprintln!(
-            "aswap: last-resort quota fallback to {}:{} ({used:.0}% used, soft threshold {threshold:.0}%); using remaining quota instead of waiting for reset",
+            "aswap: last-resort quota fallback to {}:{} ({used:.0}% {what}, soft threshold {threshold:.0}%); using remaining quota instead of waiting for reset",
             account.provider, account.label
         );
     }
