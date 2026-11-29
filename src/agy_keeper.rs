@@ -51,6 +51,9 @@ pub const ACCESS_MARGIN: u64 = 600;
 const MAX_OUTPUT: u64 = 256 * 1024;
 /// Records kept in the keeper's history.
 pub const HISTORY: usize = 100;
+/// The least time between two checks of one identity, on top of the UTC
+/// day: a check late one day and early the next is still too soon.
+pub const MIN_GAP: u64 = 20 * 3600;
 
 /// Whether `model` is a plain Gemini Flash chat model: never Pro, never a
 /// third-party model, never an image, speech or preview variant.
@@ -77,6 +80,9 @@ pub fn valid_model(model: &str) -> bool {
 pub struct Settings {
     pub mode: KeepWeekly,
     pub host: Option<String>,
+    /// The designated host's /etc/machine-id; both it and the host name
+    /// must match.
+    pub machine_id: Option<String>,
     pub model: String,
 }
 impl Settings {
@@ -84,6 +90,7 @@ impl Settings {
         Self {
             mode: auto.keep_weekly,
             host: auto.keep_weekly_host.clone(),
+            machine_id: auto.keep_weekly_machine_id.clone(),
             model: auto
                 .keep_weekly_model
                 .clone()
@@ -168,6 +175,12 @@ pub enum Outcome {
     Backoff,
     /// The account is held by a usage limit.
     Limited,
+    /// An earlier prompt succeeded but no weekly reset appeared after it:
+    /// the keeper gives up on this account until `keep-weekly off`.
+    NoWindowAfterSend,
+    /// The keeper's settings changed (turned off, another host or model)
+    /// during the run; nothing more was sent.
+    SettingsChanged,
 }
 impl Outcome {
     pub fn as_str(self) -> &'static str {
@@ -187,6 +200,8 @@ impl Outcome {
             Self::InUse => "in-use",
             Self::Backoff => "backoff",
             Self::Limited => "limited",
+            Self::NoWindowAfterSend => "no-window-after-send",
+            Self::SettingsChanged => "settings-changed",
         }
     }
 }
@@ -220,6 +235,10 @@ pub struct Entry {
     /// The UTC day (YYYY-MM-DD) of the last check; one check per day.
     pub day: Option<String>,
     pub last: Option<Record>,
+    /// A successful prompt left no weekly reset; no more prompts until
+    /// `keep-weekly off`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gave_up: bool,
 }
 
 /// `agy-keeper.json`: per-identity day markers and results, plus history.
@@ -270,6 +289,51 @@ pub trait Port {
     fn send(&mut self, label: &str, model: &str) -> Sent;
     fn save(&mut self, ledger: &Ledger) -> Result<()>;
     fn pause(&mut self, duration: Duration);
+    /// The keeper's settings as stored now, read again under the store
+    /// lock before each prompt.
+    fn settings(&mut self) -> Result<Settings>;
+}
+
+/// This machine, as the keeper's designation names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub hostname: String,
+    pub machine_id: String,
+}
+impl Machine {
+    pub fn here() -> Self {
+        let read = |path: &str| {
+            std::fs::read_to_string(path)
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default()
+        };
+        // A machine without /etc/machine-id (a container, a build sandbox)
+        // can name itself with ASWAP_MACHINE_ID.
+        let machine_id = Some(read("/etc/machine-id"))
+            .filter(|id| !id.is_empty())
+            .or_else(|| std::env::var("ASWAP_MACHINE_ID").ok())
+            .unwrap_or_default();
+        Self {
+            hostname: read("/proc/sys/kernel/hostname"),
+            machine_id,
+        }
+    }
+    /// Whether these settings designate this machine: its host name and
+    /// its machine id, both known.
+    pub fn designated(&self, settings: &Settings) -> bool {
+        !self.hostname.is_empty()
+            && !self.machine_id.is_empty()
+            && settings.host.as_deref() == Some(self.hostname.as_str())
+            && settings.machine_id.as_deref() == Some(self.machine_id.as_str())
+    }
+}
+/// Whether a re-read of the settings still allows the prompt `settings`
+/// planned.
+fn still_allowed(planned: &Settings, now: &Settings) -> bool {
+    now.mode == KeepWeekly::On
+        && now.host == planned.host
+        && now.machine_id == planned.machine_id
+        && now.model == planned.model
 }
 
 /// What one run did.
@@ -345,7 +409,7 @@ pub fn next_day(at: u64) -> u64 {
 pub fn step(
     port: &mut impl Port,
     settings: &Settings,
-    hostname: &str,
+    here: &Machine,
     candidates: Vec<Candidate>,
     ledger: &mut Ledger,
     at: u64,
@@ -353,9 +417,9 @@ pub fn step(
     if settings.mode == KeepWeekly::Off {
         return Ok(Run::Off);
     }
-    if settings.host.as_deref() != Some(hostname) {
+    if !here.designated(settings) {
         return Ok(Run::NotDesignated {
-            host: hostname.to_owned(),
+            host: here.hostname.clone(),
         });
     }
     if let Some(reason) = &ledger.halted {
@@ -396,14 +460,26 @@ pub fn step(
                 outcome: None,
             });
         }
-        if ledger.accounts.get(&key).and_then(|e| e.day.as_deref()) == Some(today.as_str()) {
+        let entry = ledger.accounts.get(&key);
+        let too_soon = if entry.and_then(|e| e.day.as_deref()) == Some(today.as_str()) {
+            Some("checked today")
+        } else if entry
+            .and_then(|e| e.last.as_ref())
+            .is_some_and(|last| at < last.at.saturating_add(MIN_GAP))
+        {
+            Some("checked within 20 h")
+        } else {
+            None
+        };
+        if let Some(reason) = too_soon {
             results.push(Report {
                 label: chosen.label,
-                skipped: Some("checked today".into()),
+                skipped: Some(reason.into()),
                 outcome: None,
             });
             continue;
         }
+        let gave_up = entry.is_some_and(|e| e.gave_up);
         // The day is taken now: whatever happens next, no second try today.
         ledger.accounts.entry(key.clone()).or_default().day = Some(today.clone());
         let mut record = Record {
@@ -413,7 +489,9 @@ pub fn step(
             ..Default::default()
         };
         let in_use = chosen.sessions > 0 || group.iter().any(|a| a.sessions > 0);
-        let outcome = if in_use {
+        let outcome = if gave_up {
+            Some(Outcome::NoWindowAfterSend)
+        } else if in_use {
             Some(Outcome::InUse)
         } else if chosen.cache.limit_block(at).is_some() {
             Some(Outcome::Limited)
@@ -460,6 +538,13 @@ pub fn step(
                 if sent_one {
                     port.pause(SPACING);
                 }
+                // Turned off, moved or changed while this run went on:
+                // send nothing more.
+                if !still_allowed(settings, &port.settings()?) {
+                    record.outcome = Some(Outcome::SettingsChanged);
+                    finish(port, ledger, &key, record, &mut results)?;
+                    break;
+                }
                 sent_one = true;
                 record.model = Some(settings.model.clone());
                 record.outcome = Some(Outcome::Pending);
@@ -488,6 +573,13 @@ pub fn step(
                         .probe(&chosen.label)
                         .ok()
                         .and_then(|usage| weekly_reset(&usage));
+                }
+                // A prompt that went through but started no window won't do
+                // better tomorrow: stop asking this account.
+                if record.outcome == Some(Outcome::Sent)
+                    && record.resets_after.is_none_or(|reset| reset <= at)
+                {
+                    ledger.accounts.entry(key.clone()).or_default().gave_up = true;
                 }
             }
         }
@@ -532,7 +624,8 @@ pub fn load(store: &Store) -> Result<Ledger> {
         Ok(Ledger::default())
     }
 }
-/// Sets the mode. `off` also clears a halt. Caller holds the store lock.
+/// Sets the mode. `off` also clears a halt and every account the keeper
+/// gave up on. Caller holds the store lock.
 pub fn set_mode(
     store: &Store,
     provider: Provider,
@@ -545,7 +638,11 @@ pub fn set_mode(
     settings.keep_weekly = mode;
     if mode == KeepWeekly::Off {
         let mut ledger = load(store)?;
-        if ledger.halted.take().is_some() {
+        let mut changed = ledger.halted.take().is_some();
+        for entry in ledger.accounts.values_mut() {
+            changed |= std::mem::take(&mut entry.gave_up);
+        }
+        if changed {
             store::json_write(&ledger_path(store), &ledger)?;
         }
     }
@@ -574,10 +671,17 @@ pub fn summary(store: &Store, auto: &Auto, accounts: &[Account], at: u64) -> ser
                 .as_ref()
                 .and_then(|e| e.day.as_deref())
                 .is_some_and(|d| d == day(at));
+            let after_day = if checked_today { next_day(at) } else { at };
+            let after_gap = entry
+                .as_ref()
+                .and_then(|e| e.last.as_ref())
+                .map_or(0, |last| last.at.saturating_add(MIN_GAP));
+            let gave_up = entry.as_ref().is_some_and(|e| e.gave_up);
             serde_json::json!({
                 "label": a.label,
+                "gave_up": gave_up,
                 "last": entry.and_then(|e| e.last),
-                "next_check_at": if checked_today { next_day(at) } else { at },
+                "next_check_at": after_day.max(after_gap),
             })
         })
         .collect();
@@ -636,6 +740,11 @@ pub fn status_lines(summary: &serde_json::Value, at: u64) -> Vec<String> {
         } else {
             format!("next check {}", when(next))
         };
+        let next = if row["gave_up"] == true {
+            "no window after a prompt; `keep-weekly off` to retry".to_owned()
+        } else {
+            next
+        };
         lines.push(format!("  {label}: {what} · {next}"));
     }
     lines
@@ -643,9 +752,11 @@ pub fn status_lines(summary: &serde_json::Value, at: u64) -> Vec<String> {
 
 /// This machine's host name.
 pub fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|h| h.trim().to_owned())
-        .unwrap_or_default()
+    Machine::here().hostname
+}
+/// This machine's /etc/machine-id.
+pub fn machine_id() -> String {
+    Machine::here().machine_id
 }
 
 fn identity_key(store: &Store, account: &Account) -> Option<String> {
@@ -670,13 +781,15 @@ pub fn tick(store: &Store) -> Result<Run> {
         )
     };
     let settings = Settings::from_auto(&auto);
-    let host = hostname();
-    // Off and other hosts read nothing.
+    let here = Machine::here();
+    // Off and other machines read nothing.
     if settings.mode == KeepWeekly::Off {
         return Ok(Run::Off);
     }
-    if settings.host.as_deref() != Some(host.as_str()) {
-        return Ok(Run::NotDesignated { host });
+    if !here.designated(&settings) {
+        return Ok(Run::NotDesignated {
+            host: here.hostname,
+        });
     }
     let Some(_exclusive) = exclusive(store)? else {
         return Ok(Run::Busy);
@@ -693,7 +806,7 @@ pub fn tick(store: &Store) -> Result<Run> {
     step(
         &mut StorePort { store, accounts },
         &settings,
-        &host,
+        &here,
         candidates,
         &mut ledger,
         at,
@@ -785,6 +898,13 @@ impl Port for StorePort<'_> {
     }
     fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+    fn settings(&mut self) -> Result<Settings> {
+        let _lock = self.store.lock()?;
+        let state = self.store.load()?;
+        Ok(Settings::from_auto(
+            &state.auto.get(&Provider::Agy).cloned().unwrap_or_default(),
+        ))
     }
 }
 
@@ -896,9 +1016,18 @@ fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
     let (Ok(out), Ok(err)) = (stdout.try_clone(), stderr.try_clone()) else {
         return sent;
     };
-    let Ok(mut child) = command.stdin(Stdio::null()).stdout(out).stderr(err).spawn() else {
+    use std::os::unix::process::CommandExt;
+    // Its own process group, so a deadline kills whatever agy started too.
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .process_group(0)
+        .spawn()
+    else {
         return sent;
     };
+    let group = i32::try_from(child.id()).unwrap_or(0);
     sent.started = true;
     let end = Instant::now() + deadline;
     let status = loop {
@@ -918,9 +1047,19 @@ fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
         Some(status) => sent.exit_status = status.code(),
         None => {
             sent.timed_out = true;
+            if group > 0 {
+                // SAFETY: killpg only sends a signal to the group agy leads.
+                unsafe { libc::killpg(group, libc::SIGKILL) };
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+    // Anything agy left running in its group ends with the turn. The group
+    // id stays agy's while any member lives, so this reaches no one else.
+    if group > 0 {
+        // SAFETY: as above; ESRCH (an empty group) is ignored.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
     }
     let read = |file: &mut std::fs::File| {
         let mut bytes = Vec::new();

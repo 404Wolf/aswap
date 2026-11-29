@@ -220,6 +220,11 @@ in {
         example = "host-a";
         description = "Host name (as /proc/sys/kernel/hostname reports it) of the one machine whose keeper may send; on any other host the keeper does nothing.";
       };
+      machineId = mkOption {
+        type = types.nullOr (types.strMatching "[0-9a-f]{32}");
+        default = null;
+        description = "That host's /etc/machine-id; required with a mode. The keeper sends only where both the host name and the machine id match, so a second machine with the same host name never sends.";
+      };
       model = mkOption {
         type = types.str;
         default = "gemini-3.8-flash-low";
@@ -238,6 +243,7 @@ in {
       { assertion = cfg.autoswitch.claude.autoReset == "off"; message = "aswap autoswitch.claude.autoReset: usage-limit resets are only supported for Codex"; }
       { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: only the monitor redeems resets"; }
       { assertion = cfg.agyKeepWeekly.mode == "off" || cfg.agyKeepWeekly.host != null; message = "aswap agyKeepWeekly.mode needs agyKeepWeekly.host: the one host whose keeper may send"; }
+      { assertion = cfg.agyKeepWeekly.mode == "off" || cfg.agyKeepWeekly.machineId != null; message = "aswap agyKeepWeekly.mode needs agyKeepWeekly.machineId (that host's /etc/machine-id): two machines with the same host name must not both send"; }
       { assertion = builtins.match "gemini-[0-9]+(\\.[0-9]+)*-flash(-low|-medium|-high|-extra-low|-lite)?" cfg.agyKeepWeekly.model != null; message = "aswap agyKeepWeekly.model must be a Gemini Flash model, such as gemini-3.8-flash-low"; }
     ];
     home.packages = [ cfg.package ];
@@ -280,6 +286,7 @@ in {
           UMask = "0077";
           ExecStartPre = [
             "${cfg.package}/bin/aswap auto agy keep-weekly-host ${escapeExecArg cfg.agyKeepWeekly.host}"
+            "${cfg.package}/bin/aswap auto agy keep-weekly-machine-id ${cfg.agyKeepWeekly.machineId}"
             "${cfg.package}/bin/aswap auto agy keep-weekly-model ${escapeExecArg cfg.agyKeepWeekly.model}"
             "${cfg.package}/bin/aswap auto agy keep-weekly ${cfg.agyKeepWeekly.mode}"
           ];

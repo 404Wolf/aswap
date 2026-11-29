@@ -82,6 +82,7 @@ fn keeper_child() {
         let auto = state.auto.entry(Provider::Agy).or_default();
         auto.keep_weekly = mode;
         auto.keep_weekly_host = host;
+        auto.keep_weekly_machine_id = Some(agy_keeper::machine_id());
         store.save(&state).unwrap();
     };
     // On, but another host is designated: nothing is read.
@@ -188,6 +189,7 @@ fn the_keeper_prompts_only_an_idle_account_once_per_day() {
         .env("GEMINI_API_KEY", "synthetic-alternate")
         .env("ASWAP_AGY_BIN", &agy)
         .env("ASWAP_KEEPER_CHILD", "1")
+        .env("ASWAP_MACHINE_ID", "0123456789abcdef0123456789abcdef")
         .env("ASWAP_TEST_CONTROL", &control)
         .stdin(std::process::Stdio::null())
         .output()

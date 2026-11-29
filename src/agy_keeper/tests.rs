@@ -6,13 +6,24 @@ use std::collections::VecDeque;
 /// A synthetic noon, 2031-03-10T12:00:00Z.
 const AT: u64 = 1_930_910_400;
 const HOST: &str = "synthetic-host";
+const MACHINE: &str = "0123456789abcdef0123456789abcdef";
 
 fn settings(mode: KeepWeekly) -> Settings {
     Settings {
         mode,
         host: Some(HOST.into()),
+        machine_id: Some(MACHINE.into()),
         model: MODEL.into(),
     }
+}
+fn machine(hostname: &str, machine_id: &str) -> Machine {
+    Machine {
+        hostname: hostname.into(),
+        machine_id: machine_id.into(),
+    }
+}
+fn here() -> Machine {
+    machine(HOST, MACHINE)
 }
 fn usage(reset: Option<u64>) -> Usage {
     Usage {
@@ -57,6 +68,10 @@ struct Fake {
     /// The ledger saved last when each prompt was sent.
     saved_at_send: Vec<Ledger>,
     pauses: Vec<Duration>,
+    /// What a re-read of the settings returns, per prompt about to go out;
+    /// past the end, the run's own settings.
+    reread: VecDeque<Settings>,
+    rereads: usize,
 }
 impl Fake {
     fn probe_returns(
@@ -105,6 +120,13 @@ impl Port for Fake {
     }
     fn pause(&mut self, duration: Duration) {
         self.pauses.push(duration);
+    }
+    fn settings(&mut self) -> Result<Settings> {
+        self.rereads += 1;
+        Ok(self
+            .reread
+            .pop_front()
+            .unwrap_or_else(|| settings(KeepWeekly::On)))
     }
 }
 fn outcome(run: &Run, label: &str) -> Option<Outcome> {
@@ -166,14 +188,27 @@ fn an_unstarted_epoch_or_passed_window_is_not_active() {
 #[test]
 fn off_or_another_host_reads_and_sends_nothing() {
     for (settings, host) in [
-        (settings(KeepWeekly::Off), HOST),
-        (settings(KeepWeekly::On), "other-host"),
+        (settings(KeepWeekly::Off), here()),
+        (settings(KeepWeekly::On), machine("other-host", MACHINE)),
+        // Another machine that shares the designated host's name.
+        (
+            settings(KeepWeekly::On),
+            machine(HOST, "fedcba9876543210fedcba9876543210"),
+        ),
+        (settings(KeepWeekly::On), machine(HOST, "")),
         (
             Settings {
                 host: None,
                 ..settings(KeepWeekly::On)
             },
-            HOST,
+            here(),
+        ),
+        (
+            Settings {
+                machine_id: None,
+                ..settings(KeepWeekly::On)
+            },
+            here(),
         ),
     ] {
         let mut fake = Fake::default().probe_returns("a", vec![Ok(usage(None))]);
@@ -181,7 +216,7 @@ fn off_or_another_host_reads_and_sends_nothing() {
         let run = step(
             &mut fake,
             &settings,
-            host,
+            &host,
             vec![candidate("a", "k1")],
             &mut ledger,
             AT,
@@ -206,7 +241,7 @@ fn an_account_without_a_weekly_window_gets_one_prompt_recorded_first() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![candidate("a", "k1")],
         &mut ledger,
         AT,
@@ -251,7 +286,7 @@ fn a_running_window_gets_no_prompt() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![cached, fresh],
         &mut ledger,
         AT,
@@ -277,7 +312,7 @@ fn aliases_of_one_identity_are_checked_once() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![stale, live, candidate("unknown", "x")],
         &mut ledger,
         AT,
@@ -300,7 +335,7 @@ fn an_account_naming_no_identity_is_never_sent_to() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![nameless],
         &mut ledger,
         AT,
@@ -328,7 +363,7 @@ fn one_check_per_identity_per_day_and_a_failure_waits_for_tomorrow() {
     let run = step(
         &mut fake,
         &on,
-        HOST,
+        &here(),
         vec![candidate("a", "k1")],
         &mut ledger,
         AT,
@@ -346,7 +381,7 @@ fn one_check_per_identity_per_day_and_a_failure_waits_for_tomorrow() {
         let run = step(
             &mut fake,
             &on,
-            HOST,
+            &here(),
             vec![candidate("a", "k1")],
             &mut ledger,
             later,
@@ -356,16 +391,16 @@ fn one_check_per_identity_per_day_and_a_failure_waits_for_tomorrow() {
     }
     assert_eq!(fake.calls(), calls);
 
-    // The next UTC day checks again.
+    // The next UTC day, 20 h or more later, checks again.
     fake.probes
         .insert("a".into(), vec![Ok(usage(None)), Ok(usage(None))].into());
     let run = step(
         &mut fake,
         &on,
-        HOST,
+        &here(),
         vec![candidate("a", "k1")],
         &mut ledger,
-        next_day(AT),
+        AT + 86_400,
     )
     .unwrap();
     assert_eq!(outcome(&run, "a"), Some(Outcome::SendFailed));
@@ -386,13 +421,14 @@ fn a_crash_after_the_pending_record_is_not_retried_today() {
                 outcome: Some(Outcome::Pending),
                 ..Default::default()
             }),
+            ..Default::default()
         },
     );
     let mut fake = Fake::default().probe_returns("a", vec![Ok(usage(None))]);
     step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![candidate("a", "k1")],
         &mut ledger,
         AT + 600,
@@ -408,7 +444,7 @@ fn dry_run_probes_and_logs_but_never_sends() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::DryRun),
-        HOST,
+        &here(),
         vec![candidate("a", "k1")],
         &mut ledger,
         AT,
@@ -433,7 +469,7 @@ fn a_stale_login_is_never_probed_unless_renewed() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![stale.clone()],
         &mut ledger,
         AT,
@@ -452,7 +488,7 @@ fn a_stale_login_is_never_probed_unless_renewed() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![stale],
         &mut ledger,
         AT,
@@ -478,7 +514,7 @@ fn busy_backing_off_limited_or_unusable_accounts_are_left_alone() {
     let run = step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![in_use, backoff, limited, missing, failing],
         &mut ledger,
         AT,
@@ -510,7 +546,7 @@ fn prompts_go_one_at_a_time_with_a_pause_between() {
     step(
         &mut fake,
         &settings(KeepWeekly::On),
-        HOST,
+        &here(),
         vec![
             candidate("a", "k1"),
             candidate("b", "k2"),
@@ -541,7 +577,7 @@ fn money_in_the_output_refuses_halts_and_stops_the_run() {
     let run = step(
         &mut fake,
         &on,
-        HOST,
+        &here(),
         vec![candidate("a", "k1"), candidate("b", "k2")],
         &mut ledger,
         AT,
@@ -553,7 +589,7 @@ fn money_in_the_output_refuses_halts_and_stops_the_run() {
     let run = step(
         &mut fake,
         &on,
-        HOST,
+        &here(),
         vec![candidate("b", "k2")],
         &mut ledger,
         next_day(AT),
@@ -575,7 +611,7 @@ fn a_non_flash_model_is_refused_before_anything_runs() {
         step(
             &mut fake,
             &pro,
-            HOST,
+            &here(),
             vec![candidate("a", "k1")],
             &mut ledger,
             AT
@@ -609,7 +645,7 @@ fn a_timeout_or_a_start_failure_is_recorded() {
         let run = step(
             &mut fake,
             &settings(KeepWeekly::On),
-            HOST,
+            &here(),
             vec![candidate("a", "k1")],
             &mut ledger,
             AT,
@@ -791,4 +827,190 @@ fn the_default_settings_keep_state_unchanged() {
     assert!(value.get("keep_weekly_host").is_none());
     assert_eq!(Settings::from_auto(&auto).mode, KeepWeekly::Off);
     assert_eq!(Settings::from_auto(&auto).model, MODEL);
+}
+
+#[test]
+fn settings_changed_mid_run_stop_before_the_next_prompt() {
+    let changes = [
+        settings(KeepWeekly::Off),
+        settings(KeepWeekly::DryRun),
+        Settings {
+            host: Some("other-host".into()),
+            ..settings(KeepWeekly::On)
+        },
+        Settings {
+            machine_id: None,
+            ..settings(KeepWeekly::On)
+        },
+        Settings {
+            model: "gemini-3.7-flash-low".into(),
+            ..settings(KeepWeekly::On)
+        },
+    ];
+    for changed in changes {
+        let mut fake = Fake {
+            // Still on for the first prompt; changed before the second.
+            reread: vec![settings(KeepWeekly::On), changed.clone()].into(),
+            ..Default::default()
+        }
+        .probe_returns("a", vec![Ok(usage(None)), Ok(usage(Some(AT + 9)))])
+        .probe_returns("b", vec![Ok(usage(None))])
+        .probe_returns("c", vec![Ok(usage(None))]);
+        let mut ledger = Ledger::default();
+        let run = step(
+            &mut fake,
+            &settings(KeepWeekly::On),
+            &here(),
+            vec![
+                candidate("a", "k1"),
+                candidate("b", "k2"),
+                candidate("c", "k3"),
+            ],
+            &mut ledger,
+            AT,
+        )
+        .unwrap();
+        assert_eq!(outcome(&run, "a"), Some(Outcome::Sent), "{changed:?}");
+        assert_eq!(outcome(&run, "b"), Some(Outcome::SettingsChanged));
+        assert_eq!(fake.sent.len(), 1, "{changed:?}");
+        // The run ends there: c is neither read nor recorded.
+        assert!(!fake.probed.contains(&"c".to_owned()));
+        assert!(!ledger.accounts.contains_key("k3"));
+        assert_eq!(fake.rereads, 2);
+    }
+}
+
+#[test]
+fn a_prompt_that_starts_no_window_gives_up_on_the_account_until_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().join("store")).unwrap();
+    // The prompt succeeds, but the weekly window still hasn't started.
+    let mut fake = Fake::default().probe_returns("a", vec![Ok(usage(None)), Ok(usage(Some(0)))]);
+    let mut ledger = Ledger::default();
+    let on = settings(KeepWeekly::On);
+    let run = step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        AT,
+    )
+    .unwrap();
+    assert_eq!(outcome(&run, "a"), Some(Outcome::Sent));
+    assert!(ledger.accounts["k1"].gave_up);
+
+    // Days later: no read, no prompt.
+    let later = AT + 3 * 86_400;
+    let run = step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        later,
+    )
+    .unwrap();
+    assert_eq!(outcome(&run, "a"), Some(Outcome::NoWindowAfterSend));
+    assert_eq!(fake.sent.len(), 1);
+    assert_eq!(fake.probed.len(), 2);
+
+    // `keep-weekly off` clears it.
+    store::json_write(&ledger_path(&store), &ledger).unwrap();
+    let mut auto = Auto::default();
+    set_mode(&store, Provider::Agy, &mut auto, KeepWeekly::Off).unwrap();
+    assert!(!load(&store).unwrap().accounts["k1"].gave_up);
+
+    // A prompt whose window did appear is no reason to give up.
+    let mut fake =
+        Fake::default().probe_returns("a", vec![Ok(usage(None)), Ok(usage(Some(AT + 60)))]);
+    let mut ledger = Ledger::default();
+    step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        AT,
+    )
+    .unwrap();
+    assert!(!ledger.accounts["k1"].gave_up);
+}
+
+#[test]
+fn checks_of_one_identity_are_at_least_20_hours_apart() {
+    let late = AT + 11 * 3600 + 30 * 60; // 23:30 UTC
+    let mut fake =
+        Fake::default().probe_returns("a", vec![Err("synthetic".into()), Err("synthetic".into())]);
+    let mut ledger = Ledger::default();
+    let on = settings(KeepWeekly::On);
+    step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        late,
+    )
+    .unwrap();
+    assert_eq!(fake.probed.len(), 1);
+    // The next UTC day, an hour later: still too soon.
+    let run = step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        late + 3600,
+    )
+    .unwrap();
+    assert_eq!(skipped(&run, "a").as_deref(), Some("checked within 20 h"));
+    assert_eq!(fake.probed.len(), 1);
+    // 20 hours after the last check: checked again.
+    step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        late + MIN_GAP,
+    )
+    .unwrap();
+    assert_eq!(fake.probed.len(), 2);
+}
+
+#[test]
+fn a_deadline_kills_what_the_prompt_started_too() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_file = root.path().join("grandchild");
+    let sent = run_bounded(
+        Command::new("sh").args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; wait",
+            "sh",
+            pid_file.to_str().unwrap(),
+        ]),
+        root.path(),
+        Duration::from_millis(500),
+    );
+    assert!(sent.timed_out);
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    // Gone, or a zombie waiting for its new parent to reap it.
+    let alive = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit(") ").next().map(|rest| !rest.starts_with('Z')))
+            .unwrap_or(false)
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !alive(),
+        "the prompt's background child outlived the deadline"
+    );
 }

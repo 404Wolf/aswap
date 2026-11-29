@@ -550,6 +550,7 @@ esac
     let cli = |args: &[&str]| {
         checked(
             t.command(Path::new(env!("CARGO_BIN_EXE_aswap")), args)
+                .env("ASWAP_MACHINE_ID", "0123456789abcdef0123456789abcdef")
                 .arg("--json")
                 .output()
                 .unwrap(),
@@ -565,6 +566,12 @@ esac
     let separate = t.read("agy-data/aswap/state.json");
     assert_eq!(separate["auto"]["agy"]["keep_weekly"], "dry-run");
     assert_eq!(separate["auto"]["agy"]["keep_weekly_host"], host.trim());
+    // Set on the host itself, the designation pins this machine too.
+    let machine = separate["auto"]["agy"]["keep_weekly_machine_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(machine.len(), 32);
     let ledger = t.read("agy-data/aswap/agy-keeper.json");
     assert_eq!(ledger["history"][0]["outcome"], "would-send");
     assert!(t.read("data/aswap/state.json")["auto"]["agy"].is_null());

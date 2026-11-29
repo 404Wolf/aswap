@@ -100,7 +100,7 @@ enum Action {
         #[arg(value_enum, required = true)]
         action: Option<AutoAction>,
         #[arg(
-            help = "Percentage for threshold; text or off for resume-prompt; headroom or weekly-reset for prefer; off, dry-run or on for reset (Codex only); account label for reserve or unreserve; off, dry-run or on for keep-weekly, a host name or none for keep-weekly-host, a Gemini Flash model for keep-weekly-model (agy only)"
+            help = "Percentage for threshold; text or off for resume-prompt; headroom or weekly-reset for prefer; off, dry-run or on for reset (Codex only); account label for reserve or unreserve; off, dry-run or on for keep-weekly, a host name or none for keep-weekly-host, a machine id or none for keep-weekly-machine-id, a Gemini Flash model for keep-weekly-model (agy only)"
         )]
         value: Option<String>,
         #[arg(
@@ -172,8 +172,12 @@ enum AutoAction {
     /// Agy: send one minimal Flash prompt, once a day, to an account with no
     /// running weekly window (off, dry-run or on; default off).
     KeepWeekly,
-    /// Agy: the one host whose keeper may send (a host name, or none).
+    /// Agy: the one host whose keeper may send (a host name, or none). Set
+    /// on that host, it also records its /etc/machine-id.
     KeepWeeklyHost,
+    /// Agy: the designated host's /etc/machine-id (or none), when it is
+    /// given explicitly.
+    KeepWeeklyMachineId,
     /// Agy: the Gemini Flash model the keeper uses.
     KeepWeeklyModel,
     /// Agy: run the keeper's daily check now (the systemd timer runs this).
@@ -703,11 +707,12 @@ fn execute(cli: Cli) -> Result<i32> {
                     | AutoAction::Unreserve
                     | AutoAction::KeepWeekly
                     | AutoAction::KeepWeeklyHost
+                    | AutoAction::KeepWeeklyMachineId
                     | AutoAction::KeepWeeklyModel
             ) != value.is_some()
             {
                 return Err(Error(
-                    "threshold requires a percentage; resume-prompt requires text or off; prefer requires headroom or weekly-reset; reset requires off, dry-run or on; reserve and unreserve require an account label; keep-weekly requires off, dry-run or on; keep-weekly-host requires a host name or none; keep-weekly-model requires a Gemini Flash model; other actions take no value",
+                    "threshold requires a percentage; resume-prompt requires text or off; prefer requires headroom or weekly-reset; reset requires off, dry-run or on; reserve and unreserve require an account label; keep-weekly requires off, dry-run or on; keep-weekly-host requires a host name or none; keep-weekly-machine-id requires a machine id or none; keep-weekly-model requires a Gemini Flash model; other actions take no value",
                 ));
             }
             match action {
@@ -737,12 +742,14 @@ fn execute(cli: Cli) -> Result<i32> {
                 | AutoAction::Reset
                 | AutoAction::KeepWeekly
                 | AutoAction::KeepWeeklyHost
+                | AutoAction::KeepWeeklyMachineId
                 | AutoAction::KeepWeeklyModel
                 | AutoAction::ResumePrompt => {
                     if matches!(
                         action,
                         AutoAction::KeepWeekly
                             | AutoAction::KeepWeeklyHost
+                            | AutoAction::KeepWeeklyMachineId
                             | AutoAction::KeepWeeklyModel
                     ) && provider != Provider::Agy
                     {
@@ -790,7 +797,26 @@ fn execute(cli: Cli) -> Result<i32> {
                             {
                                 return Err(Error("keep-weekly-host must be a host name or none"));
                             }
+                            // Named on the host itself, the designation also
+                            // pins this machine, so another one with the same
+                            // name never sends.
+                            let here = aswap::agy_keeper::Machine::here();
+                            settings.keep_weekly_machine_id = (host == here.hostname
+                                && !here.machine_id.is_empty())
+                            .then_some(here.machine_id);
                             settings.keep_weekly_host = (host != "none").then_some(host);
+                        }
+                        AutoAction::KeepWeeklyMachineId => {
+                            let id = value.unwrap();
+                            if id != "none"
+                                && (id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+                            {
+                                return Err(Error(
+                                    "keep-weekly-machine-id must be a 32-digit /etc/machine-id or none",
+                                ));
+                            }
+                            settings.keep_weekly_machine_id =
+                                (id != "none").then(|| id.to_ascii_lowercase());
                         }
                         AutoAction::KeepWeeklyModel => {
                             let model = value.unwrap();

@@ -99,7 +99,7 @@
                 autoswitch.codex = { enable = true; autoReset = "dry-run"; };
                 syncProfiles = { allow = [ "claude:personal" "codex:personal" ]; deny = [ "codex:personal" ]; };
                 retention = { enable = true; minAge = 3600; archiveDir = "/home/synthetic/retained"; ioPressureLimit = 24.5; };
-                agyKeepWeekly = { mode = "dry-run"; host = "synthetic-host"; };
+                agyKeepWeekly = { mode = "dry-run"; host = "synthetic-host"; machineId = "0123456789abcdef0123456789abcdef"; };
               };
             } ];
           };
@@ -165,6 +165,7 @@
             assert hmPeer.config.systemd.user.timers.aswap-agy-keep-weekly.Timer.Persistent;
             assert hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.ExecStartPre == [
               "${package}/bin/aswap auto agy keep-weekly-host \"synthetic-host\""
+              "${package}/bin/aswap auto agy keep-weekly-machine-id 0123456789abcdef0123456789abcdef"
               "${package}/bin/aswap auto agy keep-weekly-model \"gemini-3.8-flash-low\""
               "${package}/bin/aswap auto agy keep-weekly dry-run"
             ];

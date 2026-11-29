@@ -36,6 +36,10 @@ pub struct Auto {
     /// The one host whose keeper may send; none means no host may.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_weekly_host: Option<String>,
+    /// That host's /etc/machine-id, so a second machine with the same host
+    /// name never sends; none means no machine may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_weekly_machine_id: Option<String>,
     /// The Flash model the keeper asks; none means `agy_keeper::MODEL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_weekly_model: Option<String>,
@@ -117,6 +121,7 @@ impl Default for Auto {
             auto_reset: AutoReset::Off,
             keep_weekly: KeepWeekly::Off,
             keep_weekly_host: None,
+            keep_weekly_machine_id: None,
             keep_weekly_model: None,
             extra: Default::default(),
         }
