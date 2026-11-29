@@ -77,11 +77,7 @@ fn every_stored_cache_is_a_known_reading() {
 #[test]
 fn the_exhausted_default_is_over_the_threshold_and_left_for_the_healthy_account() {
     let entries = gemini_session();
-    let second = &entries
-        .iter()
-        .find(|(a, _)| a.label == "acct-c")
-        .unwrap()
-        .1;
+    let second = &entries.iter().find(|(a, _)| a.label == "acct-c").unwrap().1;
     assert_eq!(second.used(AT), Some(100.0));
     let unforced = usage::choose("acct-c", &entries, &settings(), AT, false, None);
     assert_healthy(&entries, unforced);

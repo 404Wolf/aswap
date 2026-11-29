@@ -115,8 +115,22 @@ pub fn session_model(args: &[String]) -> Option<&str> {
 /// names one (it follows an in-session /model). None when the transcript
 /// is missing or names none. Only the last 256 KiB are read.
 pub fn transcript_model(path: &Path) -> Option<String> {
-    let _ = path;
-    None
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(std::io::SeekFrom::Start(len.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let step: Value = serde_json::from_str(line).ok()?;
+            step.get("model")?
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 /// A reading as the session's family sees it: the other family's buckets

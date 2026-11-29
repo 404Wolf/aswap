@@ -507,6 +507,14 @@ pub fn run(
                             .and_then(crate::session::rollout_model),
                         auto_args.as_mut().map(|a| &mut a.sticky),
                     );
+                    if provider == Provider::Agy {
+                        models.follow_agy(
+                            tracker
+                                .as_ref()
+                                .and_then(|t| t.transcript())
+                                .and_then(|p| crate::agy::transcript_model(&p)),
+                        );
+                    }
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
                     let entries = models.filter(store, &account.label, entries);
@@ -714,6 +722,14 @@ pub fn run(
                             .and_then(crate::session::rollout_model),
                         auto_args.as_mut().map(|a| &mut a.sticky),
                     );
+                    if provider == Provider::Agy {
+                        models.follow_agy(
+                            tracker
+                                .as_ref()
+                                .and_then(|t| t.transcript())
+                                .and_then(|p| crate::agy::transcript_model(&p)),
+                        );
+                    }
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
                     let entries = models.filter(store, &account.label, entries);
@@ -782,6 +798,14 @@ pub fn run(
                                 .and_then(crate::session::rollout_model),
                             auto_args.as_mut().map(|a| &mut a.sticky),
                         );
+                        if provider == Provider::Agy {
+                            models.follow_agy(
+                                tracker
+                                    .as_ref()
+                                    .and_then(|t| t.transcript())
+                                    .and_then(|p| crate::agy::transcript_model(&p)),
+                            );
+                        }
                         let (entries, settings) = observations(store, provider)?;
                         wake.schedule(&entries, rejected.next_lapse(now()), now());
                         let entries = models.filter(store, &account.label, entries);

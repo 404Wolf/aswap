@@ -359,7 +359,9 @@ impl Gate {
     /// An agy session's model changed in the TUI (/model): judge it by the
     /// new model's family from now on (unknown: every bucket).
     pub fn follow_agy(&mut self, model: Option<String>) {
-        let _ = model;
+        if let Some(model) = model.and_then(|m| model_name(&m).ok()) {
+            self.agy_family = crate::agy::model_family(&model);
+        }
     }
     /// agy readings as the session's model family sees them.
     fn project(&self, entries: &mut [(Account, Cached)]) {
