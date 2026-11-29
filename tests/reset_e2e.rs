@@ -2,8 +2,10 @@
 //! with every account exhausted, the monitor redeems one reset, once, on the
 //! account whose weekly window resets farthest away, and the supervisor
 //! waiting on the limit resumes its session there. A monitor that dies
-//! mid-request resends the same idempotency key. No real Codex and no real
-//! reset: the fake counts "spends" per key.
+//! mid-request resends the same idempotency key. A supervisor waiting with
+//! no monitor redeems it itself, and monitors and supervisors together spend
+//! one reset. No real Codex and no real reset: the fake counts "spends" per
+//! key.
 use aswap::{
     coordination,
     provider::{self, Provider},
@@ -27,7 +29,8 @@ const ID: &str = "11111111-2222-4333-8444-555555555555";
 /// idempotency key (`spends.jsonl`), logging every request
 /// (`consumes.jsonl`). With ASWAP_TEST_HANG=1 the first request for a key is
 /// left unanswered (unspent), as if the monitor died before the reply. A
-/// session on account `one` hits its limit and exits; a resumed one exits 0.
+/// session on an exhausted account hits its limit and exits; one on an
+/// account with room (reset) exits 0.
 const FAKE_CODEX: &str = r##"import json, os, pathlib, sys, time
 dir=pathlib.Path(os.environ['ASWAP_TEST_DIR'])
 home=pathlib.Path(os.environ['CODEX_HOME'])
@@ -62,6 +65,7 @@ if 'app-server' in args:
                 time.sleep(3)
             result=limits(label)
         elif method=='account/rateLimitResetCredit/consume':
+            if (dir/'slow-consume').exists(): time.sleep(2)
             key=req['params']['idempotencyKey']
             seen=[c for c in lines('consumes.jsonl') if c['key']==key]
             append('consumes.jsonl',{'key':key,'label':label,'credit':req['params']['creditId']})
@@ -84,7 +88,7 @@ if 'app-server' in args:
 append('launches.jsonl',{'label':label,'args':args})
 transcript=home/'sessions'/'2026'/'01'/'01'/('rollout-synthetic-'+os.environ['ASWAP_TEST_ID']+'.jsonl')
 transcript.parent.mkdir(parents=True,exist_ok=True)
-if 'resume' in args and (dir/'spends.jsonl').exists():
+if 'resume' in args and state.get(label)=='reset':
     sys.exit(0)
 transcript.write_text('synthetic conversation\n')
 print("■ You've hit your usage limit. Try again later.",flush=True)
@@ -127,6 +131,9 @@ impl Fixture {
         self.t.path()
     }
     fn command(&self, child: &str, hang: &str) -> Command {
+        self.command_for(child, hang, ID)
+    }
+    fn command_for(&self, child: &str, hang: &str, id: &str) -> Command {
         let farthest = if self.dir().join("farthest-one").exists() {
             "one"
         } else {
@@ -145,10 +152,11 @@ impl Fixture {
             .env("CLAUDE_CONFIG_DIR", self.dir().join("claude"))
             .env("ASWAP_CODEX_BIN", &self.fake)
             .env("ASWAP_TEST_DIR", self.dir())
-            .env("ASWAP_TEST_ID", ID)
+            .env("ASWAP_TEST_ID", id)
             .env("ASWAP_RESET_CHILD", child)
             .env("ASWAP_TEST_HANG", hang)
             .env("ASWAP_TEST_FARTHEST", farthest)
+            .env("ASWAP_TRACE_SELECTION", "1")
             .stdin(Stdio::null());
         command
     }
@@ -168,8 +176,42 @@ impl Fixture {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
-    /// Starts the supervisor and waits until it waits on the limit.
+    /// A supervisor for session `id` on account one, which is at its limit.
+    fn supervisor(&self, id: &str) -> Supervisor {
+        Supervisor(
+            self.command_for("supervisor_child", "0", id)
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(self.dir().join(format!("supervisor-{id}.log"))).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    }
+    /// Holds the reset lock, so only the test's own monitor ticks redeem: a
+    /// waiting supervisor would otherwise redeem first (it skips a reset
+    /// step while another process holds the lock).
+    fn hold_reset_lock(&self) -> fs::File {
+        use fs2::FileExt;
+        let dir = self.dir().join("data/aswap");
+        fs::create_dir_all(&dir).unwrap();
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("codex-reset.lock"))
+            .unwrap();
+        fs::set_permissions(
+            dir.join("codex-reset.lock"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        file.lock_exclusive().unwrap();
+        file
+    }
+    /// Starts the supervisor and waits until it waits on the limit. Until
+    /// then the test holds the reset lock, so the supervisor's own reset step
+    /// passes and the test's monitor ticks decide.
     fn waiting_supervisor(&self) -> (Supervisor, std::sync::mpsc::Receiver<String>) {
+        let _monitor_only = self.hold_reset_lock();
         let mut child = Supervisor(
             self.command("supervisor_child", "0")
                 .stdout(Stdio::null())
@@ -234,7 +276,8 @@ fn supervisor_child() {
         return;
     }
     let store = Store::from_env().unwrap();
-    let args: Vec<String> = ["resume", ID, "--model", "synthetic-model"]
+    let id = std::env::var("ASWAP_TEST_ID").unwrap();
+    let args: Vec<String> = ["resume", id.as_str(), "--model", "synthetic-model"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -432,4 +475,113 @@ fn a_monitor_that_dies_before_the_post_reset_read_resumes_it_next_tick() {
     fixture.run("tick_child", "0");
     assert_eq!(fixture.lines("spends.jsonl").len(), 1, "no second spend");
     resumed_within(&fixture, supervisor, "one", 10);
+}
+
+/// Waits for a supervisor to end and checks it resumed its own session.
+fn ended_resumed(fixture: &Fixture, mut supervisor: Supervisor, id: &str, label: &str) {
+    let end = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = supervisor.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < end,
+            "the supervisor of {id} never resumed; launches: {:?}\n{}",
+            fixture.lines("launches.jsonl"),
+            fs::read_to_string(fixture.dir().join(format!("supervisor-{id}.log")))
+                .unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success());
+    let resumed = fixture.lines("launches.jsonl").into_iter().any(|l| {
+        l["label"] == label
+            && serde_json::from_value::<Vec<String>>(l["args"].clone()).unwrap()[..2]
+                == ["resume".to_owned(), id.to_owned()]
+    });
+    assert!(resumed, "{id} never resumed on {label}");
+}
+
+#[test]
+fn a_waiting_supervisor_redeems_one_reset_itself_without_a_monitor() {
+    // No monitor runs at all: the supervisor waiting on an exhausted pool
+    // makes the reset step itself, spends one reset and resumes.
+    let fixture = Fixture::new();
+    fixture.run("setup_child", "0");
+    let supervisor = fixture.supervisor(ID);
+    ended_resumed(&fixture, supervisor, ID, "two");
+    let spends = fixture.lines("spends.jsonl");
+    assert_eq!(spends.len(), 1, "{spends:?}");
+    assert_eq!(spends[0]["label"], "two");
+    assert_eq!(fixture.lines("consumes.jsonl").len(), 1);
+}
+
+#[test]
+fn two_monitors_and_two_supervisors_spend_exactly_one_reset() {
+    // Two sessions at their limit and two monitors ticking, all at once,
+    // with a slow redeem reply so they overlap: one request, one reset.
+    const OTHER: &str = "11111111-2222-4333-8444-666666666666";
+    let fixture = Fixture::new();
+    fs::write(fixture.dir().join("slow-consume"), "").unwrap();
+    fixture.run("setup_child", "0");
+    let first = fixture.supervisor(ID);
+    let second = fixture.supervisor(OTHER);
+    let monitors: Vec<_> = (0..2)
+        .map(|_| {
+            let commands: Vec<Command> = (0..12)
+                .map(|_| fixture.command("tick_child", "0"))
+                .collect();
+            std::thread::spawn(move || {
+                for mut command in commands {
+                    let out = command.output().unwrap();
+                    assert!(out.status.success());
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+        })
+        .collect();
+    ended_resumed(&fixture, first, ID, "two");
+    ended_resumed(&fixture, second, OTHER, "two");
+    for monitor in monitors {
+        monitor.join().unwrap();
+    }
+    let consumes = fixture.lines("consumes.jsonl");
+    assert_eq!(consumes.len(), 1, "one request in all: {consumes:?}");
+    assert_eq!(fixture.lines("spends.jsonl").len(), 1);
+    // Both supervisors took part: each made its own reset step.
+    for id in [ID, OTHER] {
+        let log = fs::read_to_string(fixture.dir().join(format!("supervisor-{id}.log"))).unwrap();
+        assert!(log.contains("aswap: reset step="), "{id}: {log}");
+    }
+}
+
+#[test]
+fn two_supervisors_without_a_monitor_spend_exactly_one_reset() {
+    const OTHER: &str = "11111111-2222-4333-8444-777777777777";
+    let fixture = Fixture::new();
+    fs::write(fixture.dir().join("slow-consume"), "").unwrap();
+    fixture.run("setup_child", "0");
+    let first = fixture.supervisor(ID);
+    let second = fixture.supervisor(OTHER);
+    ended_resumed(&fixture, first, ID, "two");
+    ended_resumed(&fixture, second, OTHER, "two");
+    let consumes = fixture.lines("consumes.jsonl");
+    assert_eq!(consumes.len(), 1, "one request in all: {consumes:?}");
+    assert_eq!(fixture.lines("spends.jsonl").len(), 1);
+}
+
+#[test]
+fn a_pool_with_room_spends_nothing() {
+    // Account two has room: the session moves there and no reset is spent.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("state.json"),
+        r#"{"one":"exhausted","two":"reset"}"#,
+    )
+    .unwrap();
+    fixture.run("setup_child", "0");
+    let supervisor = fixture.supervisor(ID);
+    ended_resumed(&fixture, supervisor, ID, "two");
+    fixture.run("tick_child", "0");
+    assert!(fixture.lines("consumes.jsonl").is_empty());
 }

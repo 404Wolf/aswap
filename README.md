@@ -265,11 +265,21 @@ Read this before you enable it:
   billing, upgrades, credits or extra usage, aswap refuses and stops
   redeeming until you run `aswap auto codex reset off`. The halt is
   journaled first, so it survives a crash.
-- **Who.** Only the monitor (`aswap auto codex watch`, the `aswap-codex`
-  service) on the refresh owner redeems; sync followers never do. The
-  guarantees hold within that one data directory; nothing coordinates across
-  machines beyond the single refresh owner. With Home Manager, `autoReset`
-  needs `autoswitch.codex.enable = true`.
+- **Who.** On the refresh owner, the monitor (`aswap auto codex watch`, the
+  `aswap-codex` service) redeems, and so does a `run --auto` supervisor
+  while it waits with no account to go to, so a reset doesn't depend on the
+  monitor running. Both make the same reset step, under one reset lock and
+  journal, so together they spend at most one reset per decision. Sync
+  followers never redeem. The guarantees hold within that one data
+  directory; nothing coordinates across machines beyond the single refresh
+  owner. With Home Manager, `autoReset` needs `autoswitch.codex.enable =
+  true`.
+- **Older aswap builds never redeem.** In `state.json` the mode is stored as
+  `auto_reset_mode`; `auto_reset`, the field builds before the reset journal
+  read, says `dry-run` when the mode is `on`, so an older monitor or
+  supervisor only logs. An older build's `reset off` still turns it off for
+  every build, and an `on` it wrote counts as `dry-run` here. Upgrade every
+  aswap on the refresh owner before relying on `on`.
 
 Try the dry run first. It logs `would reset codex:LABEL (weekly resets in …)`
 to the monitor's output and to the reset log, and spends nothing:

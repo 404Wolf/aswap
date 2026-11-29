@@ -786,15 +786,25 @@ pub fn run(
         };
         // A CLI may exit on a limit instead of leaving a dialog open. Keep
         // the supervisor and exact resume argv until any account recovers.
+        // No account has room: this supervisor may redeem a reset itself,
+        // once as it starts waiting and then at each check.
+        let mut reset_now = true;
         let (next, next_lease, fallback) = loop {
             while quota_wait && (target.is_none() || restarts.capped()) {
                 wake.poke(&mut reset_log, store, provider);
+                if reset_now && target.is_none() {
+                    reset_now = false;
+                    reset_step(store, provider);
+                }
                 if wake.due(now()) {
                     let decided = (|| -> Result<Option<Account>> {
                         if rejected_as.is_none() {
                             rejected.reject(store, &account, true)?;
                             usage::mark_limited(store, &account)?;
                             rejected_as = Some(true);
+                        }
+                        if target.is_none() {
+                            reset_step(store, provider);
                         }
                         // At a switch only: resume the model the session last ran.
                         models.follow(
@@ -1391,6 +1401,27 @@ fn current_quota_available(store: &Store, account: &Account) -> bool {
         trace_candidate(account, &cache, 100.0, at);
     }
     available
+}
+
+/// A waiting supervisor's reset step, so a reset doesn't depend on a
+/// monitor running. It is the monitor's own step (`reset::tick`): the same
+/// mode, refresh-owner check, reset lock and journal, so monitors and
+/// supervisors together spend at most one reset per decision. Failures are
+/// reported and retried at the next check.
+fn reset_step(store: &Store, provider: Provider) {
+    match crate::reset::tick(store, provider) {
+        Ok(step) => {
+            if trace_selection_enabled() {
+                eprintln!("aswap: reset step={step:?}");
+            }
+            if let Some(message) = step.as_ref().and_then(|s| s.message(now())) {
+                eprintln!("{message}");
+            }
+        }
+        Err(err) => {
+            eprintln!("aswap: usage reset check failed ({err}); retrying at the next check")
+        }
+    }
 }
 
 fn trace_selection_enabled() -> bool {

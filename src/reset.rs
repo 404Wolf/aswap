@@ -1814,9 +1814,12 @@ impl Port for StorePort<'_> {
     }
 }
 
-/// One monitor tick: reads every Codex account's usage through the shared
-/// cache and runs one step. Off reads nothing. A second process skips the
-/// tick while another holds the reset lock.
+/// One reset step: reads every Codex account's usage through the shared
+/// cache and runs one step. The monitor runs it every tick, and a `run
+/// --auto` supervisor while no account has room; both go through this one
+/// function, so the same mode, refresh-owner check, reset lock and journal
+/// apply. Off reads nothing, nor does a follower. A second process skips the
+/// step while another holds the reset lock.
 pub fn tick(store: &Store, provider: Provider) -> Result<Option<Step>> {
     let settings = {
         let _lock = store.lock()?;
@@ -1834,6 +1837,11 @@ pub fn tick(store: &Store, provider: Provider) -> Result<Option<Step>> {
         return Ok(None);
     };
     let follower = crate::coordination::follower(store)?;
+    if follower {
+        return Ok(Some(Step::Held {
+            hold: Hold::Follower,
+        }));
+    }
     let (entries, settings) = crate::runner::observations(store, provider)?;
     let mut log = {
         let _lock = store.lock()?;
