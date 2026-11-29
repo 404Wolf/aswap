@@ -302,10 +302,30 @@ fn sandbox_in(parent: Option<&Path>) -> Result<tempfile::TempDir> {
     }
     Ok(temporary)
 }
+/// A sandboxed agy is killed if aswap dies, so a killed aswap never leaves
+/// it running (with a whole login, for a renewal) or orphaned.
+fn die_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid and prctl are async-signal-safe; nothing is allocated.
+    let parent = unsafe { libc::getpid() };
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // aswap may have died before prctl took effect.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
 /// agy in a sandbox: nothing of the user's environment but PATH and the
 /// TLS roots, everything else inside `root`.
 fn sandboxed(root: &Path, make_command: &impl Fn(&Path) -> Command) -> Command {
     let mut command = make_command(&root.join(".gemini"));
+    die_with_parent(&mut command);
     let program = command.get_program().to_owned();
     command.env_clear().current_dir(root).env("HOME", root);
     command.env("ASWAP_AGY_BIN", program);
@@ -452,6 +472,19 @@ thread_local! {
 
 /// Whether a renewal of this account could ask Google now: a refreshable
 /// login, not revoked, past its cooldown. Reads only local files.
+/// Whether a renewal of this account is due and could ask Google now: a
+/// stale login that `renewal_may_ask`. Reads only local files.
+pub fn renewal_due(store: &store::Store, account: &store::Account, at: u64) -> bool {
+    account.provider == crate::provider::Provider::Agy
+        && store
+            .profile(account.provider, &account.label)
+            .ok()
+            .and_then(|p| store::json_read::<Value>(&p.join(AUTH_FILE)).ok())
+            .is_some_and(|login| {
+                expires_at(&login).is_none_or(|expiry| expiry <= at.saturating_add(RENEW_MARGIN))
+            })
+        && renewal_may_ask(store, account, at)
+}
 pub(crate) fn renewal_may_ask(store: &store::Store, account: &store::Account, at: u64) -> bool {
     let Ok(profile) = store.profile(account.provider, &account.label) else {
         return false;

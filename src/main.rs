@@ -259,7 +259,18 @@ impl Snapshot<'_> {
     }
 }
 
+/// How many stale agy logins one snapshot may renew (`None`: any, one at a
+/// time). Waybar's background refreshes renew at most one per call.
 fn snapshot(stores: &[Store], filter: Option<Provider>, refresh: bool) -> Result<Snapshot<'_>> {
+    snapshot_renewing(stores, filter, refresh, None)
+}
+fn snapshot_renewing(
+    stores: &[Store],
+    filter: Option<Provider>,
+    refresh: bool,
+    renewals: Option<usize>,
+) -> Result<Snapshot<'_>> {
+    let mut renewed = 0;
     let mut result = Snapshot {
         metadata: &stores[0],
         rows: Vec::new(),
@@ -283,7 +294,17 @@ fn snapshot(stores: &[Store], filter: Option<Provider>, refresh: bool) -> Result
             .filter(|a| filter.is_none_or(|p| p == a.provider))
         {
             let cached = if refresh {
-                usage::cached(store, &account)?
+                let budget = renewals.is_none_or(|limit| renewed < limit);
+                if account.provider == Provider::Agy && !budget {
+                    usage::cached_passive(store, &account)?
+                } else {
+                    if account.provider == Provider::Agy
+                        && aswap::agy::renewal_due(store, &account, aswap::now())
+                    {
+                        renewed += 1;
+                    }
+                    usage::cached(store, &account)?
+                }
             } else {
                 let _lock = store.lock()?;
                 let path = store
@@ -841,7 +862,7 @@ fn execute(cli: Cli) -> Result<i32> {
         }
         Action::Waybar { once, interval } => loop {
             let stores = view.stores(None)?;
-            let v = waybar(&snapshot(&stores, None, true)?.json()?);
+            let v = waybar(&snapshot_renewing(&stores, None, true, Some(1))?.json()?);
             let mut out = io::stdout().lock();
             if let Err(e) = writeln!(out, "{v}").and_then(|_| out.flush()) {
                 if e.kind() == io::ErrorKind::BrokenPipe {

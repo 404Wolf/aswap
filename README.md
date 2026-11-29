@@ -171,8 +171,10 @@ configuration keep the standalone behavior.
   request and no model prompt. aswap keeps the renewed login only if it is
   newer than the saved one. Limits: one renewal at a time per store, at
   most one attempt per account every 10 minutes, never for an account a
-  session is running, and at most one per recovery decision of a running
-  session. A launch never renews: it chooses from the readings already
+  session is running, at most one per recovery pass of a running session
+  (live and exit recovery may each renew one), and at most one per Waybar
+  refresh. An explicit `aswap status` may renew several, one at a time.
+  A launch never renews: it chooses from the readings already
   cached. A login Google refused (`invalid_grant`) shows as revoked, with
   remove/add; any other failure shows as "renewal failed" and is retried.
 - **Isolated per account: the login only.** Each run gets its own
