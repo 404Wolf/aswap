@@ -301,6 +301,8 @@ impl Cached {
             "owner-profile-missing" => "owner-profile-missing",
             "agy-usage-access-expired" => "agy-usage-access-expired",
             "agy-usage-access-stale" => "agy-usage-access-stale",
+            "agy-refresh-unavailable" => "agy-refresh-unavailable",
+            "agy-refresh-invalid-grant" => "agy-refresh-invalid-grant",
             "agy-usage-auth-unavailable" => "agy-usage-auth-unavailable",
             "agy-usage-unsupported-version" => "agy-usage-unsupported-version",
             "agy-usage-no-windows" => "agy-usage-no-windows",

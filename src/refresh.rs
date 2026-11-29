@@ -201,12 +201,17 @@ pub(crate) fn refresh_inner<F>(
 where
     F: FnOnce(Provider, &Value) -> std::result::Result<Value, Failure>,
 {
-    // agy refreshes its own login; aswap never calls Google's token endpoint
-    // (see crate::agy).
-    // 0.2.1 ignores our pending sidecars. Leave canonical rotation to the
-    // existing owner while its ordinary processes share this store.
+    // aswap never calls Google's token endpoint for agy: a stale agy login
+    // is renewed by agy's own refresh flow in a sandbox (crate::agy::renew),
+    // with its own locks, cooldown and newer-only write-back. Running
+    // sessions never come here (may_be_due is false for agy).
     if account.provider == Provider::Agy {
-        return Ok(false);
+        return match crate::agy::renew_held(store, account, at) {
+            crate::agy::Renewal::Renewed { .. } => Ok(true),
+            crate::agy::Renewal::Skipped(_) => Ok(false),
+            crate::agy::Renewal::Unavailable => Err(Failure::new("agy-refresh-unavailable")),
+            crate::agy::Renewal::Revoked => Err(Failure::new("agy-refresh-invalid-grant")),
+        };
     }
     // Hold this guard across the request and every write. If admission is
     // underway, skip before touching auth, even if our caller has store.lock.

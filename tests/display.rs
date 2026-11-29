@@ -87,7 +87,7 @@ fn agy_display_calls_aged_out_access_stale_without_readd() {
             1000 + 21 * 3600,
         );
         assert!(
-            rendered.contains("renews when this account next runs"),
+            rendered.contains("renews on the next usage check or run"),
             "{rendered}"
         );
         assert!(!rendered.contains("expired"), "{rendered}");

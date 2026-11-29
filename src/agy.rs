@@ -437,12 +437,71 @@ pub(crate) fn renew_with(
     at: u64,
     make_command: impl Fn(&Path) -> Command,
 ) -> Renewal {
-    // Not implemented yet: the failing-first tests below define it.
-    let _ = (store, account, at, make_command);
-    Renewal::Skipped(Skip::NotRefreshable)
+    if account.provider != crate::provider::Provider::Agy {
+        return Renewal::Skipped(Skip::NotRefreshable);
+    }
+    let Ok(profile) = store.profile(account.provider, &account.label) else {
+        return Renewal::Skipped(Skip::NotRefreshable);
+    };
+    let login_path = profile.join(AUTH_FILE);
+    let Ok(login) = store::json_read::<Value>(&login_path) else {
+        return Renewal::Skipped(Skip::NotRefreshable);
+    };
+    if !auth_valid(&login) || email(&login).is_none() {
+        return Renewal::Skipped(Skip::NotRefreshable);
+    }
+    if expires_at(&login).is_some_and(|expiry| expiry > at.saturating_add(RENEW_MARGIN)) {
+        return Renewal::Skipped(Skip::Fresh);
+    }
+    let state_path = profile.join(RENEW_STATE);
+    let mut state: RenewState = store::json_read(&state_path).unwrap_or_default();
+    if state.revoked_login.is_some() && state.revoked_login == login_stamp(&login_path) {
+        return Renewal::Revoked;
+    }
+    if at < state.attempted_at.saturating_add(RENEW_INTERVAL) {
+        return if state.unavailable {
+            Renewal::Unavailable
+        } else {
+            Renewal::Skipped(Skip::Cooldown)
+        };
+    }
+    let live = store
+        .lock()
+        .and_then(|_lock| store.live_count(account))
+        .unwrap_or(1);
+    if live > 0 {
+        return Renewal::Skipped(Skip::LiveSession);
+    }
+    let Ok(Some(_renewing)) = store.agy_renew_lock() else {
+        return Renewal::Skipped(Skip::Busy);
+    };
+    // Count the attempt before asking: a crash mid-renewal still cools down.
+    state.attempted_at = at;
+    state.revoked_login = None;
+    state.unavailable = true;
+    if store::json_write(&state_path, &state).is_err() {
+        return Renewal::Unavailable;
+    }
+    let outcome = match run_refresh(&login, &make_command) {
+        None => Renewal::Unavailable,
+        Some((renewed, refused)) => {
+            match adopt(store, account, &login_path, renewed.as_ref(), at) {
+                Some(expires_at) => Renewal::Renewed { expires_at },
+                // Revoked only on agy's explicit invalid_grant line; anything
+                // else is a failure to retry, never a reason for remove/add.
+                None if refused => Renewal::Revoked,
+                None => Renewal::Unavailable,
+            }
+        }
+    };
+    state.unavailable = outcome == Renewal::Unavailable;
+    if outcome == Renewal::Revoked {
+        state.revoked_login = login_stamp(&login_path);
+    }
+    let _ = store::json_write(&state_path, &state);
+    outcome
 }
 
-#[allow(dead_code)]
 /// Run `agy models` in a sandbox holding the whole login. agy refreshes an
 /// expired token before anything else and rewrites its login file then.
 /// Returns the sandbox's login afterwards and whether agy logged
@@ -490,7 +549,6 @@ fn run_refresh(
     Some((renewed, refused))
 }
 
-#[allow(dead_code)]
 fn log_mentions(path: &Path, needle: &[u8]) -> bool {
     const MAX_LOG: u64 = 8 * 1024 * 1024;
     let Ok(file) = std::fs::File::open(path) else {
@@ -503,7 +561,6 @@ fn log_mentions(path: &Path, needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
 }
 
-#[allow(dead_code)]
 /// Keep a renewed login if it is newer than the profile's, under the store
 /// lock and then the refresh lock (taken without waiting, as every store
 /// lock holder does). Returns the profile's expiry if it is now fresh.
