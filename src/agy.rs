@@ -607,6 +607,13 @@ pub fn worked_since(transcript: &Path, since: std::time::SystemTime) -> bool {
     })
 }
 
+/// Whether the transcript holds a user turn made after `since`: a new
+/// prompt of this run (typed, or sent by a tool), not a redraw.
+pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool {
+    let _ = (transcript, since);
+    false
+}
+
 /// Whether `args` already pick a conversation (so aswap mustn't track a
 /// new one, and resumes the one agy reports).
 pub fn names_session(args: &[String]) -> bool {
@@ -980,6 +987,33 @@ mod tests {
             transcript_model(&path).as_deref(),
             Some("claude-sonnet-4-6")
         );
+    }
+
+    #[test]
+    fn only_a_user_turn_after_launch_is_a_new_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let since: std::time::SystemTime =
+            chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+                .unwrap()
+                .into();
+        let step = |kind: &str, at: &str| {
+            format!(r#"{{"type":"{kind}","source":"USER","status":"DONE","created_at":"{at}"}}"#)
+        };
+        assert!(!user_turn_since(&path, since));
+        let before = [
+            step("USER_INPUT", "2029-12-31T23:00:00Z"),
+            step("PLANNER_RESPONSE", "2030-01-01T00:00:05Z"),
+        ]
+        .join("\n");
+        std::fs::write(&path, &before).unwrap();
+        assert!(!user_turn_since(&path, since));
+        std::fs::write(
+            &path,
+            before + "\n" + &step("USER_INPUT", "2030-01-01T00:00:03Z"),
+        )
+        .unwrap();
+        assert!(user_turn_since(&path, since));
     }
 
     #[test]

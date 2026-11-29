@@ -405,8 +405,10 @@ impl Limits {
         &mut self,
         notice: bool,
         gone: bool,
+        turned: impl FnOnce(Instant, SystemTime) -> bool,
         progressed: impl FnOnce(Instant, SystemTime) -> bool,
     ) -> bool {
+        let _ = turned;
         if self.screen_seen {
             return true;
         }
@@ -761,6 +763,37 @@ mod agy_tests {
         limits
     }
 
+    fn no_turn(_: Instant, _: SystemTime) -> bool {
+        false
+    }
+
+    /// A conversation resumed at launch redraws its old notice; then this
+    /// run's own prompt (typed, or sent by a tool) gets the notice again.
+    /// That one is no redraw: it counts at once, early or not, and whatever
+    /// the redraw's judgement said.
+    #[test]
+    fn an_agy_notice_after_this_runs_first_new_turn_counts_at_once() {
+        let early = Duration::from_secs(2);
+        let unasked = |_: Instant, _: SystemTime| -> bool { panic!("asked") };
+        let turned = |_: Instant, _: SystemTime| true;
+        // The redraw: early, no new turn yet. Not counted.
+        let mut limits = launched(early);
+        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        // The run's prompt is answered with the notice, still early.
+        assert!(limits.check_agy(true, false, turned, unasked));
+        // Judged as a redraw already (the prompt counted as progress), the
+        // next notice after a new turn still counts.
+        let mut limits = launched(early);
+        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        limits.launched = Instant::now() - AGY_EARLY;
+        assert!(!limits.check_agy(false, false, no_turn, |_, _| true));
+        let mut limits_later = limits;
+        assert!(limits_later.check_agy(true, false, turned, unasked));
+        // A turn is asked about only for a notice inside the early window.
+        let mut limits = launched(AGY_EARLY);
+        assert!(limits.check_agy(true, false, unasked, unasked));
+    }
+
     #[test]
     fn an_early_agy_notice_counts_unless_agy_moves_on() {
         let early = Duration::from_secs(2);
@@ -768,37 +801,37 @@ mod agy_tests {
         // A stuck, unattended agy: the notice, then nothing until the window
         // ends. It counts then.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, unasked));
-        assert!(!limits.check_agy(false, false, unasked));
+        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        assert!(!limits.check_agy(false, false, no_turn, unasked));
         limits.launched = Instant::now() - AGY_EARLY;
-        assert!(limits.check_agy(false, false, |_, _| false));
+        assert!(limits.check_agy(false, false, no_turn, |_, _| false));
         // A redraw on resume, then normal work: the transcript grew after
         // the notice. Ignored.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, unasked));
+        assert!(!limits.check_agy(true, false, no_turn, unasked));
         limits.launched = Instant::now() - AGY_EARLY;
         let mut asked = None;
-        assert!(!limits.check_agy(false, false, |at, _| {
+        assert!(!limits.check_agy(false, false, no_turn, |at, _| {
             asked = Some(at);
             true
         }));
         assert!(asked.is_some());
         // Asked once only; a later failed exit without a notice is not a
         // limit; shown again later, it counts.
-        assert!(!limits.check_agy(false, false, unasked));
-        assert!(!limits.check_agy(false, true, unasked));
-        assert!(limits.check_agy(true, false, unasked));
+        assert!(!limits.check_agy(false, false, no_turn, unasked));
+        assert!(!limits.check_agy(false, true, no_turn, unasked));
+        assert!(limits.check_agy(true, false, no_turn, unasked));
         // A failed exit after an early notice counts.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, unasked));
-        assert!(limits.check_agy(false, true, unasked));
+        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        assert!(limits.check_agy(false, true, no_turn, unasked));
         // No notice: nothing, even at a failed exit or after the window.
-        assert!(!launched(early).check_agy(false, true, unasked));
-        assert!(!launched(AGY_EARLY).check_agy(false, false, unasked));
+        assert!(!launched(early).check_agy(false, true, no_turn, unasked));
+        assert!(!launched(AGY_EARLY).check_agy(false, false, no_turn, unasked));
         // After the window: at once, and it stays counted.
         let mut limits = launched(AGY_EARLY);
-        assert!(limits.check_agy(true, false, unasked));
-        assert!(limits.check_agy(false, false, unasked));
+        assert!(limits.check_agy(true, false, no_turn, unasked));
+        assert!(limits.check_agy(false, false, no_turn, unasked));
     }
 }
 

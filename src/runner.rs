@@ -1084,7 +1084,7 @@ fn limit_seen(
                 .is_some_and(|path| crate::agy::worked_since(&path, wall));
             typed || worked
         };
-        return limits.check_agy(screen.notice, failed, progressed);
+        return limits.check_agy(screen.notice, failed, |_, _| false, progressed);
     }
     // A notice counts once a fresh quota read confirms it.
     let gate = |limits: &mut crate::limits::Limits, rotated: bool| {
