@@ -293,6 +293,7 @@ Read this before you enable it:
   Retry-After. It reads again early only a reading taken before a
   redemption, one aswap marked limited, or, in the few seconds after a
   redemption, a reading older than the pause before the next re-read.
+  The read that confirms a spend right before it is always fresh.
 
 Try the dry run first. It logs `would reset codex:LABEL (weekly resets in …)`
 to the monitor's output and to the reset log, and spends nothing:

@@ -754,7 +754,23 @@ pub trait Port {
     fn pause(&mut self, secs: u64) {
         std::thread::sleep(std::time::Duration::from_secs(secs));
     }
+    /// The time now, after a redeem request returned.
+    fn now(&mut self) -> u64 {
+        crate::now()
+    }
+    /// Waits until the clock is past `second`, so a reading taken next is
+    /// stamped later than it.
+    fn wait_past(&mut self, second: u64) {
+        while crate::now() <= second {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
 }
+
+/// The confirming read right before a spend is fresh: a reading older than
+/// this (seconds) is read again, still honouring a failure's backoff and a
+/// Retry-After.
+const PRE_SPEND_MAX_AGE: u64 = 10;
 
 /// Re-reads within one tick after a redemption, before handing over to
 /// later ticks: delays (seconds) before the second and third reads.
@@ -1029,13 +1045,14 @@ pub fn step(
         return Ok(Step::WouldReset { decision, logged });
     }
     // On: confirm with a fresh read of the chosen account before spending.
+    // The candidate scan used the ordinary cached read; this one may not.
     let Some(index) = entries.iter().position(|(a, _)| a.label == decision.label) else {
         return held(Hold::Changed {
             label: decision.label,
         });
     };
     let account = entries[index].0.clone();
-    let Ok(pre) = port.refresh(&account) else {
+    let Ok(pre) = port.refresh_since(&account, at.saturating_sub(PRE_SPEND_MAX_AGE)) else {
         return held(Hold::UsageUnknown {
             label: account.label,
         });
@@ -1335,8 +1352,12 @@ fn attempt(
     log.pending = Some(pending.clone());
     port.save(log)?;
     let result = port.redeem(account, &pending.idempotency_key, &pending.credit_id);
+    // The redemption is stamped when its request returned, not when the
+    // tick began: a reading taken earlier in this tick, before the spend,
+    // never counts as one taken after it.
+    let done = port.now().max(at);
     let outcome_of = |outcome: &str| Event::Outcome {
-        at,
+        at: done,
         key: pending.idempotency_key.clone(),
         outcome: outcome.to_owned(),
     };
@@ -1348,7 +1369,7 @@ fn attempt(
         reason: pending.reason.clone(),
     };
     let mut record = Record {
-        at,
+        at: done,
         label: pending.label.clone(),
         outcome: String::new(),
         weekly_resets_at: Some(pending.weekly_resets_at),
@@ -1373,13 +1394,16 @@ fn attempt(
         Outcome::Reset(outcome) => {
             port.journal(&outcome_of(outcome))?;
             log.pending = None;
+            // Readings count as after the redemption only from the next
+            // second on (`runner`'s hold release compares strictly).
+            port.wait_past(done);
             let post = verify(
                 port,
                 log,
                 account,
                 &pending.idempotency_key,
                 pending.weekly_resets_at,
-                at,
+                done,
                 at,
                 &VERIFY_PAUSES,
             )?;
@@ -2513,6 +2537,10 @@ mod tests {
         rereads: Vec<(String, u64)>,
         /// Reads after a redeem call, in order, before `after` applies.
         after_reads: Vec<Cached>,
+        /// Seconds a redeem request takes on the fake clock.
+        redeem_secs: u64,
+        /// Each wait for the clock to pass a second.
+        waited_past: Vec<u64>,
     }
     impl Port for Fake {
         /// `before` until a redeem call, then `after` if given.
@@ -2537,6 +2565,9 @@ mod tests {
         }
         fn redeem(&mut self, account: &Account, key: &str, credit: &str) -> Result<Value> {
             let persisted = self.saved.last().and_then(|log| log.pending.clone());
+            if let Some(clock) = self.clock.as_mut() {
+                *clock += self.redeem_secs;
+            }
             self.redeemed
                 .push((account.label.clone(), key.into(), credit.into(), persisted));
             if self.responses.is_empty() {
@@ -2565,6 +2596,15 @@ mod tests {
         fn reread(&mut self, account: &Account, _since: u64, after: u64) -> Result<Cached> {
             self.rereads.push((account.label.clone(), after));
             self.refresh(account)
+        }
+        fn now(&mut self) -> u64 {
+            self.clock.unwrap_or(AT)
+        }
+        fn wait_past(&mut self, second: u64) {
+            self.waited_past.push(second);
+            if let Some(clock) = self.clock.as_mut() {
+                *clock = (*clock).max(second + 1);
+            }
         }
     }
     /// One step over `exhausted()`, read just now.
@@ -3587,6 +3627,28 @@ mod tests {
         assert_eq!(last["event"], "unverified");
         assert_eq!(log.unverified_streak, 1);
         assert!(log.halted.is_none(), "one is not yet a halt");
+    }
+
+    #[test]
+    fn a_redemption_is_stamped_when_its_request_returns() {
+        // The request takes three seconds: the outcome, the record and the
+        // post-reset reads all count from its return, not the tick's start.
+        let mut fake = Fake {
+            before: Some(cache(100.0, Some(6), vec![credit("c6", None)])),
+            after: Some(cache(0.0, Some(7), vec![])),
+            responses: vec![Ok(serde_json::json!({"outcome": "reset"}))],
+            redeem_secs: 3,
+            ..Default::default()
+        };
+        let mut log = ResetLog::default();
+        run(&mut fake, AutoReset::On, &mut log, AT);
+        let outcome_at = fake.journal.iter().find_map(|e| match e {
+            Event::Outcome { at, .. } => Some(*at),
+            _ => None,
+        });
+        assert_eq!(outcome_at, Some(AT + 3));
+        assert_eq!(log.history.last().unwrap().at, AT + 3);
+        assert_eq!(fake.waited_past, [AT + 3]);
     }
 
     #[test]

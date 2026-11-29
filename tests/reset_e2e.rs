@@ -698,3 +698,52 @@ fn a_reset_that_shows_late_is_seen_by_the_steps_own_re_read() {
         "{events:?}\n{step}"
     );
 }
+
+/// Ages every stored usage reading by `secs`, keeping its next poll ahead:
+/// an ordinary read would still use it.
+fn age_readings(fixture: &Fixture, secs: u64) {
+    let mut stack = vec![fixture.dir().join("data")];
+    let mut aged = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|n| n == "usage-cache.json") {
+                let mut cache: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                for field in ["fetched_at", "last_attempt"] {
+                    let at = cache[field].as_u64().unwrap();
+                    cache[field] = json!(at - secs);
+                }
+                fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+                aged += 1;
+            }
+        }
+    }
+    assert!(aged >= 2, "{aged}");
+}
+
+/// The read that confirms a spend is fresh: a cached reading a minute old,
+/// still not due for an ordinary poll, is read again right before the
+/// credit is spent.
+#[test]
+fn the_read_right_before_a_spend_is_fresh() {
+    let fixture = Fixture::new();
+    fixture.run("setup_child", "0");
+    fixture.run("usage_child", "0");
+    age_readings(&fixture, 60);
+    let warm = fixture.lines("reads.jsonl").len();
+    let step = fixture.run_err("tick_child");
+    assert_eq!(fixture.lines("spends.jsonl").len(), 1, "{step}");
+    let spent = fixture.lines("spends.jsonl")[0]["label"].clone();
+    let before_spend: Vec<_> = fixture.lines("reads.jsonl")[warm..]
+        .iter()
+        .filter(|r| r["state"] == "exhausted")
+        .cloned()
+        .collect();
+    assert_eq!(
+        before_spend,
+        [json!({"label": spent, "state": "exhausted"})],
+        "{step}"
+    );
+}

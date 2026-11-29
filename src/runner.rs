@@ -1737,8 +1737,10 @@ impl Lapse {
         redeemed: Option<u64>,
     ) -> bool {
         // A reading taken after the redemption is fresh enough even within
-        // the second the account was rejected in.
-        let redeemed = redeemed.is_some_and(|when| when >= self.at && cache.fetched_at >= when);
+        // the second the account was rejected in. The redemption is stamped
+        // when its request returned, and only a reading from a later second
+        // counts: one from that same second may predate the spend.
+        let redeemed = redeemed.is_some_and(|when| when >= self.at && cache.fetched_at > when);
         let reset = redeemed
             || self
                 .reset
@@ -2150,6 +2152,11 @@ mod rejection_tests {
             !next.lapsed(&cache(95.0, 1_034), 90.0, 1_041, Some(1_035)),
             "reading predates it"
         );
+        assert!(
+            !next.lapsed(&cache(95.0, 1_035), 90.0, 1_041, Some(1_035)),
+            "a reading from the redemption's own second may predate it"
+        );
+        assert!(next.lapsed(&cache(95.0, 1_036), 90.0, 1_041, Some(1_035)));
         assert!(
             !next.lapsed(&cache(95.0, 1_040), 90.0, 1_041, Some(1_030)),
             "redeemed before"
