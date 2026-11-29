@@ -228,8 +228,8 @@ account.
   that machine's `/etc/machine-id` match. `keep-weekly-host`, run on that
   host, records its machine id; `keep-weekly-machine-id` sets it explicitly. A
   second machine with the same host name never sends. Everywhere else the
-  keeper reads and sends nothing. (Without `/etc/machine-id`, a machine can
-  name itself with `ASWAP_MACHINE_ID`.)
+  keeper reads and sends nothing. (Only a machine without `/etc/machine-id` can
+  name itself with `ASWAP_MACHINE_ID`, and only with a valid 32-digit id.)
 - **One check per account per day.** Aliases of one Google account count
   once. A check needs a new UTC day and at least 20 hours since the account's
   last check. It is recorded before the prompt goes out, so a failure, a
@@ -240,11 +240,13 @@ account.
   the window running, is left alone without a read. Otherwise the keeper reads
   `/usage` first and sends only if `gemini-weekly` has no reset ahead.
 - **It gives up on an account a prompt didn't help.** If a prompt went
-  through but no weekly reset appeared after it, the account gets no more
-  prompts (`no-window-after-send`) until `aswap auto agy keep-weekly off`.
-- **Settings are re-read before every prompt.** Turning the keeper off, or
-  changing its host, machine or model, during a run stops it before the next
-  prompt (`settings-changed`).
+  through and a good read right after it shows no weekly reset, the account
+  gets no more prompts (`no-window-after-send`) until
+  `aswap auto agy keep-weekly off`. If that read fails, the result is
+  `unverified` and the account is checked again on its next eligible day.
+- **Settings are re-read before every read and every prompt.** Turning the
+  keeper off, or changing its mode, host, machine or model, during a run
+  stops it before the next read or prompt (`settings-changed`).
 - **Live logins only.** aswap doesn't renew agy logins, and an account no
   session ran for an hour has an aged-out access token. The keeper skips it
   (`access-stale`) rather than read or prompt with it.

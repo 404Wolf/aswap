@@ -179,8 +179,11 @@ pub enum Outcome {
     /// the keeper gives up on this account until `keep-weekly off`.
     NoWindowAfterSend,
     /// The keeper's settings changed (turned off, another host or model)
-    /// during the run; nothing more was sent.
+    /// during the run; nothing more was read or sent.
     SettingsChanged,
+    /// The prompt went through, but the read after it failed: whether a
+    /// window started is unknown until the next eligible check.
+    Unverified,
 }
 impl Outcome {
     pub fn as_str(self) -> &'static str {
@@ -202,6 +205,7 @@ impl Outcome {
             Self::Limited => "limited",
             Self::NoWindowAfterSend => "no-window-after-send",
             Self::SettingsChanged => "settings-changed",
+            Self::Unverified => "unverified",
         }
     }
 }
@@ -302,19 +306,30 @@ pub struct Machine {
 }
 impl Machine {
     pub fn here() -> Self {
-        let read = |path: &str| {
+        Self::read(
+            Path::new("/proc/sys/kernel/hostname"),
+            Path::new("/etc/machine-id"),
+            std::env::var("ASWAP_MACHINE_ID").ok(),
+        )
+    }
+    /// This machine from its host name and machine id files. The file's id
+    /// wins; only a machine without one (a container, a build sandbox) is
+    /// named by `fallback` (ASWAP_MACHINE_ID), and only by a valid id. An
+    /// unknown id is empty, and an empty id designates nothing.
+    pub fn read(hostname: &Path, machine_id: &Path, fallback: Option<String>) -> Self {
+        let read = |path: &Path| {
             std::fs::read_to_string(path)
                 .map(|value| value.trim().to_owned())
                 .unwrap_or_default()
         };
-        // A machine without /etc/machine-id (a container, a build sandbox)
-        // can name itself with ASWAP_MACHINE_ID.
-        let machine_id = Some(read("/etc/machine-id"))
+        let machine_id = Some(read(machine_id))
             .filter(|id| !id.is_empty())
-            .or_else(|| std::env::var("ASWAP_MACHINE_ID").ok())
+            .or(fallback)
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| valid_machine_id(id))
             .unwrap_or_default();
         Self {
-            hostname: read("/proc/sys/kernel/hostname"),
+            hostname: read(hostname),
             machine_id,
         }
     }
@@ -326,6 +341,15 @@ impl Machine {
             && settings.host.as_deref() == Some(self.hostname.as_str())
             && settings.machine_id.as_deref() == Some(self.machine_id.as_str())
     }
+}
+/// A machine id as /etc/machine-id holds it: 32 hexadecimal digits.
+pub fn valid_machine_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// Whether a re-read of the settings is still the run `planned`: same
+/// mode, host, machine and model.
+fn unchanged(planned: &Settings, now: &Settings) -> bool {
+    now == planned
 }
 /// Whether a re-read of the settings still allows the prompt `settings`
 /// planned.
@@ -517,6 +541,12 @@ pub fn step(
             finish(port, ledger, &key, record, &mut results)?;
             continue;
         }
+        // Turned off or changed during the run: read nothing more either.
+        if !unchanged(settings, &port.settings()?) {
+            record.outcome = Some(Outcome::SettingsChanged);
+            finish(port, ledger, &key, record, &mut results)?;
+            break;
+        }
         let probed = port.probe(&chosen.label);
         let usage = match probed {
             Ok(usage) => usage,
@@ -568,18 +598,24 @@ pub fn step(
                 if sent.money {
                     ledger.halted = Some(format!("agy:{} output mentioned money", chosen.label));
                 }
-                if sent.started {
-                    record.resets_after = port
-                        .probe(&chosen.label)
-                        .ok()
-                        .and_then(|usage| weekly_reset(&usage));
-                }
-                // A prompt that went through but started no window won't do
-                // better tomorrow: stop asking this account.
-                if record.outcome == Some(Outcome::Sent)
-                    && record.resets_after.is_none_or(|reset| reset <= at)
-                {
-                    ledger.accounts.entry(key.clone()).or_default().gave_up = true;
+                let after = sent.started.then(|| port.probe(&chosen.label));
+                record.resets_after = after
+                    .as_ref()
+                    .and_then(|read| read.as_ref().ok())
+                    .and_then(weekly_reset);
+                if record.outcome == Some(Outcome::Sent) {
+                    match after {
+                        // A prompt that went through but, by a good read,
+                        // started no window won't do better tomorrow: stop
+                        // asking this account.
+                        Some(Ok(_)) if record.resets_after.is_none_or(|reset| reset <= at) => {
+                            ledger.accounts.entry(key.clone()).or_default().gave_up = true;
+                        }
+                        Some(Ok(_)) => {}
+                        // The read after it failed: unknown, checked again
+                        // on the next eligible day.
+                        _ => record.outcome = Some(Outcome::Unverified),
+                    }
                 }
             }
         }
@@ -1030,36 +1066,45 @@ fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
     let group = i32::try_from(child.id()).unwrap_or(0);
     sent.started = true;
     let end = Instant::now() + deadline;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= end => break None,
-            Ok(None) => {}
-            Err(_) => break None,
-        }
-        let too_big = |f: &std::fs::File| f.metadata().map_or(true, |m| m.len() > MAX_OUTPUT);
-        if too_big(&stdout) || too_big(&stderr) {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    // Wait without reaping (WNOWAIT): while agy is an unreaped zombie its
+    // process group id can't be reused, so killing the group below reaches
+    // only what agy started.
+    let exited = || {
+        // SAFETY: siginfo_t is plain data; waitid only writes it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: waits for our own child by its pid, without reaping it.
+        let done = unsafe { libc::waitid(libc::P_PID, group as libc::id_t, &mut info, flags) };
+        // SAFETY: si_pid is set by waitid for an exited child, zero otherwise.
+        done == 0 && unsafe { info.si_pid() } != 0
     };
-    match status {
-        Some(status) => sent.exit_status = status.code(),
-        None => {
-            sent.timed_out = true;
-            if group > 0 {
-                // SAFETY: killpg only sends a signal to the group agy leads.
-                unsafe { libc::killpg(group, libc::SIGKILL) };
+    let finished = group > 0
+        && loop {
+            if exited() {
+                break true;
             }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-    // Anything agy left running in its group ends with the turn. The group
-    // id stays agy's while any member lives, so this reaches no one else.
+            if Instant::now() >= end {
+                break false;
+            }
+            let too_big = |f: &std::fs::File| f.metadata().map_or(true, |m| m.len() > MAX_OUTPUT);
+            if too_big(&stdout) || too_big(&stderr) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+    // agy is exited-but-unreaped or still running: either way it still
+    // holds its group id, so this reaches agy's group and no one else.
     if group > 0 {
-        // SAFETY: as above; ESRCH (an empty group) is ignored.
+        // SAFETY: killpg signals only the group agy leads.
         unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    if !finished {
+        sent.timed_out = true;
+        let _ = child.kill();
+    }
+    match child.wait() {
+        Ok(status) if finished => sent.exit_status = status.code(),
+        _ => {}
     }
     let read = |file: &mut std::fs::File| {
         let mut bytes = Vec::new();

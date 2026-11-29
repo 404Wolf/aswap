@@ -68,9 +68,10 @@ struct Fake {
     /// The ledger saved last when each prompt was sent.
     saved_at_send: Vec<Ledger>,
     pauses: Vec<Duration>,
-    /// What a re-read of the settings returns, per prompt about to go out;
-    /// past the end, the run's own settings.
-    reread: VecDeque<Settings>,
+    /// What a re-read of the settings returns: `current` (default: on),
+    /// or from the nth re-read on, the changed settings.
+    current: Option<Settings>,
+    change_at: Option<(usize, Settings)>,
     rereads: usize,
 }
 impl Fake {
@@ -123,10 +124,13 @@ impl Port for Fake {
     }
     fn settings(&mut self) -> Result<Settings> {
         self.rereads += 1;
-        Ok(self
-            .reread
-            .pop_front()
-            .unwrap_or_else(|| settings(KeepWeekly::On)))
+        Ok(match &self.change_at {
+            Some((n, changed)) if self.rereads >= *n => changed.clone(),
+            _ => self
+                .current
+                .clone()
+                .unwrap_or_else(|| settings(KeepWeekly::On)),
+        })
     }
 }
 fn outcome(run: &Run, label: &str) -> Option<Outcome> {
@@ -439,7 +443,11 @@ fn a_crash_after_the_pending_record_is_not_retried_today() {
 
 #[test]
 fn dry_run_probes_and_logs_but_never_sends() {
-    let mut fake = Fake::default().probe_returns("a", vec![Ok(usage(Some(0)))]);
+    let mut fake = Fake {
+        current: Some(settings(KeepWeekly::DryRun)),
+        ..Default::default()
+    }
+    .probe_returns("a", vec![Ok(usage(Some(0)))]);
     let mut ledger = Ledger::default();
     let run = step(
         &mut fake,
@@ -830,7 +838,7 @@ fn the_default_settings_keep_state_unchanged() {
 }
 
 #[test]
-fn settings_changed_mid_run_stop_before_the_next_prompt() {
+fn settings_changed_mid_run_stop_the_run() {
     let changes = [
         settings(KeepWeekly::Off),
         settings(KeepWeekly::DryRun),
@@ -847,36 +855,130 @@ fn settings_changed_mid_run_stop_before_the_next_prompt() {
             ..settings(KeepWeekly::On)
         },
     ];
-    for changed in changes {
-        let mut fake = Fake {
-            // Still on for the first prompt; changed before the second.
-            reread: vec![settings(KeepWeekly::On), changed.clone()].into(),
+    let accounts = || {
+        vec![
+            candidate("a", "k1"),
+            candidate("b", "k2"),
+            candidate("c", "k3"),
+        ]
+    };
+    let fake = |change_at: usize, changed: &Settings| {
+        Fake {
+            change_at: Some((change_at, changed.clone())),
             ..Default::default()
         }
         .probe_returns("a", vec![Ok(usage(None)), Ok(usage(Some(AT + 9)))])
         .probe_returns("b", vec![Ok(usage(None))])
-        .probe_returns("c", vec![Ok(usage(None))]);
+        .probe_returns("c", vec![Ok(usage(None))])
+    };
+    for changed in changes {
+        // Re-reads: a before its read (1) and its prompt (2), b before its
+        // read (3). Changed before b's read: b is neither read nor sent to.
+        let mut before_read = fake(3, &changed);
         let mut ledger = Ledger::default();
-        let run = step(
-            &mut fake,
-            &settings(KeepWeekly::On),
-            &here(),
-            vec![
-                candidate("a", "k1"),
-                candidate("b", "k2"),
-                candidate("c", "k3"),
-            ],
-            &mut ledger,
-            AT,
-        )
-        .unwrap();
+        let on = settings(KeepWeekly::On);
+        let run = step(&mut before_read, &on, &here(), accounts(), &mut ledger, AT).unwrap();
         assert_eq!(outcome(&run, "a"), Some(Outcome::Sent), "{changed:?}");
         assert_eq!(outcome(&run, "b"), Some(Outcome::SettingsChanged));
-        assert_eq!(fake.sent.len(), 1, "{changed:?}");
-        // The run ends there: c is neither read nor recorded.
-        assert!(!fake.probed.contains(&"c".to_owned()));
+        assert_eq!(before_read.sent.len(), 1);
+        assert_eq!(before_read.probed, ["a", "a"]);
         assert!(!ledger.accounts.contains_key("k3"));
-        assert_eq!(fake.rereads, 2);
+        assert_eq!(before_read.rereads, 3);
+
+        // Changed between a's read and its prompt: nothing is sent.
+        let mut before_send = fake(2, &changed);
+        let mut ledger = Ledger::default();
+        let run = step(&mut before_send, &on, &here(), accounts(), &mut ledger, AT).unwrap();
+        assert_eq!(outcome(&run, "a"), Some(Outcome::SettingsChanged));
+        assert!(before_send.sent.is_empty(), "{changed:?}");
+        assert_eq!(before_send.probed, ["a"]);
+        assert_eq!(ledger.accounts.len(), 1);
+    }
+}
+
+#[test]
+fn a_failed_read_after_a_prompt_is_unverified_and_checked_again() {
+    let mut fake = Fake::default().probe_returns(
+        "a",
+        vec![
+            Ok(usage(None)),
+            Err("synthetic".into()),
+            Ok(usage(Some(AT + 7 * 86_400))),
+        ],
+    );
+    let mut ledger = Ledger::default();
+    let on = settings(KeepWeekly::On);
+    let run = step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        AT,
+    )
+    .unwrap();
+    assert_eq!(outcome(&run, "a"), Some(Outcome::Unverified));
+    assert!(!ledger.accounts["k1"].gave_up);
+    assert_eq!(
+        ledger.accounts["k1"].last.as_ref().unwrap().exit_status,
+        Some(0)
+    );
+    // The next eligible day reads it again (and finds the window).
+    let run = step(
+        &mut fake,
+        &on,
+        &here(),
+        vec![candidate("a", "k1")],
+        &mut ledger,
+        AT + 86_400,
+    )
+    .unwrap();
+    assert_eq!(outcome(&run, "a"), Some(Outcome::WindowActive));
+    assert_eq!(fake.sent.len(), 1);
+}
+
+#[test]
+fn the_machine_id_file_wins_and_a_fallback_must_be_valid() {
+    let t = tempfile::tempdir().unwrap();
+    let hostname = t.path().join("hostname");
+    let file = t.path().join("machine-id");
+    let missing = t.path().join("missing");
+    std::fs::write(&hostname, "host-a\n").unwrap();
+    std::fs::write(&file, "0123456789ABCDEF0123456789abcdef\n").unwrap();
+    let other = Some("fedcba9876543210fedcba9876543210".to_owned());
+    // The file wins over ASWAP_MACHINE_ID.
+    assert_eq!(
+        Machine::read(&hostname, &file, other.clone()),
+        machine("host-a", "0123456789abcdef0123456789abcdef")
+    );
+    // Without the file, a valid fallback names the machine.
+    assert_eq!(
+        Machine::read(&hostname, &missing, other.clone()).machine_id,
+        "fedcba9876543210fedcba9876543210"
+    );
+    // An empty file counts as missing.
+    std::fs::write(&file, "\n").unwrap();
+    assert_eq!(
+        Machine::read(&hostname, &file, other).machine_id,
+        "fedcba9876543210fedcba9876543210"
+    );
+    // An invalid fallback, or none, leaves the id empty, which designates
+    // nothing.
+    for fallback in [
+        None,
+        Some("".into()),
+        Some("host-a".into()),
+        Some("0123".into()),
+        Some("g123456789abcdef0123456789abcdef".into()),
+    ] {
+        let here = Machine::read(&hostname, &missing, fallback.clone());
+        assert_eq!(here.machine_id, "", "{fallback:?}");
+        let empty = Settings {
+            machine_id: Some(String::new()),
+            ..settings(KeepWeekly::On)
+        };
+        assert!(!here.designated(&empty));
+        assert!(!here.designated(&settings(KeepWeekly::On)));
     }
 }
 

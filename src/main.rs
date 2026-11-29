@@ -808,9 +808,7 @@ fn execute(cli: Cli) -> Result<i32> {
                         }
                         AutoAction::KeepWeeklyMachineId => {
                             let id = value.unwrap();
-                            if id != "none"
-                                && (id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
-                            {
+                            if id != "none" && !aswap::agy_keeper::valid_machine_id(&id) {
                                 return Err(Error(
                                     "keep-weekly-machine-id must be a 32-digit /etc/machine-id or none",
                                 ));
