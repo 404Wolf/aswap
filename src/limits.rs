@@ -405,7 +405,7 @@ impl Limits {
         &mut self,
         notice: bool,
         gone: bool,
-        turned: impl FnOnce(Instant, SystemTime) -> bool,
+        turned: impl FnOnce(SystemTime) -> bool,
         progressed: impl FnOnce(Instant, SystemTime) -> bool,
     ) -> bool {
         if self.screen_seen {
@@ -419,8 +419,7 @@ impl Limits {
         if notice {
             // After a new turn of this run, a notice answers that turn: it
             // is no redraw of the resumed conversation.
-            let launched_wall = SystemTime::now() - self.launched.elapsed();
-            if !early || turned(self.launched, launched_wall) {
+            if !early || turned(self.launched_wall) {
                 self.screen_seen = true;
             } else if self.agy_early.is_none() {
                 self.agy_early = Some((Instant::now(), SystemTime::now()));
@@ -765,7 +764,7 @@ mod agy_tests {
         limits
     }
 
-    fn no_turn(_: Instant, _: SystemTime) -> bool {
+    fn no_turn(_: SystemTime) -> bool {
         false
     }
 
@@ -777,7 +776,7 @@ mod agy_tests {
     fn an_agy_notice_after_this_runs_first_new_turn_counts_at_once() {
         let early = Duration::from_secs(2);
         let unasked = |_: Instant, _: SystemTime| -> bool { panic!("asked") };
-        let turned = |_: Instant, _: SystemTime| true;
+        let turned = |_: SystemTime| true;
         // The redraw: early, no new turn yet. Not counted.
         let mut limits = launched(early);
         assert!(!limits.check_agy(true, false, no_turn, unasked));
@@ -793,7 +792,12 @@ mod agy_tests {
         assert!(limits_later.check_agy(true, false, turned, unasked));
         // A turn is asked about only for a notice inside the early window.
         let mut limits = launched(AGY_EARLY);
-        assert!(limits.check_agy(true, false, unasked, unasked));
+        assert!(limits.check_agy(
+            true,
+            false,
+            |_: SystemTime| -> bool { panic!("asked") },
+            unasked
+        ));
     }
 
     #[test]

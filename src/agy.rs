@@ -115,22 +115,13 @@ pub fn session_model(args: &[String]) -> Option<&str> {
 /// names one (it follows an in-session /model). None when the transcript
 /// is missing or names none. Only the last 256 KiB are read.
 pub fn transcript_model(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(std::io::SeekFrom::Start(len.saturating_sub(256 * 1024)))
-        .ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    String::from_utf8_lossy(&tail)
-        .lines()
-        .rev()
-        .find_map(|line| {
-            let step: Value = serde_json::from_str(line).ok()?;
-            step.get("model")?
-                .as_str()
-                .filter(|m| !m.is_empty())
-                .map(str::to_owned)
-        })
+    tail(path, 256 * 1024)?.lines().rev().find_map(|line| {
+        let step: Value = serde_json::from_str(line).ok()?;
+        step.get("model")?
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// A reading as the session's family sees it: the other family's buckets
@@ -610,7 +601,8 @@ pub fn worked_since(transcript: &Path, since: std::time::SystemTime) -> bool {
 /// Whether the transcript holds a user turn made after `since`: a new
 /// prompt of this run (typed, or sent by a tool), not a redraw.
 pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool {
-    let Ok(text) = std::fs::read_to_string(transcript) else {
+    // Only the last 256 KiB, lossily: a turn of this run is near the end.
+    let Some(text) = tail(transcript, 256 * 1024) else {
         return false;
     };
     let since: chrono::DateTime<chrono::Utc> = since.into();
@@ -625,6 +617,17 @@ pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool 
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .is_some_and(|at| at > since)
     })
+}
+
+/// The last `bytes` of a file, decoded lossily; None if unreadable.
+fn tail(path: &Path, bytes: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(std::io::SeekFrom::Start(len.saturating_sub(bytes)))
+        .ok()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    Some(String::from_utf8_lossy(&data).into_owned())
 }
 
 /// Whether `args` already pick a conversation (so aswap mustn't track a

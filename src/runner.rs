@@ -1084,16 +1084,14 @@ fn limit_seen(
                 .is_some_and(|path| crate::agy::worked_since(&path, wall));
             typed || worked
         };
-        // A new turn of this run: input forwarded since launch, or a user
-        // turn the transcript logged after it (a prompt a tool sent).
-        let turned = |launched: Instant, wall: std::time::SystemTime| {
-            let typed = terminal
-                .and_then(|t| t.input_activity().last_forwarded)
-                .is_some_and(|input| input > launched);
-            typed
-                || tracker
-                    .and_then(crate::session::Tracker::transcript)
-                    .is_some_and(|path| crate::agy::user_turn_since(&path, wall))
+        // A new turn of this run: a prompt agy accepted, which its transcript
+        // logs as a user turn after the launch. Forwarded bytes alone are no
+        // turn: terminal query replies, focus and mouse reports, unsubmitted
+        // typing.
+        let turned = |launched: std::time::SystemTime| {
+            tracker
+                .and_then(crate::session::Tracker::transcript)
+                .is_some_and(|path| crate::agy::user_turn_since(&path, launched))
         };
         return limits.check_agy(screen.notice, failed, turned, progressed);
     }
