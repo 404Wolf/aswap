@@ -1116,3 +1116,29 @@ fn a_deadline_kills_what_the_prompt_started_too() {
         "the prompt's background child outlived the deadline"
     );
 }
+
+#[test]
+fn the_prompt_dies_with_the_aswap_that_started_it() {
+    // PR_SET_PDEATHSIG fires when the spawning thread ends, which stands
+    // in here for aswap itself being killed.
+    let pid = std::thread::spawn(|| {
+        let child = guarded(Command::new("sleep").arg("30")).spawn().unwrap();
+        child.id()
+    })
+    .join()
+    .unwrap();
+    let alive = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit(") ").next().map(|rest| !rest.starts_with('Z')))
+            .unwrap_or(false)
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(), "the prompt outlived the process that started it");
+    // Reap it.
+    // SAFETY: waits for our own child by pid.
+    unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), 0) };
+}

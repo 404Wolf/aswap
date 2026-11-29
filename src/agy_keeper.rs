@@ -1042,6 +1042,32 @@ fn send_prompt(
     run_bounded(&mut command, root, SEND_DEADLINE)
 }
 
+/// The prompt's process: its own process group, so a deadline kills
+/// whatever agy started too, and killed with the thread that runs it, so
+/// an aswap killed mid-prompt (a systemd timeout, the OOM killer) can't
+/// leave agy running.
+fn guarded(command: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid is async-signal-safe and called before the fork.
+    let parent = unsafe { libc::getpid() };
+    command.process_group(0);
+    // SAFETY: the hook only calls prctl, getppid and _exit, all
+    // async-signal-safe, between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent died before prctl took effect: don't run at all.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        })
+    };
+    command
+}
+
 fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
     let mut sent = Sent::default();
     let (Ok(mut stdout), Ok(mut stderr)) =
@@ -1052,14 +1078,7 @@ fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
     let (Ok(out), Ok(err)) = (stdout.try_clone(), stderr.try_clone()) else {
         return sent;
     };
-    use std::os::unix::process::CommandExt;
-    // Its own process group, so a deadline kills whatever agy started too.
-    let Ok(mut child) = command
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .process_group(0)
-        .spawn()
+    let Ok(mut child) = guarded(command.stdin(Stdio::null()).stdout(out).stderr(err)).spawn()
     else {
         return sent;
     };
