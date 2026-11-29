@@ -46,6 +46,13 @@ assert not os.environ.keys() & {
 control=pathlib.Path(__file__).parent.parent
 if args==['--version']:
     print('1.5.13'); sys.exit(0)
+if args[-1:]==['models']:
+    # aswap renewing a stale login (agy's own refresh flow): the token
+    # endpoint is unreachable here, as agy logs it.
+    log=next(a.split('=',1)[1] for a in args if a.startswith('--log-file='))
+    with (control/'renewals').open('a') as f: f.write(root.name+'\n')
+    with open(log,'a') as f: f.write('W browser.go:258] token refresh failed: oauth2: "backend_error"\n')
+    print('Error: Please sign in to view available models.'); sys.exit(1)
 if args==['-p','/usage','--output-format','json']:
     mode=(control/'mode').read_text()
     reader=json.loads((root/'antigravity-cli'/'antigravity-oauth-token').read_text())['id_token_email'].split('@')[0]
@@ -372,7 +379,11 @@ fn an_agy_quota_notice_fails_over_and_resumes_the_conversation() {
         let two: aswap::usage::Cached =
             store::json_read(&data.join("two/usage-cache.json")).unwrap();
         if mode == "stale" {
-            assert_eq!(two.error.as_deref(), Some("agy-usage-access-stale"));
+            // Renewal was tried once (its token request failed for now),
+            // and the account was still moved to as untested.
+            assert_eq!(two.error.as_deref(), Some("agy-refresh-unavailable"));
+            let renewals = fs::read_to_string(temp.path().join("renewals")).unwrap();
+            assert_eq!(renewals.lines().count(), 1, "{renewals}");
         } else {
             assert!(two.usage.windows.iter().all(|w| w.used_percent == 0.0));
         }

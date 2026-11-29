@@ -1586,10 +1586,9 @@ fn untested_agy<'a>(
                 && a.label != current
                 && settings.allows(&a.label, pinned)
                 && cache.used(at).is_none()
-                && cache
-                    .error
-                    .as_deref()
-                    .is_none_or(|error| error == "agy-usage-access-stale")
+                && cache.error.as_deref().is_none_or(|error| {
+                    matches!(error, "agy-usage-access-stale" | "agy-refresh-unavailable")
+                })
                 && cache.unverified_limits.is_empty()
                 && last_known(cache) < 100.0
         })
