@@ -426,6 +426,20 @@ fn login_stamp(path: &Path) -> Option<(i128, u64)> {
     })
 }
 
+/// Where renewal sandboxes (which hold a whole login) live: inside the
+/// private store root, never the system temp directory.
+pub(crate) const RENEW_SANDBOXES: &str = "agy-renewals";
+/// A renewal sandbox older than this is a leftover (a killed aswap) and
+/// is swept by the next renewal.
+const RENEW_LEFTOVER: Duration = Duration::from_secs(3600);
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between a renewal's first checks and its global lock (tests).
+    static BEFORE_RENEW_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Renew an agy account's login from its saved refresh grant, if it is
 /// stale and no session runs it. Same per-login usage lock as a usage
 /// fetch, one renewal per store at a time, at most one attempt per
@@ -1470,6 +1484,83 @@ esac
         let _other = f.store.agy_renew_lock().unwrap().unwrap();
         assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::Busy));
         assert_eq!(f.calls(), 0);
+    }
+
+    /// Two callers race: the second passed its first checks before the
+    /// first renewal began, and takes the lock only after it ended. It must
+    /// see that renewal and ask nothing: one token request in all.
+    #[test]
+    fn two_concurrent_renewals_of_one_account_make_one_request() {
+        let f = std::sync::Arc::new(fixture(STALE));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel::<()>();
+        let second = {
+            let f = std::sync::Arc::clone(&f);
+            std::thread::spawn(move || {
+                BEFORE_RENEW_LOCK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        checked_tx.send(()).unwrap();
+                        done_rx.recv().unwrap();
+                    }));
+                });
+                f.renew("ok", AFTER)
+            })
+        };
+        checked_rx.recv().unwrap();
+        assert!(matches!(f.renew("ok", AFTER), Renewal::Renewed { .. }));
+        done_tx.send(()).unwrap();
+        let late = second.join().unwrap();
+        assert_eq!(late, Renewal::Skipped(Skip::Fresh));
+        assert_eq!(f.calls(), 1);
+    }
+
+    /// The sandbox holding the whole login lives in the private store root
+    /// (0700), and a renewal sweeps leftovers older than an hour.
+    #[test]
+    fn renewal_sandboxes_live_in_the_store_and_leftovers_are_swept() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture(STALE);
+        let dir = f.store.root.join(RENEW_SANDBOXES);
+        std::fs::create_dir_all(dir.join("renew-leftover")).unwrap();
+        std::fs::create_dir_all(dir.join("renew-recent")).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        std::fs::File::open(dir.join("renew-leftover"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let scratch = f.scratch.clone();
+        let renewed = renew_with(&f.store, &f.account, AFTER, move |gemini| {
+            std::fs::write(scratch.join("sandbox"), gemini.display().to_string()).unwrap();
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", FAKE_AGY, "agy-test", "ok"])
+                .arg(&scratch)
+                .arg(format!("--gemini_dir={}", gemini.display()));
+            command
+        });
+        assert!(matches!(renewed, Renewal::Renewed { .. }));
+        let used = std::fs::read_to_string(f.scratch.join("sandbox")).unwrap();
+        assert!(Path::new(&used).starts_with(&dir), "{used}");
+        assert!(
+            !Path::new(&used).exists(),
+            "the sandbox outlived its renewal"
+        );
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(!dir.join("renew-leftover").exists());
+        assert!(dir.join("renew-recent").exists());
+    }
+
+    #[test]
+    fn a_tail_starting_exactly_at_a_line_keeps_that_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\n").unwrap();
+        // The last 10 bytes start exactly at "bbbb".
+        assert_eq!(tail(&path, 10).unwrap().0, "bbbb\ncccc\n");
+        // One byte more: "\nbbbb..." also keeps bbbb; one less cuts it.
+        assert_eq!(tail(&path, 11).unwrap().0, "bbbb\ncccc\n");
+        assert_eq!(tail(&path, 9).unwrap().0, "cccc\n");
     }
 
     #[test]
