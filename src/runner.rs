@@ -2280,6 +2280,17 @@ mod wake_tests {
             label(recovery_target("current", &entries, &settings, AT, None)),
             Some("unread".into())
         );
+        // A renewal that failed for now (network, 5xx) leaves the account
+        // as untested as a stale one; a revoked login never qualifies.
+        let entries = [
+            current.clone(),
+            stale("revoked", 0.0, Some("agy-refresh-invalid-grant")),
+            stale("unrenewed", 30.0, Some("agy-refresh-unavailable")),
+        ];
+        assert_eq!(
+            label(recovery_target("current", &entries, &settings, AT, None)),
+            Some("unrenewed".into())
+        );
         let mut reset = stale("reset", 100.0, None);
         reset.1.usage.windows[0].resets_at = Some(AT - 1);
         assert_eq!(
