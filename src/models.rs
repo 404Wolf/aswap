@@ -356,6 +356,11 @@ impl Gate {
         }
         entries
     }
+    /// An agy session's model changed in the TUI (/model): judge it by the
+    /// new model's family from now on (unknown: every bucket).
+    pub fn follow_agy(&mut self, model: Option<String>) {
+        let _ = model;
+    }
     /// agy readings as the session's model family sees them.
     fn project(&self, entries: &mut [(Account, Cached)]) {
         let Some(family) = self.agy_family else {
@@ -477,6 +482,41 @@ mod tests {
         let settings = store::Auto::default();
         assert_eq!(entries[0].1.used(AGY_AT + 5), Some(20.0));
         assert!(usage::choose("current", &entries, &settings, AGY_AT + 5, false, None).is_none());
+    }
+    #[test]
+    fn a_gemini_launch_that_switches_to_claude_is_judged_by_the_third_party_buckets() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(t.path().join("store")).unwrap();
+        let mut gate = Gate::new(
+            Provider::Agy,
+            &["--model".into(), "gemini-4-neon-xhigh".into()],
+        )
+        .unwrap();
+        gate.follow_agy(Some("claude-sonnet-4-6".into()));
+        let entries = gate.filter(&store, "current", agy_pool());
+        let settings = store::Auto::default();
+        let target = usage::choose("current", &entries, &settings, AGY_AT + 5, true, None);
+        assert_eq!(target.map(|a| a.label.as_str()), Some("third-party-room"));
+        // No model in the transcript (yet): the launch family stays.
+        let mut gate = Gate::new(
+            Provider::Agy,
+            &["--model".into(), "gemini-4-neon-xhigh".into()],
+        )
+        .unwrap();
+        gate.follow_agy(None);
+        let entries = gate.filter(&store, "current", agy_pool());
+        let target = usage::choose("current", &entries, &settings, AGY_AT + 5, true, None);
+        assert_eq!(target.map(|a| a.label.as_str()), Some("gemini-room"));
+        // A model of no known family: every bucket.
+        let mut gate = Gate::new(
+            Provider::Agy,
+            &["--model".into(), "gemini-4-neon-xhigh".into()],
+        )
+        .unwrap();
+        gate.follow_agy(Some("mystery-9".into()));
+        let entries = gate.filter(&store, "current", agy_pool());
+        let target = usage::choose("current", &entries, &settings, AGY_AT + 5, true, None);
+        assert_eq!(target.map(|a| a.label.as_str()), Some("third-party-room"));
     }
     #[test]
     fn an_unknown_or_missing_agy_model_is_judged_by_every_bucket() {

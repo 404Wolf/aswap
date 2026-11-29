@@ -111,6 +111,14 @@ pub fn session_model(args: &[String]) -> Option<&str> {
     }
     None
 }
+/// The model an agy session last ran: the newest transcript step that
+/// names one (it follows an in-session /model). None when the transcript
+/// is missing or names none. Only the last 256 KiB are read.
+pub fn transcript_model(path: &Path) -> Option<String> {
+    let _ = path;
+    None
+}
+
 /// A reading as the session's family sees it: the other family's buckets
 /// left out (buckets of no known family stay).
 pub fn for_family(cache: &mut crate::usage::Cached, family: Family) {
@@ -936,6 +944,28 @@ mod tests {
         store::json_write(&login_path, &login).unwrap();
         let error = quota_response_with(profile.path(), later, never).unwrap_err();
         assert_eq!(error.kind, "agy-usage-access-expired");
+    }
+
+    #[test]
+    fn the_session_model_is_the_newest_transcript_step_that_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        assert_eq!(transcript_model(&path), None);
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"USER_INPUT","source":"USER","status":"DONE","content":"hi"}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"gemini-4-neon-high"}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"claude-sonnet-4-6"}"#, "\n",
+                r#"{"type":"TOOL","source":"MODEL","status":"DONE"}"#, "\n",
+                "not json\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            transcript_model(&path).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
     }
 
     #[test]
