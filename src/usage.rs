@@ -1503,6 +1503,35 @@ mod agy_tests {
         assert_eq!(cached.used(1_800_000_000), Some(100.0));
     }
 
+    /// An unstarted bucket that says it has nothing left carries no reset to
+    /// wait for: unknown, so it neither blocks the account until "no reset"
+    /// nor counts as 100% used.
+    #[test]
+    fn an_unstarted_bucket_at_zero_is_unknown_not_a_limit_without_reset() {
+        let mut v = native_like(0.24);
+        v["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = json!(0.0);
+        let usage = parse_agy(&v).unwrap();
+        assert!(usage.windows.iter().all(|w| w.name != "3p-weekly"));
+        let at = 1_800_000_000;
+        let cached = updated(Cached::default(), Ok(usage), at);
+        assert_eq!(cached.limit_block(at), None);
+        assert_eq!(cached.used(at).map(f64::round), Some(76.0));
+    }
+
+    /// A started window whose reset has passed still makes the reading
+    /// obsolete, next to an unstarted one.
+    #[test]
+    fn a_passed_reset_beside_an_unstarted_bucket_is_reset_passed() {
+        let mut v = native_like(0.24);
+        v["command"]["data"]["groups"][0]["buckets"][1]["reset_time"] =
+            json!("2027-01-01T00:00:00Z");
+        let usage = parse_agy(&v).unwrap();
+        let at = 1_800_000_000;
+        let cached = updated(Cached::default(), Ok(usage), at - 100);
+        assert_eq!(cached.reason(at), Reason::ResetPassed);
+        assert_eq!(cached.used(at), None);
+    }
+
     /// All three views (status, list, usage) render through display::render.
     #[test]
     fn a_fresh_reading_with_unstarted_buckets_is_not_availability_unknown() {
