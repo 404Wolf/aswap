@@ -99,6 +99,7 @@
                 autoswitch.codex = { enable = true; autoReset = "dry-run"; };
                 syncProfiles = { allow = [ "claude:personal" "codex:personal" ]; deny = [ "codex:personal" ]; };
                 retention = { enable = true; minAge = 3600; archiveDir = "/home/synthetic/retained"; ioPressureLimit = 24.5; };
+                agyKeepWeekly = { mode = "dry-run"; host = "synthetic-host"; environment.XDG_DATA_HOME = "/home/synthetic/agy-data"; };
               };
             } ];
           };
@@ -158,6 +159,17 @@
             assert pkgs.lib.hasSuffix " auto codex on" (pkgs.lib.last hm.config.systemd.user.services.aswap-codex.Service.ExecStartPre);
             assert builtins.any (pkgs.lib.hasSuffix " auto switch-interval 0") hm.config.systemd.user.services.aswap-codex.Service.ExecStartPre;
             assert builtins.any (pkgs.lib.hasSuffix " auto switch-interval 4") hmPeer.config.systemd.user.services.aswap-claude.Service.ExecStartPre;
+            # The agy weekly-window keeper is opt-in: no unit at all by default.
+            assert !(hm.config.systemd.user.services ? aswap-agy-keep-weekly);
+            assert !(hm.config.systemd.user.timers ? aswap-agy-keep-weekly);
+            assert hmPeer.config.systemd.user.timers.aswap-agy-keep-weekly.Timer.Persistent;
+            assert hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.ExecStartPre == [
+              "${package}/bin/aswap auto agy keep-weekly-host \"synthetic-host\""
+              "${package}/bin/aswap auto agy keep-weekly-model \"gemini-3.8-flash-low\""
+              "${package}/bin/aswap auto agy keep-weekly dry-run"
+            ];
+            assert pkgs.lib.hasSuffix " auto agy keep-weekly-run" (toString hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.ExecStart);
+            assert hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.Environment == [ "XDG_DATA_HOME=/home/synthetic/agy-data" ];
             assert hm.config.programs.waybar.settings.mainBar."custom/aswap".return-type == "json";
             pkgs.runCommand "aswap-home-manager" { nativeBuildInputs = [ pkgs.python3 ]; } ''
               python3 - ${hmPeer.config.xdg.configFile."aswap/config.toml".source} <<'PY'

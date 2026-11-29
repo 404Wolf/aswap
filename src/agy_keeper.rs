@@ -55,7 +55,21 @@ pub const HISTORY: usize = 100;
 /// Whether `model` is a plain Gemini Flash chat model: never Pro, never a
 /// third-party model, never an image, speech or preview variant.
 pub fn valid_model(model: &str) -> bool {
-    todo!("agy keeper: not yet")
+    let Some(rest) = model.strip_prefix("gemini-") else {
+        return false;
+    };
+    let Some((version, variant)) = rest.split_once("-flash") else {
+        return false;
+    };
+    let version_ok = !version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    version_ok
+        && matches!(
+            variant,
+            "" | "-low" | "-medium" | "-high" | "-extra-low" | "-lite"
+        )
 }
 
 /// What the keeper may do; from the provider's auto settings.
@@ -106,7 +120,11 @@ pub struct Candidate {
 /// Whether the weekly Gemini window runs: none when the reading has no
 /// such window. A missing, epoch or passed reset means it hasn't started.
 pub fn weekly_active(usage: &Usage, at: u64) -> Option<bool> {
-    todo!("agy keeper: not yet")
+    usage
+        .windows
+        .iter()
+        .find(|w| w.name == WEEKLY)
+        .map(|w| w.resets_at.is_some_and(|reset| reset > at))
 }
 fn weekly_reset(usage: &Usage) -> Option<u64> {
     usage
@@ -332,7 +350,158 @@ pub fn step(
     ledger: &mut Ledger,
     at: u64,
 ) -> Result<Run> {
-    todo!("agy keeper: not yet")
+    if settings.mode == KeepWeekly::Off {
+        return Ok(Run::Off);
+    }
+    if settings.host.as_deref() != Some(hostname) {
+        return Ok(Run::NotDesignated {
+            host: hostname.to_owned(),
+        });
+    }
+    if let Some(reason) = &ledger.halted {
+        return Ok(Run::Halted {
+            reason: reason.clone(),
+        });
+    }
+    if !valid_model(&settings.model) {
+        return Err(Error(
+            "agy keep-weekly model must be a Gemini Flash model, such as gemini-3.8-flash-low",
+        ));
+    }
+    let today = day(at);
+    // Group aliases: one identity, one check. Within a group, a live login
+    // first (it needs no renewal), then by label.
+    let mut groups: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+    let mut results = Vec::new();
+    for candidate in candidates {
+        match candidate.key.clone() {
+            Some(key) => groups.entry(key).or_default().push(candidate),
+            None => results.push(Report {
+                label: candidate.label,
+                skipped: Some("identity-unknown".into()),
+                outcome: None,
+            }),
+        }
+    }
+    let mut sent_one = false;
+    for (key, mut group) in groups {
+        group.sort_by(|a, b| {
+            (a.access != Access::Live, &a.label).cmp(&(b.access != Access::Live, &b.label))
+        });
+        let chosen = group.remove(0);
+        for alias in &group {
+            results.push(Report {
+                label: alias.label.clone(),
+                skipped: Some(format!("alias of {}", chosen.label)),
+                outcome: None,
+            });
+        }
+        if ledger.accounts.get(&key).and_then(|e| e.day.as_deref()) == Some(today.as_str()) {
+            results.push(Report {
+                label: chosen.label,
+                skipped: Some("checked today".into()),
+                outcome: None,
+            });
+            continue;
+        }
+        // The day is taken now: whatever happens next, no second try today.
+        ledger.accounts.entry(key.clone()).or_default().day = Some(today.clone());
+        let mut record = Record {
+            at,
+            label: chosen.label.clone(),
+            resets_before: weekly_reset(&chosen.cache.usage),
+            ..Default::default()
+        };
+        let in_use = chosen.sessions > 0 || group.iter().any(|a| a.sessions > 0);
+        let outcome = if in_use {
+            Some(Outcome::InUse)
+        } else if chosen.cache.limit_block(at).is_some() {
+            Some(Outcome::Limited)
+        } else if chosen.cache.failures > 0
+            && chosen.cache.next_poll_at > at
+            // An aged-out token backs reads off too; renewal decides that.
+            && chosen.cache.error.as_deref() != Some("agy-usage-access-stale")
+        {
+            Some(Outcome::Backoff)
+        } else if weekly_active(&chosen.cache.usage, at) == Some(true) {
+            // A window that runs can't end before its reset: no read needed.
+            Some(Outcome::WindowActive)
+        } else if chosen.access == Access::Missing {
+            Some(Outcome::AuthUnavailable)
+        } else if chosen.access == Access::Stale && !port.renew(&chosen.label) {
+            // A stale login is never probed: agy would prompt for a login.
+            Some(Outcome::AccessStale)
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            record.outcome = Some(outcome);
+            finish(port, ledger, &key, record, &mut results)?;
+            continue;
+        }
+        let probed = port.probe(&chosen.label);
+        let usage = match probed {
+            Ok(usage) => usage,
+            Err(_) => {
+                record.outcome = Some(Outcome::ProbeFailed);
+                finish(port, ledger, &key, record, &mut results)?;
+                continue;
+            }
+        };
+        record.resets_before = weekly_reset(&usage);
+        match weekly_active(&usage, at) {
+            None => record.outcome = Some(Outcome::NoGeminiWindow),
+            Some(true) => record.outcome = Some(Outcome::WindowActive),
+            Some(false) if settings.mode == KeepWeekly::DryRun => {
+                record.outcome = Some(Outcome::WouldSend);
+                record.model = Some(settings.model.clone());
+            }
+            Some(false) => {
+                if sent_one {
+                    port.pause(SPACING);
+                }
+                sent_one = true;
+                record.model = Some(settings.model.clone());
+                record.outcome = Some(Outcome::Pending);
+                ledger.record(&key, record.clone());
+                port.save(ledger)?;
+                let sent = port.send(&chosen.label, &settings.model);
+                record.exit_status = sent.exit_status;
+                record.stdout_bytes = Some(sent.stdout_bytes);
+                record.stderr_bytes = Some(sent.stderr_bytes);
+                record.outcome = Some(if !sent.started {
+                    Outcome::StartFailed
+                } else if sent.money {
+                    Outcome::Refused
+                } else if sent.timed_out {
+                    Outcome::Timeout
+                } else if sent.exit_status == Some(0) {
+                    Outcome::Sent
+                } else {
+                    Outcome::SendFailed
+                });
+                if sent.money {
+                    ledger.halted = Some(format!("agy:{} output mentioned money", chosen.label));
+                }
+                if sent.started {
+                    record.resets_after = port
+                        .probe(&chosen.label)
+                        .ok()
+                        .and_then(|usage| weekly_reset(&usage));
+                }
+            }
+        }
+        let halted = ledger.halted.is_some();
+        finish(port, ledger, &key, record, &mut results)?;
+        if halted {
+            break;
+        }
+    }
+    results.sort_by(|a, b| a.label.cmp(&b.label));
+    Ok(Run::Checked {
+        mode: settings.mode.as_str().into(),
+        results,
+    })
 }
 fn finish(
     port: &mut impl Port,
@@ -370,18 +539,106 @@ pub fn set_mode(
     settings: &mut Auto,
     mode: KeepWeekly,
 ) -> Result<()> {
-    todo!("agy keeper: not yet")
+    if provider != Provider::Agy {
+        return Err(Error("keep-weekly is only for agy accounts"));
+    }
+    settings.keep_weekly = mode;
+    if mode == KeepWeekly::Off {
+        let mut ledger = load(store)?;
+        if ledger.halted.take().is_some() {
+            store::json_write(&ledger_path(store), &ledger)?;
+        }
+    }
+    Ok(())
 }
 
 /// The keeper's state for `status --json`: settings, halt and the last
 /// result per account label.
 pub fn summary(store: &Store, auto: &Auto, accounts: &[Account], at: u64) -> serde_json::Value {
-    todo!("agy keeper: not yet")
+    let settings = Settings::from_auto(auto);
+    let ledger = {
+        let Ok(_lock) = store.lock() else {
+            return serde_json::json!({"error": "store busy"});
+        };
+        match load(store) {
+            Ok(ledger) => ledger,
+            Err(err) => return serde_json::json!({"error": err.to_string()}),
+        }
+    };
+    let rows: Vec<_> = accounts
+        .iter()
+        .filter(|a| a.provider == Provider::Agy)
+        .map(|a| {
+            let entry = identity_key(store, a).and_then(|k| ledger.last_for(&k).cloned());
+            let checked_today = entry
+                .as_ref()
+                .and_then(|e| e.day.as_deref())
+                .is_some_and(|d| d == day(at));
+            serde_json::json!({
+                "label": a.label,
+                "last": entry.and_then(|e| e.last),
+                "next_check_at": if checked_today { next_day(at) } else { at },
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "mode": settings.mode.as_str(),
+        "host": settings.host,
+        "model": settings.model,
+        "halted": ledger.halted,
+        "accounts": rows,
+    })
 }
 /// Terminal lines for `status`: nothing while the keeper is off and has
 /// never run.
 pub fn status_lines(summary: &serde_json::Value, at: u64) -> Vec<String> {
-    todo!("agy keeper: not yet")
+    let mode = summary["mode"].as_str().unwrap_or("off");
+    let rows = summary["accounts"].as_array().cloned().unwrap_or_default();
+    let ran = rows.iter().any(|r| !r["last"].is_null());
+    if mode == "off" && !ran && summary["halted"].is_null() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "agy keep-weekly {mode} · host {} · model {}",
+        summary["host"].as_str().unwrap_or("none"),
+        summary["model"].as_str().unwrap_or(MODEL),
+    )];
+    if let Some(reason) = summary["halted"].as_str() {
+        lines.push(format!("  halted: {reason}"));
+    }
+    let when = |t: u64| {
+        chrono::DateTime::from_timestamp(i64::try_from(t).unwrap_or(0), 0)
+            .map(|d| d.format("%Y-%m-%d %H:%MZ").to_string())
+            .unwrap_or_default()
+    };
+    for row in rows {
+        let label = row["label"].as_str().unwrap_or_default();
+        let last = &row["last"];
+        let what = if last.is_null() {
+            "never checked".to_owned()
+        } else {
+            let mut text = format!(
+                "{} {}",
+                when(last["at"].as_u64().unwrap_or(0)),
+                last["outcome"].as_str().unwrap_or("unknown")
+            );
+            if let Some(reset) = last["resets_after"]
+                .as_u64()
+                .or_else(|| last["resets_before"].as_u64())
+            {
+                text.push_str(&format!(", weekly resets {}", when(reset)));
+            }
+            text
+        };
+        let next = row["next_check_at"].as_u64().unwrap_or(at);
+        let next = if next <= at {
+            "next check: next run".to_owned()
+        } else {
+            format!("next check {}", when(next))
+        };
+        lines.push(format!("  {label}: {what} · {next}"));
+    }
+    lines
 }
 
 /// This machine's host name.
@@ -400,7 +657,47 @@ fn identity_key(store: &Store, account: &Account) -> Option<String> {
 
 /// One keeper run: the designated host only, one at a time.
 pub fn tick(store: &Store) -> Result<Run> {
-    todo!("agy keeper: not yet")
+    let (auto, accounts) = {
+        let _lock = store.lock()?;
+        let state = store.load()?;
+        (
+            state.auto.get(&Provider::Agy).cloned().unwrap_or_default(),
+            state
+                .accounts
+                .into_iter()
+                .filter(|a| a.provider == Provider::Agy)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let settings = Settings::from_auto(&auto);
+    let host = hostname();
+    // Off and other hosts read nothing.
+    if settings.mode == KeepWeekly::Off {
+        return Ok(Run::Off);
+    }
+    if settings.host.as_deref() != Some(host.as_str()) {
+        return Ok(Run::NotDesignated { host });
+    }
+    let Some(_exclusive) = exclusive(store)? else {
+        return Ok(Run::Busy);
+    };
+    let at = crate::now();
+    let (candidates, mut ledger) = {
+        let _lock = store.lock()?;
+        let candidates = accounts
+            .iter()
+            .map(|a| candidate(store, a, at))
+            .collect::<Result<Vec<_>>>()?;
+        (candidates, load(store)?)
+    };
+    step(
+        &mut StorePort { store, accounts },
+        &settings,
+        &host,
+        candidates,
+        &mut ledger,
+        at,
+    )
 }
 
 /// Caller holds the store lock.
@@ -436,7 +733,20 @@ fn candidate(store: &Store, account: &Account, at: u64) -> Result<Candidate> {
 }
 
 fn exclusive(store: &Store) -> Result<Option<std::fs::File>> {
-    todo!("agy keeper: not yet")
+    use fs2::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = store.root.join("agy-keeper.lock");
+    store::no_links(&path)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .safe("cannot open the agy keeper lock")?;
+    Ok(file.try_lock_exclusive().is_ok().then_some(file))
 }
 
 struct StorePort<'a> {
@@ -488,18 +798,164 @@ fn send_prompt(
     at: u64,
     make_command: impl Fn(&Path) -> Command,
 ) -> Sent {
-    todo!("agy keeper: not yet")
+    let failed = Sent::default();
+    if !valid_model(model) {
+        return failed;
+    }
+    let Ok(login) = store::json_read::<serde_json::Value>(&profile.join(crate::agy::AUTH_FILE))
+    else {
+        return failed;
+    };
+    if !crate::agy::auth_valid(&login)
+        || crate::agy::expires_at(&login).is_none_or(|e| e <= at.saturating_add(ACCESS_MARGIN))
+    {
+        return failed;
+    }
+    let Some(access) = login
+        .pointer("/token/access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.is_empty())
+    else {
+        return failed;
+    };
+    // Access only: agy can't renew (or rotate) anything from this root.
+    let mut auth = serde_json::json!({
+        "auth_method": login["auth_method"],
+        "token": {"access_token": access, "expiry": login["token"]["expiry"]},
+    });
+    if let Some(kind) = login
+        .pointer("/token/token_type")
+        .and_then(serde_json::Value::as_str)
+    {
+        auth["token"]["token_type"] = serde_json::Value::from(kind);
+    }
+    if let Some(email) = crate::agy::email(&login) {
+        auth["id_token_email"] = serde_json::Value::from(email);
+    }
+    let Ok(temporary) = tempfile::tempdir() else {
+        return failed;
+    };
+    let root = temporary.path();
+    let gemini = root.join(".gemini");
+    let settings = serde_json::json!({"useG1Credits": false});
+    let directories = [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_RUNTIME_DIR", "run"),
+        ("TMPDIR", "tmp"),
+    ];
+    let prepared = store::json_write(
+        &gemini.join(crate::agy::APP).join("settings.json"),
+        &settings,
+    )
+    .and_then(|()| crate::agy::check_view_settings(&gemini))
+    .and_then(|()| {
+        directories
+            .iter()
+            .try_for_each(|(_, name)| store::private_dir(&root.join(name)))
+    })
+    .and_then(|()| store::json_write(&gemini.join(crate::agy::AUTH_FILE), &auth));
+    if prepared.is_err() {
+        return failed;
+    }
+    let mut command = make_command(&gemini);
+    let program = command.get_program().to_owned();
+    command.env_clear().current_dir(root).env("HOME", root);
+    command.env("ASWAP_AGY_BIN", program);
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    command.env("AGY_SYSTEMD_SCOPE", "1");
+    for key in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for (key, name) in directories {
+        command.env(key, root.join(name));
+    }
+    command.args([
+        "--settings".to_owned(),
+        settings.to_string(),
+        format!("--model={model}"),
+        "--output-format=json".to_owned(),
+        format!("--print-timeout={PRINT_TIMEOUT}"),
+        "-p".to_owned(),
+        PROMPT.to_owned(),
+    ]);
+    run_bounded(&mut command, root, SEND_DEADLINE)
 }
 
 fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
-    todo!("agy keeper: not yet")
+    let mut sent = Sent::default();
+    let (Ok(mut stdout), Ok(mut stderr)) =
+        (tempfile::tempfile_in(root), tempfile::tempfile_in(root))
+    else {
+        return sent;
+    };
+    let (Ok(out), Ok(err)) = (stdout.try_clone(), stderr.try_clone()) else {
+        return sent;
+    };
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(out).stderr(err).spawn() else {
+        return sent;
+    };
+    sent.started = true;
+    let end = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= end => break None,
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        let too_big = |f: &std::fs::File| f.metadata().map_or(true, |m| m.len() > MAX_OUTPUT);
+        if too_big(&stdout) || too_big(&stderr) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    match status {
+        Some(status) => sent.exit_status = status.code(),
+        None => {
+            sent.timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let read = |file: &mut std::fs::File| {
+        let mut bytes = Vec::new();
+        let _ = file.rewind();
+        let _ = file.take(MAX_OUTPUT).read_to_end(&mut bytes);
+        let len = file.metadata().map_or(bytes.len() as u64, |m| m.len());
+        (bytes, len)
+    };
+    let (out, out_len) = read(&mut stdout);
+    let (err, err_len) = read(&mut stderr);
+    sent.stdout_bytes = out_len;
+    sent.stderr_bytes = err_len;
+    sent.money = failed_with_money(&out, &err, sent.exit_status);
+    sent
 }
 
 /// Whether a run's output says money was (or would be) involved. A
 /// successful turn's reply is the model's free text and isn't judged; a
 /// failed run's output, and any mention of AI credits, is.
 fn failed_with_money(stdout: &[u8], stderr: &[u8], exit_status: Option<i32>) -> bool {
-    todo!("agy keeper: not yet")
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let credits = |text: &str| {
+        let lower = text.to_lowercase();
+        lower.contains("ai credits")
+            || lower.contains("credits balance")
+            || lower.contains("g1 credit")
+    };
+    let succeeded = exit_status == Some(0)
+        && serde_json::from_str::<serde_json::Value>(&stdout)
+            .is_ok_and(|v| v["status"].as_str() == Some("SUCCESS"));
+    credits(&stdout)
+        || credits(&stderr)
+        || (!succeeded
+            && (crate::reset::mentions_money(&stdout) || crate::reset::mentions_money(&stderr)))
 }
 
 #[cfg(test)]

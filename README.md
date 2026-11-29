@@ -207,6 +207,70 @@ configuration keep the standalone behavior.
 - **Local profiles.** Agy credentials stay local. `aswap add agy` refuses
   when it detects another aswap build using the same store.
 
+## Agy weekly-window keeper (opt-in)
+
+An agy account's Gemini **weekly window starts only on its first request**
+after the previous one ended, and then runs a fixed seven days. Until then
+`/usage` shows no reset time (Antigravity reports the Unix epoch), and a
+request made while a window runs doesn't move its reset. So an account nobody
+used this week has no countdown at all.
+
+The keeper starts it: once a day, on one host, it sends one minimal Gemini
+Flash prompt (`hi`) to each agy account whose `gemini-weekly` window isn't
+running, and to no other account.
+
+- **Off by default.** Nothing else in aswap sends model prompts: `status`,
+  `list`, selection and the monitor only read quota with agy's zero-turn
+  `/usage`.
+- **One designated host.** The keeper sends only on the host named with
+  `keep-weekly-host` (as `/proc/sys/kernel/hostname` reports it). Everywhere
+  else it reads and sends nothing.
+- **One check per account per UTC day.** Aliases of one Google account count
+  once. The day is recorded before the prompt goes out, so a failure, a
+  timeout or a crash is not retried until the next day. One keeper runs at a
+  time (a lock); prompts go one after another, 30 s apart.
+- **Only when no window runs.** An account a session is running on, one held
+  by a usage limit or backing off, or one whose stored reading already shows
+  the window running, is left alone without a read. Otherwise the keeper reads
+  `/usage` first and sends only if `gemini-weekly` has no reset ahead.
+- **Live logins only.** aswap doesn't renew agy logins, and an account no
+  session ran for an hour has an aged-out access token. The keeper skips it
+  (`access-stale`) rather than read or prompt with it.
+- **No paid use.** The prompt runs in a throwaway root, never a session's
+  runtime: the account's access token only (no refresh token), `useG1Credits`
+  off in its settings and in `--settings`, a scrubbed environment, a Gemini
+  Flash model (anything else is refused), agy's `--print-timeout=60s` and a
+  90 s hard deadline. Output that mentions AI credits, or a failed run's output
+  that mentions money, halts the keeper until `aswap auto agy keep-weekly off`.
+
+```sh
+aswap auto agy keep-weekly-host server   # the one host that may send
+aswap auto agy keep-weekly dry-run       # check and log only
+aswap auto agy keep-weekly-run           # run today's check now
+aswap status agy                         # last result and next check per account
+aswap auto agy keep-weekly on            # send for real
+aswap auto agy keep-weekly off           # the default; also clears a halt
+```
+
+`aswap auto agy keep-weekly-model gemini-3.8-flash-low` picks the model (the
+default). Each check is recorded in `agy-keeper.json` in the agy store: the
+outcome and, for a prompt, the model, agy's exit status, the output's length
+(never its text), and the weekly reset before and after. `aswap status --json`
+shows it as `agy_weekly_keeper`.
+
+With Home Manager, on the designated host only:
+
+```nix
+programs.aswap.agyKeepWeekly = {
+  mode = "dry-run";        # then "on"; default "off" creates no unit
+  host = "server";
+  # environment.XDG_DATA_HOME = "/home/me/.local/share/aswap-agy";  # the agy store, if separate
+};
+```
+
+This adds the `aswap-agy-keep-weekly` service and a daily timer
+(`onCalendar`, default 06:00 UTC, plus up to an hour's random delay).
+
 ## Codex usage-limit resets (opt-in)
 
 Codex accounts can hold a few **usage-limit reset credits** (in Codex, `/usage`

@@ -2,6 +2,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.programs.aswap;
+  keepWeekly = cfg.agyKeepWeekly.mode != "off";
   inherit (lib) mkEnableOption mkOption types mkIf;
   # Same quoting rule as nixpkgs' systemd Exec argument helper: JSON quotes,
   # then escape systemd specifiers and environment expansion (no shell involved).
@@ -199,12 +200,51 @@ in {
       '';
     };
     waybar.enable = mkEnableOption "the custom/aswap Waybar module in mainBar";
+    agyKeepWeekly = {
+      mode = mkOption {
+        type = types.enum [ "off" "dry-run" "on" ];
+        default = "off";
+        description = ''
+          Agy weekly-window keeper. An agy account's Gemini weekly window
+          only starts on its first request; once a day, on the one host
+          named in `host`, the keeper sends a single minimal Gemini Flash
+          prompt ("hi") to each account (aliases count once) whose weekly
+          window isn't running, and to no other. At most one attempt per
+          account per day; paid credits stay off. dry-run only checks and
+          logs what it would send. Enable it on one host only.
+        '';
+      };
+      host = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "server";
+        description = "Host name (as /proc/sys/kernel/hostname reports it) of the one machine whose keeper may send; on any other host the keeper does nothing.";
+      };
+      model = mkOption {
+        type = types.str;
+        default = "gemini-3.8-flash-low";
+        description = "The Gemini Flash model the keeper asks; aswap refuses anything else.";
+      };
+      onCalendar = mkOption {
+        type = types.str;
+        default = "*-*-* 06:00:00 UTC";
+        description = "When the daily check runs (systemd OnCalendar); a random delay of up to an hour is added.";
+      };
+      environment = mkOption {
+        type = types.attrsOf types.str;
+        default = {};
+        example = { XDG_DATA_HOME = "/home/me/.local/share/aswap-agy"; };
+        description = "Environment for the keeper's aswap, so it opens the same store as the agy wrapper (for example a separate XDG_DATA_HOME).";
+      };
+    };
   };
   config = mkIf cfg.enable {
     assertions = [
       { assertion = !(cfg.refreshOwner == true && cfg.syncHost != null); message = "aswap refreshOwner and syncHost are mutually exclusive"; }
       { assertion = cfg.autoswitch.claude.autoReset == "off"; message = "aswap autoswitch.claude.autoReset: usage-limit resets are only supported for Codex"; }
       { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: only the monitor redeems resets"; }
+      { assertion = cfg.agyKeepWeekly.mode == "off" || cfg.agyKeepWeekly.host != null; message = "aswap agyKeepWeekly.mode needs agyKeepWeekly.host: the one host whose keeper may send"; }
+      { assertion = builtins.match "gemini-[0-9]+(\\.[0-9]+)*-flash(-low|-medium|-high|-extra-low|-lite)?" cfg.agyKeepWeekly.model != null; message = "aswap agyKeepWeekly.model must be a Gemini Flash model, such as gemini-3.8-flash-low"; }
     ];
     home.packages = [ cfg.package ];
     xdg.configFile."aswap/sync-policy.json" = mkIf (cfg.syncProfiles != null) {
@@ -234,8 +274,40 @@ in {
         UMask = "0077";
         ExecStart = "${shareScript user share}";
       };
-    }) cfg.shareClaudeAccess;
-    systemd.user.timers = lib.mapAttrs' (user: share: lib.nameValuePair "aswap-share-${user}" {
+    }) cfg.shareClaudeAccess
+    // lib.optionalAttrs keepWeekly {
+      aswap-agy-keep-weekly = {
+        Unit = {
+          Description = "aswap agy weekly-window keeper (one minimal Flash prompt per idle account per day)";
+          After = [ "network-online.target" ];
+        };
+        Service = {
+          Type = "oneshot";
+          UMask = "0077";
+          ExecStartPre = [
+            "${cfg.package}/bin/aswap auto agy keep-weekly-host ${escapeExecArg cfg.agyKeepWeekly.host}"
+            "${cfg.package}/bin/aswap auto agy keep-weekly-model ${escapeExecArg cfg.agyKeepWeekly.model}"
+            "${cfg.package}/bin/aswap auto agy keep-weekly ${cfg.agyKeepWeekly.mode}"
+          ];
+          ExecStart = "${cfg.package}/bin/aswap auto agy keep-weekly-run";
+          Environment = lib.mapAttrsToList (name: value: "${name}=${value}") cfg.agyKeepWeekly.environment;
+          # A prompt is bounded at 90 s; a run with several idle accounts
+          # pauses 30 s between them.
+          TimeoutStartSec = "30min";
+        };
+      };
+    };
+    systemd.user.timers = lib.optionalAttrs keepWeekly {
+      aswap-agy-keep-weekly = {
+        Unit.Description = "Daily aswap agy weekly-window check";
+        Timer = {
+          OnCalendar = cfg.agyKeepWeekly.onCalendar;
+          Persistent = true;
+          RandomizedDelaySec = "1h";
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+    } // lib.mapAttrs' (user: share: lib.nameValuePair "aswap-share-${user}" {
       Unit.Description = "Re-share the ${share.account} Claude access token with ${user} every 10 minutes";
       Timer = {
         OnBootSec = "1min";
