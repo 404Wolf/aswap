@@ -215,41 +215,60 @@ after the previous one ended, and then runs a fixed seven days. Until then
 request made while a window runs doesn't move its reset. So an account nobody
 used this week has no countdown at all.
 
-The keeper starts it: once a day, on one host, it sends one minimal Gemini
-Flash prompt (`hi`) to each agy account whose `gemini-weekly` window isn't
-running, and to no other account.
+The keeper starts it: once a day, on one machine, it sends one minimal agy
+turn (the prompt `hi` to a Gemini Flash model; agy may retry it internally) to
+each agy account whose `gemini-weekly` window isn't running, and to no other
+account.
 
 - **Off by default.** Nothing else in aswap sends model prompts: `status`,
   `list`, selection and the monitor only read quota with agy's zero-turn
   `/usage`.
-- **One designated host.** The keeper sends only on the host named with
-  `keep-weekly-host` (as `/proc/sys/kernel/hostname` reports it). Everywhere
-  else it reads and sends nothing.
-- **One check per account per UTC day.** Aliases of one Google account count
-  once. The day is recorded before the prompt goes out, so a failure, a
-  timeout or a crash is not retried until the next day. One keeper runs at a
-  time (a lock); prompts go one after another, 30 s apart.
+- **One designated machine.** The keeper sends only where both the host name
+  set with `keep-weekly-host` (as `/proc/sys/kernel/hostname` reports it) and
+  that machine's `/etc/machine-id` match. `keep-weekly-host`, run on that
+  host, records its machine id; `keep-weekly-machine-id` sets it explicitly. A
+  second machine with the same host name never sends. Everywhere else the
+  keeper reads and sends nothing. (Without `/etc/machine-id`, a machine can
+  name itself with `ASWAP_MACHINE_ID`.)
+- **One check per account per day.** Aliases of one Google account count
+  once. A check needs a new UTC day and at least 20 hours since the account's
+  last check. It is recorded before the prompt goes out, so a failure, a
+  timeout or a crash is not retried until then. One keeper runs at a time (a
+  lock); prompts go one after another, 30 s apart.
 - **Only when no window runs.** An account a session is running on, one held
   by a usage limit or backing off, or one whose stored reading already shows
   the window running, is left alone without a read. Otherwise the keeper reads
   `/usage` first and sends only if `gemini-weekly` has no reset ahead.
+- **It gives up on an account a prompt didn't help.** If a prompt went
+  through but no weekly reset appeared after it, the account gets no more
+  prompts (`no-window-after-send`) until `aswap auto agy keep-weekly off`.
+- **Settings are re-read before every prompt.** Turning the keeper off, or
+  changing its host, machine or model, during a run stops it before the next
+  prompt (`settings-changed`).
 - **Live logins only.** aswap doesn't renew agy logins, and an account no
   session ran for an hour has an aged-out access token. The keeper skips it
   (`access-stale`) rather than read or prompt with it.
-- **No paid use.** The prompt runs in a throwaway root, never a session's
-  runtime: the account's access token only (no refresh token), `useG1Credits`
-  off in its settings and in `--settings`, a scrubbed environment, a Gemini
-  Flash model (anything else is refused), agy's `--print-timeout=60s` and a
-  90 s hard deadline. Output that mentions AI credits, or a failed run's output
-  that mentions money, halts the keeper until `aswap auto agy keep-weekly off`.
+- **Paid use is prevented by `useG1Credits=false`.** The prompt runs in a
+  throwaway root, never a session's runtime: the account's access token only
+  (no refresh token), `useG1Credits` off in its settings and in `--settings`,
+  a scrubbed environment, a Gemini Flash model (anything else is refused),
+  agy's `--print-timeout=60s` and a 90 s hard deadline that kills agy's whole
+  process group. Money detection comes after the fact: output that mentions
+  AI credits, or a failed run's output that mentions money, halts the keeper
+  until `aswap auto agy keep-weekly off`.
+- **A killed keeper can leave a temporary directory behind.** If aswap itself
+  is killed mid-prompt (a systemd timeout, the OOM killer), the 0700 temporary
+  directory holding the short-lived, access-only token stays in `$TMPDIR`
+  until the system's tmp cleanup, as with the usage probe. No refresh token is
+  ever copied.
 
 ```sh
-aswap auto agy keep-weekly-host host-a   # the one host that may send
+aswap auto agy keep-weekly-host host-a   # on host-a: the one machine that may send
 aswap auto agy keep-weekly dry-run       # check and log only
 aswap auto agy keep-weekly-run           # run today's check now
 aswap status agy                         # last result and next check per account
 aswap auto agy keep-weekly on            # send for real
-aswap auto agy keep-weekly off           # the default; also clears a halt
+aswap auto agy keep-weekly off           # the default; clears a halt and give-ups
 ```
 
 `aswap auto agy keep-weekly-model gemini-3.8-flash-low` picks the model (the
@@ -264,6 +283,7 @@ With Home Manager, on the designated host only:
 programs.aswap.agyKeepWeekly = {
   mode = "dry-run";        # then "on"; default "off" creates no unit
   host = "host-a";
+  machineId = "0123456789abcdef0123456789abcdef";  # host-a's /etc/machine-id
 };
 ```
 
