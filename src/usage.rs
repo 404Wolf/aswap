@@ -1538,6 +1538,36 @@ mod agy_tests {
         assert_eq!(cached.used(at), None);
     }
 
+    /// Caches written before the parse fix hold agy's epoch as resets_at 0
+    /// (every server account did): reading one upgrades it the same way.
+    #[test]
+    fn a_cached_agy_epoch_reset_is_upgraded_on_read() {
+        let at = 1_800_000_000;
+        let w = |name: &str, used: f64, reset: u64| json!({"name":name,"used_percent":used,"resets_at":reset,"duration_minutes":10080});
+        let cached: Cached = serde_json::from_value(json!({
+        "fetched_at": at - 20, "next_poll_at": at + 160, "last_attempt": at - 20,
+        "usage": {"windows": [
+            w("gemini-weekly", 100.0, 4_070_995_200), w("3p-5h", 0.0, 0), w("3p-weekly", 100.0, 0),
+            // Not an agy bucket: left exactly as stored.
+            w("weekly", 10.0, 0),
+        ]}}))
+        .unwrap();
+        let names: Vec<_> = cached
+            .usage
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.resets_at))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("gemini-weekly", Some(4_070_995_200)),
+                ("3p-5h", None),
+                ("weekly", Some(0))
+            ]
+        );
+    }
+
     /// All three views (status, list, usage) render through display::render.
     #[test]
     fn a_fresh_reading_with_unstarted_buckets_is_not_availability_unknown() {

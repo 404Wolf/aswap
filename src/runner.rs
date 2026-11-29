@@ -2629,3 +2629,7 @@ mod screen_gate_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "runner/incident_tests.rs"]
+mod incident_tests;
