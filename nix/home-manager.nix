@@ -32,7 +32,7 @@ let
       autoReset = mkOption {
         type = types.enum [ "off" "dry-run" "on" ];
         default = "off";
-        description = "Codex only, and only while this provider's monitor is enabled (enable = true). When every Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose weekly window resets farthest away (this resets its 5-hour and weekly windows together). dry-run only logs what it would reset.";
+        description = "Codex only, and only while this provider's monitor is enabled (enable = true). On the refresh owner, when every usable Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose quota comes back farthest away (it resets the account's eligible windows). The monitor redeems, and so does a `run --auto` session waiting with no account to go to; both use one reset lock and journal. dry-run only logs what it would reset. Every aswap on the refresh owner should be this version or newer: older builds read `on` as dry-run.";
       };
     };
   };
@@ -212,7 +212,7 @@ in {
     assertions = [
       { assertion = !(cfg.refreshOwner == true && cfg.syncHost != null); message = "aswap refreshOwner and syncHost are mutually exclusive"; }
       { assertion = cfg.autoswitch.claude.autoReset == "off"; message = "aswap autoswitch.claude.autoReset: usage-limit resets are only supported for Codex"; }
-      { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: only the monitor redeems resets"; }
+      { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: the monitor sets the reset mode"; }
     ];
     home.packages = [ cfg.package ];
     xdg.configFile."aswap/sync-policy.json" = mkIf (cfg.syncProfiles != null) {
