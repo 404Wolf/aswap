@@ -239,44 +239,11 @@ fn quota_response_with(
         auth["id_token_email"] = Value::from(email);
     }
 
-    let temporary = tempfile::tempdir().map_err(|_| Failure::new("agy-usage-setup-failed"))?;
+    let setup_failed = |_| Failure::new("agy-usage-setup-failed");
+    let temporary = sandbox().map_err(setup_failed)?;
     let root = temporary.path();
     let gemini = root.join(".gemini");
-    let setup_failed = |_| Failure::new("agy-usage-setup-failed");
-    store::json_write(
-        &gemini.join(APP).join("settings.json"),
-        &serde_json::json!({"useG1Credits": false}),
-    )
-    .map_err(setup_failed)?;
-
-    let directories = [
-        ("XDG_CONFIG_HOME", ".config"),
-        ("XDG_DATA_HOME", ".local/share"),
-        ("XDG_CACHE_HOME", ".cache"),
-        ("XDG_STATE_HOME", ".local/state"),
-        ("XDG_RUNTIME_DIR", "run"),
-        ("TMPDIR", "tmp"),
-    ];
-    for (_, name) in directories {
-        store::private_dir(&root.join(name)).map_err(setup_failed)?;
-    }
-    let command = || {
-        let mut command = make_command(&gemini);
-        let program = command.get_program().to_owned();
-        command.env_clear().current_dir(root).env("HOME", root);
-        command.env("ASWAP_AGY_BIN", program);
-        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-        command.env("AGY_SYSTEMD_SCOPE", "1");
-        for key in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        for (key, name) in directories {
-            command.env(key, root.join(name));
-        }
-        command
-    };
+    let command = || sandboxed(root, &make_command);
     let version = quota_output(command().arg("--version"), root)?;
     if !supports_headless_quota(&version) {
         return Err(Failure::new("agy-usage-unsupported-version"));
@@ -287,6 +254,49 @@ fn quota_response_with(
         root,
     )?;
     serde_json::from_slice(&stdout).map_err(|_| Failure::new("agy-usage-invalid-response"))
+}
+
+/// Directories a sandboxed agy gets, relative to its root.
+const SANDBOX_DIRS: [(&str, &str); 6] = [
+    ("XDG_CONFIG_HOME", ".config"),
+    ("XDG_DATA_HOME", ".local/share"),
+    ("XDG_CACHE_HOME", ".cache"),
+    ("XDG_STATE_HOME", ".local/state"),
+    ("XDG_RUNTIME_DIR", "run"),
+    ("TMPDIR", "tmp"),
+];
+/// A disposable agy root (0700, deleted on drop): `<root>/.gemini` is its
+/// gemini dir, with paid G1 credits off.
+fn sandbox() -> Result<tempfile::TempDir> {
+    let temporary = tempfile::tempdir().safe("cannot create an agy sandbox")?;
+    let root = temporary.path();
+    store::json_write(
+        &root.join(".gemini").join(APP).join("settings.json"),
+        &serde_json::json!({"useG1Credits": false}),
+    )?;
+    for (_, name) in SANDBOX_DIRS {
+        store::private_dir(&root.join(name))?;
+    }
+    Ok(temporary)
+}
+/// agy in a sandbox: nothing of the user's environment but PATH and the
+/// TLS roots, everything else inside `root`.
+fn sandboxed(root: &Path, make_command: &impl Fn(&Path) -> Command) -> Command {
+    let mut command = make_command(&root.join(".gemini"));
+    let program = command.get_program().to_owned();
+    command.env_clear().current_dir(root).env("HOME", root);
+    command.env("ASWAP_AGY_BIN", program);
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    command.env("AGY_SYSTEMD_SCOPE", "1");
+    for key in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for (key, name) in SANDBOX_DIRS {
+        command.env(key, root.join(name));
+    }
+    command
 }
 
 fn quota_output(
@@ -336,6 +346,198 @@ fn quota_output(
         return Err(Failure::new("agy-usage-output-failed"));
     }
     Ok(bytes)
+}
+
+/// What one renewal did. A renewal runs agy's own refresh-token flow
+/// (`agy models`, no model prompt) in a sandbox and keeps the result only
+/// if it is newer than the profile's login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Renewal {
+    /// The profile now holds a login valid until `expires_at`.
+    Renewed { expires_at: u64 },
+    /// Nothing was asked of Google.
+    Skipped(Skip),
+    /// The refresh failed for a reason other than a revoked grant
+    /// (network, 5xx, timeout, anything unrecognised): retried later.
+    Unavailable,
+    /// Google answered invalid_grant: the login needs remove/add. Sticky
+    /// until the profile's login file changes.
+    Revoked,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// The access token is good for longer than RENEW_MARGIN.
+    Fresh,
+    /// No personal login with a refresh token (nothing to renew from).
+    NotRefreshable,
+    /// A session runs this account: its agy keeps the login fresh itself.
+    LiveSession,
+    /// Attempted less than RENEW_INTERVAL ago.
+    Cooldown,
+    /// Another renewal (any account of this store) is running.
+    Busy,
+}
+/// Renew only an access token this close to its expiry.
+pub const RENEW_MARGIN: u64 = 120;
+/// At most one renewal attempt per account in this long.
+pub const RENEW_INTERVAL: u64 = 600;
+/// The whole renewal process group is killed after this.
+const RENEW_DEADLINE: Duration = Duration::from_secs(10);
+/// Per-profile renewal bookkeeping (no credentials).
+const RENEW_STATE: &str = "agy-renewal.json";
+/// agy's log line for a refresh token Google refused as expired or revoked.
+const INVALID_GRANT: &[u8] = b"token refresh failed: oauth2: \"invalid_grant\"";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RenewState {
+    #[serde(default)]
+    attempted_at: u64,
+    /// The login file (mtime ns, length) that Google refused; renewal stays
+    /// Revoked until the file changes.
+    #[serde(default)]
+    revoked_login: Option<(i128, u64)>,
+    /// The last attempt failed without a verdict: keep saying so (not
+    /// "stale") until the next attempt.
+    #[serde(default)]
+    unavailable: bool,
+}
+
+fn login_stamp(path: &Path) -> Option<(i128, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    m.is_file().then(|| {
+        (
+            m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+            m.len(),
+        )
+    })
+}
+
+/// Renew an agy account's login from its saved refresh grant, if it is
+/// stale and no session runs it. Same per-login usage lock as a usage
+/// fetch, one renewal per store at a time, at most one attempt per
+/// RENEW_INTERVAL, newer-only write-back (`newer_view_login`).
+pub fn renew(store: &store::Store, account: &store::Account, at: u64) -> Renewal {
+    let Ok(Some(_fetching)) = store.usage_lock(account, Duration::ZERO) else {
+        return Renewal::Skipped(Skip::Busy);
+    };
+    renew_held(store, account, at)
+}
+/// `renew` for a caller that already holds this login's usage lock (a
+/// usage fetch).
+pub(crate) fn renew_held(store: &store::Store, account: &store::Account, at: u64) -> Renewal {
+    let program = store.agy_program().map(Path::to_owned);
+    renew_with(store, account, at, |gemini| {
+        crate::provider::Provider::Agy.command_with_bin(gemini, program.as_deref())
+    })
+}
+pub(crate) fn renew_with(
+    store: &store::Store,
+    account: &store::Account,
+    at: u64,
+    make_command: impl Fn(&Path) -> Command,
+) -> Renewal {
+    // Not implemented yet: the failing-first tests below define it.
+    let _ = (store, account, at, make_command);
+    Renewal::Skipped(Skip::NotRefreshable)
+}
+
+#[allow(dead_code)]
+/// Run `agy models` in a sandbox holding the whole login. agy refreshes an
+/// expired token before anything else and rewrites its login file then.
+/// Returns the sandbox's login afterwards and whether agy logged
+/// invalid_grant; None if the sandbox could not be set up or run.
+fn run_refresh(
+    login: &Value,
+    make_command: &impl Fn(&Path) -> Command,
+) -> Option<(Option<Value>, bool)> {
+    use std::os::unix::process::CommandExt;
+    let temporary = sandbox().ok()?;
+    let root = temporary.path();
+    let gemini = root.join(".gemini");
+    store::json_write(&gemini.join(AUTH_FILE), login).ok()?;
+    let log = root.join("tmp").join("agy.log");
+    // stdout/stderr can carry a sign-in URL: kept in the sandbox (0600),
+    // never read, deleted with it.
+    let output = tempfile::tempfile_in(root).ok()?;
+    let mut command = sandboxed(root, make_command);
+    command
+        .arg(format!("--log-file={}", log.display()))
+        .arg("models")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().ok()?)
+        .stderr(output)
+        .process_group(0);
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + RENEW_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                // SAFETY: the child leads its own process group (process_group(0)).
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    // The group may have left helpers behind after a normal exit, too.
+    // SAFETY: as above; ESRCH once the group is gone.
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let renewed = read_settled(&gemini.join(AUTH_FILE)).ok();
+    let refused = log_mentions(&log, INVALID_GRANT);
+    Some((renewed, refused))
+}
+
+#[allow(dead_code)]
+fn log_mentions(path: &Path, needle: &[u8]) -> bool {
+    const MAX_LOG: u64 = 8 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_LOG).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+#[allow(dead_code)]
+/// Keep a renewed login if it is newer than the profile's, under the store
+/// lock and then the refresh lock (taken without waiting, as every store
+/// lock holder does). Returns the profile's expiry if it is now fresh.
+fn adopt(
+    store: &store::Store,
+    account: &store::Account,
+    login_path: &Path,
+    renewed: Option<&Value>,
+    at: u64,
+) -> Option<u64> {
+    let give_up = Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let _lock = store.lock().ok()?;
+            // Removed or renamed meanwhile: never recreate its profile.
+            let state = store.load().ok()?;
+            store
+                .account(&state, account.provider, Some(&account.label))
+                .ok()?;
+            if let Some(_refresh) = store.try_refresh_lock(account).ok()? {
+                let current: Value = store::json_read(login_path).ok()?;
+                if let Some(newer) = renewed.and_then(|r| newer_view_login(r, &current)) {
+                    store::json_write(login_path, &newer).ok()?;
+                    return expires_at(&newer);
+                }
+                // Another writer (a session's view) may have renewed it.
+                return expires_at(&current).filter(|&expiry| expiry > at);
+            }
+        }
+        if Instant::now() >= give_up {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Read a login agy may be writing (it rewrites its token file in place,
@@ -964,7 +1166,7 @@ mod tests {
     fn aged_out_access_is_stale_while_a_refresh_token_remains() {
         let profile = tempfile::tempdir().unwrap();
         let login_path = profile.path().join(AUTH_FILE);
-        let mut login = login("one@example.com", "2026-11-27T04:59:56Z");
+        let mut login = login("one@example.com", "2026-01-01T00:00:00Z");
         store::json_write(&login_path, &login).unwrap();
         let later = expires_at(&login).unwrap() + 21 * 3600;
         let never = |_: &Path| -> Command { panic!("stale access must not start the CLI") };
@@ -981,6 +1183,249 @@ mod tests {
         store::json_write(&login_path, &login).unwrap();
         let error = quota_response_with(profile.path(), later, never).unwrap_err();
         assert_eq!(error.kind, "agy-usage-access-expired");
+    }
+
+    /// A fake agy for renewal: `models` behaves as the real 1.5.13/1.5.14
+    /// did against a fake token endpoint (refresh first, rewrite the login
+    /// in place, log a refused refresh). $1 is the mode; $2 a scratch dir
+    /// outside the sandbox for evidence.
+    const FAKE_AGY: &str = r#"
+mode=$1; scratch=$2; shift 2
+gemini=; log=
+for a in "$@"; do
+  case "$a" in
+    --gemini_dir=*) gemini=${a#--gemini_dir=} ;;
+    --log-file=*) log=${a#--log-file=} ;;
+  esac
+done
+case " $* " in *" models "*) ;; *) exit 64 ;; esac
+auth="$gemini/antigravity-cli/antigravity-oauth-token"
+echo "$mode" >> "$scratch/calls"
+grep -q '"refresh_token": "synthetic-r"' "$auth" || exit 65
+case "$mode" in
+  ok|other-account)
+    email=one@example.com; [ "$mode" = other-account ] && email=two@example.com
+    printf '{"auth_method":"consumer","id_token_email":"%s","token":{"access_token":"synthetic-renewed","refresh_token":"synthetic-r","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z","expires_in":3599}}' "$email" > "$auth"
+    echo 'Error: Eligibility check failed' ;;
+  invalid_grant)
+    echo 'W1129 browser.go:258] token refresh failed: oauth2: "invalid_grant" "Token has been expired or revoked."' >> "$log"
+    echo 'Error: Please sign in to view available models.'; exit 1 ;;
+  backend)
+    echo 'W1129 browser.go:258] token refresh failed: oauth2: "backend_error"' >> "$log"
+    echo 'Error: Please sign in to view available models.'; exit 1 ;;
+  stdout-only)
+    echo 'token refresh failed: oauth2: "invalid_grant"'; exit 1 ;;
+  hang)
+    sleep 600 & echo $! > "$scratch/helper"
+    sleep 600 ;;
+esac
+"#;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        scratch: PathBuf,
+        store: store::Store,
+        account: store::Account,
+        login_path: PathBuf,
+    }
+    fn fixture(expiry: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let store = store::Store::open(dir.path().join("store")).unwrap();
+        let account = store::Account {
+            provider: crate::provider::Provider::Agy,
+            label: "one".into(),
+        };
+        let mut state = store.load().unwrap();
+        state.accounts.push(account.clone());
+        store.save(&state).unwrap();
+        let login_path = store
+            .profile(account.provider, &account.label)
+            .unwrap()
+            .join(AUTH_FILE);
+        store::json_write(&login_path, &login("one@example.com", expiry)).unwrap();
+        Fixture {
+            _dir: dir,
+            scratch,
+            store,
+            account,
+            login_path,
+        }
+    }
+    impl Fixture {
+        fn renew(&self, mode: &str, at: u64) -> Renewal {
+            let scratch = self.scratch.clone();
+            let mode = mode.to_owned();
+            renew_with(&self.store, &self.account, at, move |gemini| {
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", FAKE_AGY, "agy-test", &mode])
+                    .arg(&scratch)
+                    .arg(format!("--gemini_dir={}", gemini.display()));
+                command
+            })
+        }
+        fn calls(&self) -> usize {
+            std::fs::read_to_string(self.scratch.join("calls"))
+                .map(|c| c.lines().count())
+                .unwrap_or(0)
+        }
+        fn profile_login(&self) -> Value {
+            store::json_read(&self.login_path).unwrap()
+        }
+    }
+    const STALE: &str = "2026-01-01T00:00:00Z";
+    const AFTER: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_stale_login_is_renewed_once_and_written_back_newer_only() {
+        let f = fixture(STALE);
+        let before = f.profile_login();
+        assert_eq!(
+            f.renew("ok", AFTER),
+            Renewal::Renewed {
+                expires_at: 4_070_908_800
+            }
+        );
+        assert_eq!(f.calls(), 1);
+        let after = f.profile_login();
+        assert_eq!(after["token"]["access_token"], "synthetic-renewed");
+        assert_eq!(
+            after["token"]["refresh_token"],
+            before["token"]["refresh_token"]
+        );
+        assert_eq!(email(&after), Some("one@example.com"));
+        // Fresh now: nothing more is asked, whatever the cooldown says.
+        assert_eq!(f.renew("ok", AFTER + 3600), Renewal::Skipped(Skip::Fresh));
+        assert_eq!(f.calls(), 1);
+    }
+
+    #[test]
+    fn a_fresh_or_unrefreshable_login_is_never_renewed() {
+        let f = fixture("2099-01-01T00:00:00Z");
+        assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::Fresh));
+        let f = fixture(STALE);
+        let mut login = f.profile_login();
+        login["token"]["refresh_token"] = "".into();
+        store::json_write(&f.login_path, &login).unwrap();
+        assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::NotRefreshable));
+        assert_eq!(f.calls(), 0);
+    }
+
+    #[test]
+    fn a_renewal_never_overwrites_a_newer_login() {
+        let f = fixture(STALE);
+        // Another account's login comes back: never adopted.
+        assert_eq!(f.renew("other-account", AFTER), Renewal::Unavailable);
+        assert_eq!(email(&f.profile_login()), Some("one@example.com"));
+        assert_eq!(f.profile_login()["token"]["expiry"], STALE);
+        // A session's view wrote a newer login meanwhile: kept as it is.
+        let f = fixture(STALE);
+        let newest = login("one@example.com", "2099-06-01T00:00:00Z");
+        let path = f.login_path.clone();
+        let store = &f.store;
+        let account = &f.account;
+        let renewed = renew_with(store, account, AFTER, |gemini| {
+            store::json_write(&path, &newest).unwrap();
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", FAKE_AGY, "agy-test", "ok"])
+                .arg(&f.scratch)
+                .arg(format!("--gemini_dir={}", gemini.display()));
+            command
+        });
+        assert_eq!(
+            renewed,
+            Renewal::Renewed {
+                expires_at: expires_at(&newest).unwrap()
+            }
+        );
+        assert_eq!(f.profile_login(), newest);
+    }
+
+    #[test]
+    fn only_an_explicit_invalid_grant_log_line_is_revoked_and_it_sticks() {
+        for mode in ["backend", "stdout-only"] {
+            let f = fixture(STALE);
+            assert_eq!(f.renew(mode, AFTER), Renewal::Unavailable, "{mode}");
+            // Within the cooldown it stays unavailable, without asking.
+            assert_eq!(f.renew(mode, AFTER + 60), Renewal::Unavailable, "{mode}");
+            assert_eq!(f.calls(), 1, "{mode}");
+            assert_eq!(f.profile_login()["token"]["expiry"], STALE);
+        }
+        let f = fixture(STALE);
+        assert_eq!(f.renew("invalid_grant", AFTER), Renewal::Revoked);
+        // Sticky past the cooldown, with no further requests...
+        assert_eq!(f.renew("ok", AFTER + 10 * RENEW_INTERVAL), Renewal::Revoked);
+        assert_eq!(f.calls(), 1);
+        // ...until the login file changes (re-add or restore).
+        store::json_write(
+            &f.login_path,
+            &login("one@example.com", "2026-11-28T00:00:00Z"),
+        )
+        .unwrap();
+        assert!(matches!(
+            f.renew("ok", AFTER + 10 * RENEW_INTERVAL),
+            Renewal::Renewed { .. }
+        ));
+        assert_eq!(f.calls(), 2);
+    }
+
+    #[test]
+    fn renewals_cool_down_per_account_and_run_one_at_a_time() {
+        let f = fixture(STALE);
+        assert_eq!(f.renew("backend", AFTER), Renewal::Unavailable);
+        assert_eq!(
+            f.renew("ok", AFTER + RENEW_INTERVAL - 1),
+            Renewal::Unavailable
+        );
+        assert_eq!(f.calls(), 1);
+        assert!(matches!(
+            f.renew("ok", AFTER + RENEW_INTERVAL),
+            Renewal::Renewed { .. }
+        ));
+        assert_eq!(f.calls(), 2);
+        // Another renewal of this store is running: skip, ask nothing.
+        let f = fixture(STALE);
+        let _other = f.store.agy_renew_lock().unwrap().unwrap();
+        assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::Busy));
+        assert_eq!(f.calls(), 0);
+    }
+
+    #[test]
+    fn a_live_session_is_never_renewed_under_it() {
+        let f = fixture(STALE);
+        let _lease = {
+            let _lock = f.store.lock().unwrap();
+            crate::live::register(&f.store, &f.account).unwrap()
+        };
+        assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::LiveSession));
+        assert_eq!(f.calls(), 0);
+    }
+
+    #[test]
+    fn a_hung_renewal_is_killed_with_its_whole_process_group() {
+        let f = fixture(STALE);
+        let started = Instant::now();
+        assert_eq!(f.renew("hang", AFTER), Renewal::Unavailable);
+        assert!(started.elapsed() < RENEW_DEADLINE + Duration::from_secs(5));
+        let helper: i32 = std::fs::read_to_string(f.scratch.join("helper"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..50).any(|_| {
+            // SAFETY: signal 0 only checks that the pid exists.
+            let alive = unsafe { libc::kill(helper, 0) } == 0
+                && !std::fs::read_to_string(format!("/proc/{helper}/stat"))
+                    .is_ok_and(|s| s.contains(") Z "));
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        assert!(gone, "the helper outlived the deadline");
     }
 
     #[test]

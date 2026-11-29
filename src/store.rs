@@ -1039,6 +1039,22 @@ impl Store {
             .safe("cannot open sync watch lock")?;
         Ok(f.try_lock_exclusive().is_ok().then_some(Guard(f, false)))
     }
+    /// One agy login renewal per store at a time (crate::agy::renew), so a
+    /// pool of stale accounts renews strictly in sequence. None while
+    /// another process renews.
+    pub(crate) fn agy_renew_lock(&self) -> Result<Option<Guard>> {
+        let path = self.root.join("agy-renew.lock");
+        no_links(&path)?;
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .safe("cannot open agy renew lock")?;
+        Ok(f.try_lock_exclusive().is_ok().then_some(Guard(f, false)))
+    }
     /// One usage fetch per login at a time, taken without the store lock
     /// so no supervisor waits on the network. None while another process
     /// fetches; `wait` bounds how long to keep trying.
