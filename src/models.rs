@@ -357,6 +357,119 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// agy quota is per model family: `gemini-*` buckets for Gemini models,
+    /// `3p-*` for Claude and GPT. A session is judged by its own family.
+    fn agy_entry(label: &str, gemini: f64, third_party: f64) -> (Account, Cached) {
+        let window = |name: &str, used: f64, minutes: u64| usage::Window {
+            name: name.into(),
+            used_percent: used,
+            resets_at: Some(4_070_995_200),
+            duration_minutes: Some(minutes),
+            codex_slot: None,
+        };
+        let cache = Cached {
+            usage: usage::Usage {
+                windows: vec![
+                    window("gemini-weekly", gemini, 10080),
+                    window("gemini-5h", 0.0, 300),
+                    window("3p-weekly", third_party, 10080),
+                    window("3p-5h", 0.0, 300),
+                ],
+                ..Default::default()
+            },
+            fetched_at: AGY_AT,
+            next_poll_at: AGY_AT + 180,
+            last_attempt: AGY_AT,
+            ..Default::default()
+        };
+        (
+            Account {
+                provider: Provider::Agy,
+                label: label.into(),
+            },
+            cache,
+        )
+    }
+    const AGY_AT: u64 = 1_800_000_000;
+    /// Live recovery after a quota notice: which account `choose` moves to.
+    fn agy_recovery(args: &[&str], entries: Vec<(Account, Cached)>) -> Option<String> {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(t.path().join("store")).unwrap();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut gate = Gate::new(Provider::Agy, &args).unwrap();
+        let entries = gate.filter(&store, "current", entries);
+        let settings = store::Auto::default();
+        usage::choose("current", &entries, &settings, AGY_AT + 5, true, None)
+            .map(|a| a.label.clone())
+    }
+    fn agy_pool() -> Vec<(Account, Cached)> {
+        vec![
+            agy_entry("current", 100.0, 100.0),
+            // Gemini room, Claude/GPT spent.
+            agy_entry("gemini-room", 0.0, 100.0),
+            // Claude/GPT room, Gemini nearly spent.
+            agy_entry("third-party-room", 95.0, 0.0),
+        ]
+    }
+    #[test]
+    fn a_gemini_session_is_judged_by_the_gemini_buckets() {
+        for args in [
+            &["--model", "gemini-4-neon-xhigh"][..],
+            &["--model=gemini-3-flash"][..],
+        ] {
+            assert_eq!(
+                agy_recovery(args, agy_pool()).as_deref(),
+                Some("gemini-room")
+            );
+        }
+    }
+    #[test]
+    fn a_claude_or_gpt_session_is_judged_by_the_third_party_buckets() {
+        for args in [
+            &["--model", "claude-opus-4-6-thinking"][..],
+            &["--model", "gpt-oss-120b-medium"][..],
+        ] {
+            assert_eq!(
+                agy_recovery(args, agy_pool()).as_deref(),
+                Some("third-party-room"),
+                "{args:?}"
+            );
+        }
+        // A Claude session stays put on an account whose Gemini week is
+        // spent but whose Claude/GPT quota has room.
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(t.path().join("store")).unwrap();
+        let mut gate = Gate::new(
+            Provider::Agy,
+            &["--model".into(), "claude-sonnet-4-6".into()],
+        )
+        .unwrap();
+        let entries = gate.filter(
+            &store,
+            "current",
+            vec![
+                agy_entry("current", 100.0, 20.0),
+                agy_entry("other", 0.0, 0.0),
+            ],
+        );
+        let settings = store::Auto::default();
+        assert_eq!(entries[0].1.used(AGY_AT + 5), Some(20.0));
+        assert!(usage::choose("current", &entries, &settings, AGY_AT + 5, false, None).is_none());
+    }
+    #[test]
+    fn an_unknown_or_missing_agy_model_is_judged_by_every_bucket() {
+        for args in [&["--model", "mystery-9"][..], &[][..]] {
+            // Max over all buckets: gemini-room is at 100, third-party-room at 95.
+            assert_eq!(
+                agy_recovery(args, agy_pool()).as_deref(),
+                Some("third-party-room"),
+                "{args:?}"
+            );
+            let mut pool = agy_pool();
+            pool[2] = agy_entry("third-party-room", 95.0, 100.0);
+            assert_eq!(agy_recovery(args, pool), None, "{args:?}");
+        }
+    }
     #[test]
     fn profile_overlay_preserves_base_and_overrides_nested_values() {
         let mut base: toml::Value =
