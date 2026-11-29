@@ -29,6 +29,8 @@ fn token_path(home: &Path) -> std::path::PathBuf {
 /// - individual: account one shows Antigravity 1.5.14's notice after the
 ///   early window and waits; account two redraws it on resume, then exits;
 /// - redraw: account one prints the notice, then keeps working;
+/// - redraw-input: the same, after the outer terminal sent query replies
+///   and focus events;
 /// - refresh: account one writes a refreshed login (later expiry), exits.
 const FAKE_AGY: &str = r##"import json, os, pathlib, sys, time
 args=sys.argv[1:]
@@ -101,6 +103,23 @@ if mode=='refresh':
     time.sleep(2.5)
     sys.exit(0)
 if mode.startswith('launch'): sys.exit(0)
+if mode=='redraw-input':
+    # Starting up while the outer terminal answers queries (see the test),
+    # then the resumed conversation redraws the 1.5 notice that ended it,
+    # then agy works on.
+    # agy's TUI runs its terminal without echo, as a TUI does.
+    import termios
+    attrs=termios.tcgetattr(0); attrs[3]&=~(termios.ECHO|termios.ICANON)
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
+    (control/'started').write_text('')
+    time.sleep(3)
+    sys.stdout.write(notice); sys.stdout.flush()
+    for _ in range(3):
+        time.sleep(1)
+        step={'type':'PLANNER_RESPONSE','status':'DONE','source':'MODEL',
+              'created_at':__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}
+        with transcript.open('a') as f: f.write(json.dumps(step)+'\n')
+    sys.exit(0)
 if mode=='individual':
     time.sleep(16)
     sys.stdout.write(notice); sys.stdout.flush()
@@ -139,7 +158,7 @@ fn child_with(
     let launches = t.path().join("launches.jsonl");
     let project = t.path().join("project");
     fs::create_dir(&project).unwrap();
-    let out = Command::new(std::env::current_exe().unwrap())
+    let mut out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .current_dir(&project)
         .env_clear()
@@ -175,9 +194,32 @@ fn child_with(
         .env("ASWAP_TEST_ID", ID)
         .env("ASWAP_TEST_LAUNCHES", &launches)
         .env("ASWAP_TEST_ARGS", args)
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    // The outer terminal: silent, except in redraw-input, where it answers
+    // a terminal query and reports a pane focus change while agy starts,
+    // as a real terminal does (never a submitted prompt).
+    let mut stdin = out.stdin.take().unwrap();
+    let typing = (mode == "redraw-input").then(|| t.path().join("started"));
+    let held = std::thread::spawn(move || {
+        if let Some(started) = typing {
+            while !started.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            use std::io::Write;
+            let _ = stdin
+                .write_all(b"\x1b[12;1R\x1b[?62;22c\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[I\x1b[O");
+            let _ = stdin.flush();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        drop(stdin);
+    });
+    let out = out.wait_with_output().unwrap();
+    drop(held);
     assert!(
         out.status.success(),
         "{}\n{}",
@@ -358,6 +400,14 @@ fn an_individual_quota_notice_switches_once_and_its_redraw_never_again() {
 fn a_redrawn_agy_notice_followed_by_work_never_switches() {
     let (launches, _, _t, _) = child("run_child", "redraw");
     assert_eq!(launches.len(), 1, "{launches:?}");
+}
+
+/// Terminal query replies and focus events reach agy before a resumed
+/// conversation redraws its old notice: not a new turn, so no switch.
+#[test]
+fn terminal_replies_before_a_redrawn_notice_are_no_new_turn() {
+    let (launches, _, _t, stderr) = child("run_child", "redraw-input");
+    assert_eq!(launches.len(), 1, "{launches:?}\n{stderr}");
 }
 
 /// Default `one` at 99% of its Gemini week (3p buckets: one unstarted, one
