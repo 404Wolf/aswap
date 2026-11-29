@@ -161,6 +161,20 @@ configuration keep the standalone behavior.
   or a Cloud project login is refused: those are billed. A launch also
   refuses settings with `useG1Credits` on (paid credits once quota runs
   out).
+- **Stale logins are renewed with agy's own refresh flow.** agy renews a
+  login only while it runs, so an account no session ran for an hour
+  holds an expired access token (shown as "stale"). aswap never calls
+  Google itself. When a usage check of such an account is due (`aswap
+  status`, `aswap usage agy --refresh`, Waybar, or a running `--auto`
+  session choosing where to move), aswap runs `agy models` in a private
+  sandbox under the store with the whole login. That is one refresh-token
+  request and no model prompt. aswap keeps the renewed login only if it is
+  newer than the saved one. Limits: one renewal at a time per store, at
+  most one attempt per account every 10 minutes, never for an account a
+  session is running, and at most one per recovery decision of a running
+  session. A launch never renews: it chooses from the readings already
+  cached. A login Google refused (`invalid_grant`) shows as revoked, with
+  remove/add; any other failure shows as "renewal failed" and is retried.
 - **Isolated per account: the login only.** Each run gets its own
   `--gemini_dir` and no D-Bus session bus, so the login is that
   directory's file, never the shared keyring.

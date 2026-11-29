@@ -520,6 +520,18 @@ pub fn run(
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
                     let entries = models.filter(store, &account.label, entries);
+                    let entries = if provider == Provider::Agy {
+                        renew_one_agy(
+                            store,
+                            &mut models,
+                            &account.label,
+                            &settings,
+                            pinned,
+                            entries,
+                        )
+                    } else {
+                        entries
+                    };
                     trace_recovery(
                         store,
                         &account,
@@ -735,6 +747,18 @@ pub fn run(
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
                     let entries = models.filter(store, &account.label, entries);
+                    let entries = if provider == Provider::Agy {
+                        renew_one_agy(
+                            store,
+                            &mut models,
+                            &account.label,
+                            &settings,
+                            pinned,
+                            entries,
+                        )
+                    } else {
+                        entries
+                    };
                     trace_recovery(
                         store,
                         &account,
@@ -811,6 +835,18 @@ pub fn run(
                         let (entries, settings) = observations(store, provider)?;
                         wake.schedule(&entries, rejected.next_lapse(now()), now());
                         let entries = models.filter(store, &account.label, entries);
+                        let entries = if provider == Provider::Agy {
+                            renew_one_agy(
+                                store,
+                                &mut models,
+                                &account.label,
+                                &settings,
+                                pinned,
+                                entries,
+                            )
+                        } else {
+                            entries
+                        };
                         trace_recovery(
                             store,
                             &account,
@@ -1617,8 +1653,60 @@ fn renewal_candidate<'a>(
     pinned: Option<&str>,
     may_renew: impl Fn(&Account) -> bool,
 ) -> Option<&'a Account> {
-    let _ = (current, entries, settings, at, pinned, may_renew);
-    None
+    let renewable =
+        entries
+            .iter()
+            .filter(|(a, cache)| {
+                cache.error.as_deref().is_some_and(|e| {
+                    matches!(e, "agy-usage-access-stale" | "agy-refresh-unavailable")
+                }) && may_renew(a)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+    let best = untested_agy(current, &renewable, settings, at, pinned)?;
+    let label = best.label.clone();
+    entries.iter().map(|(a, _)| a).find(|a| a.label == label)
+}
+/// How long a recovery pass waits for its one renewal and the quota read
+/// after it; a slower one finishes in the background and its reading
+/// serves the next pass.
+const RENEWAL_BUDGET: Duration = Duration::from_secs(15);
+/// agy: renew the best stale candidate of this pass, if any (one per pass,
+/// within RENEWAL_BUDGET), and use its fresh reading. The others stay
+/// untested (last resort) until a later pass or a status renews them.
+fn renew_one_agy(
+    store: &Store,
+    models: &mut crate::models::Gate,
+    current: &str,
+    settings: &store::Auto,
+    pinned: Option<&str>,
+    mut entries: Vec<(Account, usage::Cached)>,
+) -> Vec<(Account, usage::Cached)> {
+    let at = now();
+    let Some(account) = renewal_candidate(current, &entries, settings, at, pinned, |a| {
+        crate::agy::renewal_may_ask(store, a, at)
+    })
+    .cloned() else {
+        return entries;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let (store, account) = (store.clone(), account.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(usage::cached_force(&store, &account, true));
+        });
+    }
+    let Ok(Ok(fresh)) = rx.recv_timeout(RENEWAL_BUDGET) else {
+        return entries;
+    };
+    let fresh = models.filter(store, current, vec![(account.clone(), fresh)]);
+    if let (Some(slot), Some((_, cache))) = (
+        entries.iter_mut().find(|(a, _)| a.label == account.label),
+        fresh.into_iter().next(),
+    ) {
+        slot.1 = cache;
+    }
+    entries
 }
 
 /// Pure wall-clock schedule, also used with synthetic time in tests. Shared
@@ -1954,9 +2042,18 @@ pub fn observations(
             state.auto.get(&provider).cloned().unwrap_or_default(),
         )
     };
+    // agy: no renewal here; a recovery pass renews one account itself
+    // (renew_one_agy), so a pass never waits on every stale login in turn.
     let entries = accounts
         .into_iter()
-        .map(|a| usage::cached(store, &a).map(|cache| (a, cache)))
+        .map(|a| {
+            if a.provider == Provider::Agy {
+                usage::cached_passive(store, &a)
+            } else {
+                usage::cached(store, &a)
+            }
+            .map(|cache| (a, cache))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok((entries, settings))
 }

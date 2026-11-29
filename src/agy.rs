@@ -450,6 +450,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Whether a renewal of this account could ask Google now: a refreshable
+/// login, not revoked, past its cooldown. Reads only local files.
+pub(crate) fn renewal_may_ask(store: &store::Store, account: &store::Account, at: u64) -> bool {
+    let Ok(profile) = store.profile(account.provider, &account.label) else {
+        return false;
+    };
+    let login_path = profile.join(AUTH_FILE);
+    let Ok(login) = store::json_read::<Value>(&login_path) else {
+        return false;
+    };
+    let state: RenewState = store::json_read(&profile.join(RENEW_STATE)).unwrap_or_default();
+    auth_valid(&login)
+        && !(state.revoked_login.is_some() && state.revoked_login == login_stamp(&login_path))
+        && at >= state.attempted_at.saturating_add(RENEW_INTERVAL)
+}
+
 /// Renew an agy account's login from its saved refresh grant, if it is
 /// stale and no session runs it. Same per-login usage lock as a usage
 /// fetch, one renewal per store at a time, at most one attempt per

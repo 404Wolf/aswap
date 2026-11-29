@@ -1182,6 +1182,15 @@ pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
 }
 pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cached> {
+    cached_renewing(store, account, force, true)
+}
+/// `cached`, but a stale agy login is left as it is (no renewal): a
+/// recovery pass renews at most one account itself
+/// (`runner::renewal_candidate`).
+pub fn cached_passive(store: &Store, account: &Account) -> Result<Cached> {
+    cached_renewing(store, account, false, false)
+}
+fn cached_renewing(store: &Store, account: &Account, force: bool, renew: bool) -> Result<Cached> {
     // agy accounts are local everywhere (never synced), so a follower reads
     // them like an owner does.
     if account.provider != Provider::Agy && crate::coordination::follower(store)? {
@@ -1200,7 +1209,12 @@ pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cac
 
     // A refresh rewrites shared state (views, aliases): it takes the store
     // lock itself for that, never across the token request.
-    let refresh = |force: bool| crate::refresh::refresh(store, account, now(), force);
+    let refresh = |force: bool| {
+        if !renew && account.provider == Provider::Agy {
+            return Ok(false);
+        }
+        crate::refresh::refresh(store, account, now(), force)
+    };
     cached_mode_with(store, account, now(), force, |p| {
         fetch_refreshing(account, p, refresh, |p| {
             fetch_with_agy_program(account, p, store.agy_program())
