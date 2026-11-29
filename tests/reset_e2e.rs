@@ -43,8 +43,11 @@ weekly={'one':5,'two':2} if os.environ.get('ASWAP_TEST_FARTHEST')=='one' else {'
 def limits(l):
     used=100 if state.get(l,'exhausted')=='exhausted' else 0
     at=int(time.time())
+    # Optionally the 5-hour window turns over within seconds, so a waiting
+    # supervisor's next scheduled check comes soon.
+    session=15 if (dir/'short-session').exists() else 3600
     return {'rateLimits':{
-        'primary':{'usedPercent':used,'windowDurationMins':300,'resetsAt':at+3600},
+        'primary':{'usedPercent':used,'windowDurationMins':300,'resetsAt':at+session},
         'secondary':{'usedPercent':used,'windowDurationMins':10080,'resetsAt':at+weekly[l]*86400}},
       'rateLimitResetCredits':{'availableCount':1,'credits':[{'id':'credit-'+l,'status':'available',
         'resetType':'codexRateLimits','expiresAt':at+30*86400}]}}
@@ -584,4 +587,22 @@ fn a_pool_with_room_spends_nothing() {
     ended_resumed(&fixture, supervisor, ID, "two");
     fixture.run("tick_child", "0");
     assert!(fixture.lines("consumes.jsonl").is_empty());
+}
+
+#[test]
+fn a_waiting_supervisor_redeems_at_a_later_check_when_its_first_step_was_skipped() {
+    // The supervisor's reset step as it starts waiting is skipped (another
+    // process holds the reset lock). With no monitor, its next scheduled
+    // check (here within seconds) makes the step again and redeems.
+    let fixture = Fixture::new();
+    fs::write(fixture.dir().join("short-session"), "").unwrap();
+    fixture.run("setup_child", "0");
+    let (supervisor, _) = fixture.waiting_supervisor();
+    assert!(
+        fixture.lines("consumes.jsonl").is_empty(),
+        "the first step was skipped"
+    );
+    resumed_within(&fixture, supervisor, "two", 60);
+    assert_eq!(fixture.lines("spends.jsonl").len(), 1);
+    assert_eq!(fixture.lines("consumes.jsonl").len(), 1);
 }
