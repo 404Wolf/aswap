@@ -1253,15 +1253,15 @@ mod review_fixture_tests {
         seen
     }
     /// Antigravity CLI 1.5.14's notice as it drew it at 80 columns.
-    const AGY_NOTICE: &str = "\x1b[33m\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\x1b[0m\r\nlimits. Resets in 3h48m45s.\r\nError ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18\r\n\r\n";
+    const AGY_NOTICE: &str = "\x1b[33m\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\x1b[0m\r\nlimits. Resets in 1h23m45s.\r\nError ID: 0000aaaa-0000-4000-8000-00000000000a-18\r\n\r\n";
 
     #[test]
     fn an_agy_quota_notice_counts_once_per_error_id() {
         let mut detector = agy();
-        assert!(!agy_feed(&mut detector, "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\r\nlimits. Resets in 3h48m45s.\r\n".as_bytes()));
+        assert!(!agy_feed(&mut detector, "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\r\nlimits. Resets in 1h23m45s.\r\n".as_bytes()));
         assert!(agy_feed(
             &mut detector,
-            b"Error ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18\r\n"
+            b"Error ID: 0000aaaa-0000-4000-8000-00000000000a-18\r\n"
         ));
         // The same error redrawn (a resize, or the resumed conversation on
         // the next account) is not a new limit.
@@ -1276,7 +1276,7 @@ mod review_fixture_tests {
         let next = AGY_NOTICE.replace("-18", "-20");
         assert!(agy_feed(&mut relaunched, next.as_bytes()));
         // Unwrapped, at a wider terminal.
-        assert!(agy_feed(&mut agy(), "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h48m53s.\r\nError ID: e431cc3e-5950-4b6e-9e58-42c78d4e6fa6-72\r\n".as_bytes()));
+        assert!(agy_feed(&mut agy(), "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h23m53s.\r\nError ID: 0000bbbb-0000-4000-8000-00000000000b-72\r\n".as_bytes()));
         // Without an id row: after a few rows, or when output ends.
         let mut detector = agy();
         assert!(!agy_feed(
@@ -1301,7 +1301,7 @@ mod review_fixture_tests {
         assert!(!agy_feed(&mut detector, b"Quota exhausted\r\n"));
         assert!(detector.finish().0.notice);
         // Prose quoting it, on an agy or any other terminal, never does.
-        let quoted = "> <hc from=\"t2x8\">t85c hit an error: Individual quota reached. Please\r\n  upgrade. Resets in 3h48m45s. See: hc read t85c</hc>\r\nError ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-30\r\n";
+        let quoted = "> <hc from=\"tA1\">tB2 hit an error: Individual quota reached. Please\r\n  upgrade. Resets in 1h23m45s. See: hc read tB2</hc>\r\nError ID: 0000aaaa-0000-4000-8000-00000000000a-30\r\n";
         let mut detector = agy();
         assert!(!agy_feed(&mut detector, quoted.as_bytes()));
         assert!(!detector.finish().0.notice);

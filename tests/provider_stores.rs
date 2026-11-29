@@ -347,7 +347,7 @@ test "$(cat "$XDG_CONFIG_HOME/synthetic")" = 'user config'
 #[test]
 fn a_conversation_the_private_home_kept_resumes_from_the_shared_one() {
     let t = Sandbox::new();
-    let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+    let id = "00000000-0000-4000-8000-0000000000c1";
     t.write(
         "managed.toml",
         &format!(

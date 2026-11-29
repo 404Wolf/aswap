@@ -9,7 +9,7 @@ use aswap::{
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
-const ID: &str = "666838c2-f624-4ff9-9039-82e50ca540cf";
+const ID: &str = "00000000-0000-4000-8000-0000000000d1";
 
 fn login(email: &str, expiry: &str) -> Value {
     json!({"token":{"access_token":format!("synthetic-a-{email}"),"token_type":"Bearer",
@@ -81,7 +81,7 @@ with log.open('a') as f: f.write(json.dumps({'account':who,'args':args})+'\n')
 # Shared state is linked in, the login and settings are the view's own.
 assert (app/'brain').is_symlink() and (app/'presence').is_symlink() and (root/'config').is_symlink()
 assert not token.is_symlink()
-notice='\u26a0 Individual quota reached. Please upgrade your subscription to increase your\r\nlimits. Resets in 3h48m45s.\r\nError ID: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18\r\n'
+notice='\u26a0 Individual quota reached. Please upgrade your subscription to increase your\r\nlimits. Resets in 1h23m45s.\r\nError ID: 0000aaaa-0000-4000-8000-00000000000a-18\r\n'
 if '--conversation' in args:
     if mode=='individual' and who=='two':
         # The resumed conversation redraws the error that ended it.

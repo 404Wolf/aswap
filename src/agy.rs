@@ -556,7 +556,7 @@ pub(crate) fn check_view_settings(view: &Path) -> Result<()> {
 /// agy's quota notices, as normalize() leaves them (lowercase, trimmed).
 /// Antigravity CLI 1.5 draws its personal-plan limit as a warning row,
 /// "⚠ Individual quota reached. Please upgrade your subscription ...
-/// Resets in 3h48m45s.", followed by an "Error ID: ..." row; only that
+/// Resets in 1h23m45s.", followed by an "Error ID: ..." row; only that
 /// marked form counts, so prose quoting the sentence never does.
 pub fn limit_notice(line: &str) -> bool {
     line.strip_prefix('\u{26a0}')
@@ -1004,7 +1004,7 @@ mod tests {
             "resource_exhausted",
             "error: 429 resource_exhausted",
             // Antigravity CLI 1.5.14, whole and wrapped at 80 columns.
-            "\u{26a0} individual quota reached. please upgrade your subscription to increase your limits. resets in 3h48m53s.",
+            "\u{26a0} individual quota reached. please upgrade your subscription to increase your limits. resets in 1h23m53s.",
             "\u{26a0} individual quota reached. please upgrade your subscription to increase your",
             "\u{26a0}\u{fe0f} individual quota reached.",
         ] {
@@ -1015,9 +1015,9 @@ mod tests {
             "what does resource_exhausted mean?",
             "quota exhausted? not yet",
             // Quoted by an agent message, or wrapped onto a row of its own.
-            "> <hc from=\"t85c\">t85c hit an error: individual quota reached. please upgrade",
+            "> <hc from=\"tB2\">tB2 hit an error: individual quota reached. please upgrade",
             "individual quota reached. please upgrade your subscription to increase your",
-            "t7xt is out again: its neon quota is reached, resetting in about 3h49m",
+            "tC3 is out again: its neon quota is reached, resetting in about 1h24m",
         ] {
             assert!(!limit_notice(prose), "{prose}");
         }
@@ -1026,7 +1026,7 @@ mod tests {
     #[test]
     fn the_conversation_flag_in_every_form() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+        let id = "00000000-0000-4000-8000-0000000000c1";
         for named in [
             args(&["--model", "m", "--conversation", id]),
             args(&[&format!("--conversation={id}")]),
@@ -1040,8 +1040,8 @@ mod tests {
         assert!(conversation_id(id));
         for bad in [
             "../../etc",
-            "5b044f85de864f33b0b6035f3999b21a",
-            "5b044f85-de86-4f33-b0b6-035f3999b21/",
+            "000000000000400080000000000000c1",
+            "00000000-0000-4000-8000-0000000000c/",
         ] {
             assert!(!conversation_id(bad), "{bad}");
         }
@@ -1052,7 +1052,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let (native, home) = (t.path().join("native"), t.path().join("home"));
-        let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+        let id = "00000000-0000-4000-8000-0000000000c1";
         let app = native.join(APP);
         let logs = app.join("brain").join(id).join(".system_generated/logs");
         std::fs::create_dir_all(&logs).unwrap();
@@ -1128,7 +1128,7 @@ mod tests {
     fn a_conversation_open_in_a_native_agy_is_refused() {
         let t = tempfile::tempdir().unwrap();
         let (native, home) = (t.path().join("native"), t.path().join("home"));
-        let id = "5b044f85-de86-4f33-b0b6-035f3999b21a";
+        let id = "00000000-0000-4000-8000-0000000000c1";
         let app = native.join(APP);
         std::fs::create_dir_all(app.join("brain").join(id)).unwrap();
         std::fs::create_dir_all(app.join("presence")).unwrap();
@@ -1142,14 +1142,14 @@ mod tests {
     #[test]
     fn error_ids_under_notices() {
         assert_eq!(
-            error_id("error id: 9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18"),
-            Some("9ee6ee4b-6530-4978-ac24-9a40ccdfe891-18")
+            error_id("error id: 0000aaaa-0000-4000-8000-00000000000a-18"),
+            Some("0000aaaa-0000-4000-8000-00000000000a-18")
         );
         for row in [
             "error id:",
             "error id: see the log",
             "error: 429",
-            "limits. resets in 3h48m45s.",
+            "limits. resets in 1h23m45s.",
         ] {
             assert_eq!(error_id(row), None, "{row}");
         }

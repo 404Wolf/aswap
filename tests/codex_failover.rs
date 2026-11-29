@@ -13,7 +13,7 @@ use aswap::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Instant};
 
-const ID: &str = "01a1f201-e5bb-7362-a74e-9d820df932d3";
+const ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// Codex for both accounts. The app-server: account A's config says model
 /// synthetic-x, B's synthetic-y; both models exist; A reads 100%, B 58%.
@@ -95,8 +95,8 @@ fn case() -> Case {
     let now = aswap::now();
     let mut state = store.load().unwrap();
     for (label, token, used) in [
-        ("macro", "synthetic-a", 50.0),
-        ("macro2", "synthetic-b", 58.0),
+        ("acct-a", "synthetic-a", 50.0),
+        ("acct-b", "synthetic-b", 58.0),
     ] {
         let p = store.profile(Provider::Codex, label).unwrap();
         store::json_write(
@@ -128,7 +128,7 @@ fn case() -> Case {
             label: label.into(),
         });
     }
-    state.active.insert(Provider::Codex, "macro".into());
+    state.active.insert(Provider::Codex, "acct-a".into());
     store.save(&state).unwrap();
     Case { _t: t, root }
 }
@@ -174,7 +174,7 @@ impl Case {
         let trace = String::from_utf8_lossy(&out.stderr).into_owned();
         let b: serde_json::Value = serde_json::from_slice(
             &fs::read(self.root.join("out").join(ID).join("b"))
-                .unwrap_or_else(|_| panic!("never resumed on macro2: {trace}")),
+                .unwrap_or_else(|_| panic!("never resumed on acct-b: {trace}")),
         )
         .unwrap();
         let notice: f64 = fs::read_to_string(self.root.join("out").join(ID).join("notice-at"))
@@ -214,7 +214,7 @@ fn a_wrapped_codex_limit_notice_resumes_the_session_on_the_account_with_room() {
     let case = case();
     let (out, b, delay) = case.run(None);
     // No --model on the original: the model the session launched with (the
-    // limited account's config, synthetic-x), not macro2's synthetic-y.
+    // limited account's config, synthetic-x), not acct-b's synthetic-y.
     expect_resumed(&b, &case.root, "synthetic-x");
     assert!(delay < 10.0, "switched {delay:.1} s after the notice");
     assert_eq!(out.status.code(), Some(0));
