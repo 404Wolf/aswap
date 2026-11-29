@@ -115,13 +115,26 @@ pub fn session_model(args: &[String]) -> Option<&str> {
 /// names one (it follows an in-session /model). None when the transcript
 /// is missing or names none. Only the last 256 KiB are read.
 pub fn transcript_model(path: &Path) -> Option<String> {
-    tail(path, 256 * 1024)?.lines().rev().find_map(|line| {
-        let step: Value = serde_json::from_str(line).ok()?;
-        step.get("model")?
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned)
-    })
+    let newest = |text: &str| {
+        text.lines().rev().find_map(|line| {
+            let step: Value = serde_json::from_str(line).ok()?;
+            if step.get("source").and_then(Value::as_str) != Some("MODEL") {
+                return None;
+            }
+            step.get("model")?
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    // The last 256 KiB hold the newest model step, unless it is longer
+    // (a long reply): then read further back, up to 8 MiB, rather than let
+    // an older step decide.
+    let (text, more) = tail(path, 256 * 1024)?;
+    match newest(&text) {
+        None if more => newest(&tail(path, 8 * 1024 * 1024)?.0),
+        found => found,
+    }
 }
 
 /// A reading as the session's family sees it: the other family's buckets
@@ -861,7 +874,7 @@ pub fn worked_since(transcript: &Path, since: std::time::SystemTime) -> bool {
 /// prompt of this run (typed, or sent by a tool), not a redraw.
 pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool {
     // Only the last 256 KiB, lossily: a turn of this run is near the end.
-    let Some(text) = tail(transcript, 256 * 1024) else {
+    let Some((text, _)) = tail(transcript, 256 * 1024) else {
         return false;
     };
     let since: chrono::DateTime<chrono::Utc> = since.into();
@@ -879,14 +892,23 @@ pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool 
 }
 
 /// The last `bytes` of a file, decoded lossily; None if unreadable.
-fn tail(path: &Path, bytes: u64) -> Option<String> {
+/// A line cut by the start of the tail is dropped: it is no whole step.
+/// Also says whether the file holds more before the tail.
+fn tail(path: &Path, bytes: u64) -> Option<(String, bool)> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    file.seek(std::io::SeekFrom::Start(len.saturating_sub(bytes)))
-        .ok()?;
+    let start = len.saturating_sub(bytes);
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
     let mut data = Vec::new();
     file.read_to_end(&mut data).ok()?;
-    Some(String::from_utf8_lossy(&data).into_owned())
+    if start > 0 {
+        let first = data
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(data.len(), |i| i + 1);
+        data.drain(..first);
+    }
+    Some((String::from_utf8_lossy(&data).into_owned(), start > 0))
 }
 
 /// Whether `args` already pick a conversation (so aswap mustn't track a
@@ -1486,8 +1508,8 @@ esac
     }
 
     /// A newest model step longer than the tail that is read is read in
-    /// full, never left to an older step (from before a /model change); a
-    /// partial first line is no step; only a model step's "model" counts.
+    /// full, never left to an older step (from before a /model change), and
+    /// only a model step's "model" counts.
     #[test]
     fn a_cut_or_non_model_step_never_names_the_session_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -1503,14 +1525,18 @@ esac
             transcript_model(&path).as_deref(),
             Some("claude-sonnet-4-6")
         );
-        // A partial first line that happens to parse is no step either.
-        let tail_sized = format!(
-            "{old}\n{}\n{}\n",
-            "y".repeat(300 * 1024),
-            r#"{"type":"TOOL","source":"MODEL","status":"DONE"}"#
+        // Later steps without a model, past the tail: the newest step that
+        // names one is still the one found.
+        let later = format!(
+            "{old}\n{}\n",
+            r#"{"type":"GENERIC","source":"MODEL","status":"DONE","content":"zz"}"#
+                .replace("zz", &"z".repeat(300 * 1024))
         );
-        std::fs::write(&path, tail_sized).unwrap();
-        assert_eq!(transcript_model(&path), None);
+        std::fs::write(&path, later).unwrap();
+        assert_eq!(
+            transcript_model(&path).as_deref(),
+            Some("gemini-4-neon-high")
+        );
         let user_model =
             r#"{"type":"USER_INPUT","source":"USER","status":"DONE","model":"claude-sonnet-4-6"}"#;
         std::fs::write(&path, format!("{old}\n{user_model}\n")).unwrap();
