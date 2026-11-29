@@ -521,10 +521,16 @@ fn parse_agy(v: &Value) -> std::result::Result<Usage, Failure> {
                     ),
                     None => return Err(invalid()),
                 },
-            }
+            };
             // An unused bucket's window has not started: agy reports its
             // reset as the Unix epoch. It is not a reset that already passed.
-            .filter(|&at| at >= AGY_UNSTARTED_BEFORE);
+            let unstarted = resets_at.is_some_and(|at| at < AGY_UNSTARTED_BEFORE);
+            let resets_at = resets_at.filter(|_| !unstarted);
+            // Unstarted yet empty says nothing usable (no reset to wait for):
+            // leave it out rather than block the account "until no reset".
+            if unstarted && remaining <= 0.0 {
+                continue;
+            }
             let duration_minutes = match bucket["window"].as_str() {
                 Some("5h") => Some(300),
                 Some("weekly") => Some(10080),

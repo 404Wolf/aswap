@@ -68,6 +68,58 @@ pub const SHARED_APP: [&str; 5] = [
 /// a snapshot (the /resume picker's index).
 const SUMMARIES: &str = "conversation_summaries.db";
 
+/// agy reports quota per model family; a session is judged by its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// `gemini-*` models, `gemini-*` buckets.
+    Gemini,
+    /// Claude and GPT models, `3p-*` buckets.
+    ThirdParty,
+}
+/// The family of a `--model` name; None when unknown (judged by every
+/// bucket).
+pub fn model_family(model: &str) -> Option<Family> {
+    let model = model.to_ascii_lowercase();
+    if model.starts_with("gemini") {
+        Some(Family::Gemini)
+    } else if model.starts_with("claude") || model.starts_with("gpt") {
+        Some(Family::ThirdParty)
+    } else {
+        None
+    }
+}
+/// The family a quota bucket counts for; None for one aswap doesn't know.
+pub fn bucket_family(id: &str) -> Option<Family> {
+    if id.starts_with("gemini-") {
+        Some(Family::Gemini)
+    } else if id.starts_with("3p-") {
+        Some(Family::ThirdParty)
+    } else {
+        None
+    }
+}
+/// The `--model` an agy command line names, if any.
+pub fn session_model(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().take_while(|a| a.as_str() != "--");
+    while let Some(arg) = args.next() {
+        if arg == "--model" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(model) = arg.strip_prefix("--model=") {
+            return Some(model);
+        }
+    }
+    None
+}
+/// A reading as the session's family sees it: the other family's buckets
+/// left out (buckets of no known family stay).
+pub fn for_family(cache: &mut crate::usage::Cached, family: Family) {
+    cache
+        .usage
+        .windows
+        .retain(|w| bucket_family(&w.name).is_none_or(|f| f == family));
+}
+
 pub fn current_home() -> Result<PathBuf> {
     Ok(crate::provider::home()?.join(".gemini"))
 }
