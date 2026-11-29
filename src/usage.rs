@@ -1461,6 +1461,105 @@ mod agy_tests {
         }
     }
 
+    /// What agy 1.5.x returns: an unused bucket's window has not started,
+    /// and its reset_time is the Unix epoch (as agy 1.5 returns it).
+    fn native_like(gemini_remaining: f64) -> Value {
+        let bucket = |id, window, remaining, time| json!({"id": id, "window": window, "remaining_fraction": remaining, "reset_time": time});
+        json!({
+            "status": "SUCCESS",
+            "conversation_id": "",
+            "num_turns": 0,
+            "command": {"name": "usage", "data": {"groups": [
+                {"name":"Gemini Models", "buckets": [
+                    bucket("gemini-weekly", "weekly", gemini_remaining, "2099-01-02T00:00:00Z"),
+                    bucket("gemini-5h", "5h", 1.0, "2099-01-01T01:00:00Z"),
+                ]},
+                {"name":"Claude and GPT models", "buckets": [
+                    bucket("3p-weekly", "weekly", 1.0, "1970-01-01T00:00:00Z"),
+                    bucket("3p-5h", "5h", 1.0, "1970-01-01T00:00:00Z"),
+                ]},
+            ]}}
+        })
+    }
+
+    #[test]
+    fn an_epoch_reset_time_is_a_window_not_yet_started() {
+        let usage = parse_agy(&native_like(0.0)).unwrap();
+        let resets: Vec<_> = usage.windows.iter().map(|w| w.resets_at).collect();
+        assert_eq!(
+            resets,
+            [Some(4_070_995_200), Some(4_070_912_400), None, None]
+        );
+        // A known reading, not "availability unknown": the exhausted weekly
+        // window counts.
+        assert_eq!(usage.used(1_800_000_000), Some(100.0));
+        let cached = updated(Cached::default(), Ok(usage), 1_800_000_000);
+        assert_eq!(cached.reason(1_800_000_000), Reason::Fresh);
+        assert_eq!(cached.used(1_800_000_000), Some(100.0));
+    }
+
+    /// All three views (status, list, usage) render through display::render.
+    #[test]
+    fn a_fresh_reading_with_unstarted_buckets_is_not_availability_unknown() {
+        let at = 1_800_000_000;
+        let usage = parse_agy(&native_like(0.24)).unwrap();
+        let cached = updated(Cached::default(), Ok(usage), at);
+        let identity = crate::identity::Identity::default();
+        for compact in [false, true] {
+            let text = crate::display::render(
+                &[crate::display::Row {
+                    provider: "agy",
+                    label: "synthetic",
+                    active: true,
+                    reserved: false,
+                    identity: &identity,
+                    duplicates: &[],
+                    cached: &cached,
+                }],
+                compact,
+                120,
+                false,
+                at + 5,
+            );
+            assert!(!text.contains("availability unknown"), "{text}");
+            assert!(text.contains("gemini-weekly"), "{text}");
+        }
+    }
+
+    /// The default at 99% of its weekly Gemini window, threshold 90%: the
+    /// choice moves to an account with room, not to one at 76%.
+    #[test]
+    fn a_default_at_99_percent_falls_back_to_a_healthy_account() {
+        let at = 1_800_000_000;
+        let account = |label: &str| Account {
+            provider: Provider::Agy,
+            label: label.into(),
+        };
+        let entry = |label: &str, remaining: f64| {
+            let usage = parse_agy(&native_like(remaining)).unwrap();
+            (account(label), updated(Cached::default(), Ok(usage), at))
+        };
+        let entries = vec![
+            entry("default", 0.01),
+            entry("busy", 0.24),
+            entry("healthy", 1.0),
+        ];
+        let settings = store::Auto::default();
+        assert_eq!(settings.threshold, 90.0);
+        let chosen = choose("default", &entries, &settings, at, false, None).unwrap();
+        assert_eq!(chosen.label, "healthy");
+        // At 100% it is exhausted: a forced switch, even within the 5-minute
+        // hold after the last switch.
+        let mut entries = entries;
+        entries[0] = entry("default", 0.0);
+        let held = store::Auto {
+            last_switch: at - 10,
+            ..store::Auto::default()
+        };
+        let chosen = choose("default", &entries, &held, at, true, None).unwrap();
+        assert_eq!(chosen.label, "healthy");
+    }
+
     #[test]
     fn agy_rejects_partial_or_non_native_quota_results() {
         for (path, value) in [
