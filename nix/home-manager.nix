@@ -217,7 +217,7 @@ in {
       host = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "server";
+        example = "host-a";
         description = "Host name (as /proc/sys/kernel/hostname reports it) of the one machine whose keeper may send; on any other host the keeper does nothing.";
       };
       model = mkOption {

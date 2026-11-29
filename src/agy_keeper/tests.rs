@@ -3,8 +3,8 @@ use crate::usage::Window;
 use serde_json::json;
 use std::collections::VecDeque;
 
-/// 2026-11-29T12:00:00Z.
-const AT: u64 = 1_795_953_600;
+/// A synthetic noon, 2031-03-10T12:00:00Z.
+const AT: u64 = 1_930_910_400;
 const HOST: &str = "synthetic-host";
 
 fn settings(mode: KeepWeekly) -> Settings {
@@ -216,7 +216,7 @@ fn an_account_without_a_weekly_window_gets_one_prompt_recorded_first() {
     assert_eq!(fake.sent, vec![("a".to_owned(), MODEL.to_owned())]);
     // The attempt and the day were saved before the prompt went out.
     let before = &fake.saved_at_send[0].accounts["k1"];
-    assert_eq!(before.day.as_deref(), Some("2026-11-29"));
+    assert_eq!(before.day.as_deref(), Some("2031-03-10"));
     assert_eq!(
         before.last.as_ref().unwrap().outcome,
         Some(Outcome::Pending)
@@ -496,7 +496,7 @@ fn busy_backing_off_limited_or_unusable_accounts_are_left_alone() {
         ledger
             .accounts
             .values()
-            .all(|e| e.day.as_deref() == Some("2026-11-29"))
+            .all(|e| e.day.as_deref() == Some("2031-03-10"))
     );
 }
 
@@ -699,7 +699,7 @@ fn a_prompt_never_starts_with_aged_out_access_or_a_bad_model() {
     let profile = tempfile::tempdir().unwrap();
     store::json_write(
         &profile.path().join(crate::agy::AUTH_FILE),
-        &login("2026-11-29T12:05:00Z"),
+        &login("2031-03-10T12:05:00Z"),
     )
     .unwrap();
     let never = |_: &Path| -> Command { panic!("must not start agy") };
@@ -764,7 +764,7 @@ fn turning_off_clears_a_halt_and_other_providers_are_refused() {
 #[test]
 fn status_shows_the_last_result_and_the_next_check() {
     let summary = json!({
-        "mode": "dry-run", "host": "server", "model": MODEL, "halted": null,
+        "mode": "dry-run", "host": "host-a", "model": MODEL, "halted": null,
         "accounts": [
             {"label": "a", "next_check_at": next_day(AT), "last": {"at": AT, "label": "a",
              "outcome": "would-send", "model": MODEL}},
@@ -774,8 +774,8 @@ fn status_shows_the_last_result_and_the_next_check() {
     assert_eq!(
         status_lines(&summary, AT),
         vec![
-            format!("agy keep-weekly dry-run · host server · model {MODEL}"),
-            "  a: 2026-11-29 12:00Z would-send · next check 2026-11-30 00:00Z".to_owned(),
+            format!("agy keep-weekly dry-run · host host-a · model {MODEL}"),
+            "  a: 2031-03-10 12:00Z would-send · next check 2031-03-11 00:00Z".to_owned(),
             "  b: never checked · next check: next run".to_owned(),
         ]
     );

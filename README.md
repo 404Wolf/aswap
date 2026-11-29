@@ -244,7 +244,7 @@ running, and to no other account.
   that mentions money, halts the keeper until `aswap auto agy keep-weekly off`.
 
 ```sh
-aswap auto agy keep-weekly-host server   # the one host that may send
+aswap auto agy keep-weekly-host host-a   # the one host that may send
 aswap auto agy keep-weekly dry-run       # check and log only
 aswap auto agy keep-weekly-run           # run today's check now
 aswap status agy                         # last result and next check per account
@@ -263,7 +263,7 @@ With Home Manager, on the designated host only:
 ```nix
 programs.aswap.agyKeepWeekly = {
   mode = "dry-run";        # then "on"; default "off" creates no unit
-  host = "server";
+  host = "host-a";
 };
 ```
 
