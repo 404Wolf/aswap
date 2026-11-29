@@ -127,8 +127,9 @@ pub fn run(
         let state = store.load()?;
         if auto {
             let settings = state.auto.get(&provider).cloned().unwrap_or_default();
-            // Agy's buckets do not establish quota for the selected model.
-            if provider != Provider::Agy {
+            // agy: judged by the session model's family (Gate), and only
+            // when no account was named, so an explicit --account is kept.
+            if provider != Provider::Agy || pinned.is_none() {
                 let entries = models.filter_cached(
                     store,
                     &account.label,
@@ -141,10 +142,11 @@ pub fn run(
                     .filter(|label| pinned.is_none() && !settings.allows(label, None))
                     .map_or(account.label.as_str(), String::as_str);
                 let at = now();
+                // agy moves only off a default over the threshold or
+                // exhausted, never for a sooner weekly reset alone.
                 let best =
                     usage::choose(current, &entries, &settings, at, false, pinned).or_else(|| {
-                        pinned
-                            .is_none()
+                        (pinned.is_none() && provider != Provider::Agy)
                             .then(|| usage::prefer_at_launch(current, &entries, &settings, at))
                             .flatten()
                     });
