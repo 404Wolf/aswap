@@ -1485,6 +1485,41 @@ esac
         assert!(gone, "the helper outlived the deadline");
     }
 
+    /// A newest model step longer than the tail that is read is read in
+    /// full, never left to an older step (from before a /model change); a
+    /// partial first line is no step; only a model step's "model" counts.
+    #[test]
+    fn a_cut_or_non_model_step_never_names_the_session_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let old = r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"gemini-4-neon-high"}"#;
+        let huge = format!(
+            r#"{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"{}","model":"claude-sonnet-4-6"}}"#,
+            "x".repeat(300 * 1024)
+        );
+        // Longer than the usual tail: read further back, never older.
+        std::fs::write(&path, format!("{old}\n{huge}\n")).unwrap();
+        assert_eq!(
+            transcript_model(&path).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        // A partial first line that happens to parse is no step either.
+        let tail_sized = format!(
+            "{old}\n{}\n{}\n",
+            "y".repeat(300 * 1024),
+            r#"{"type":"TOOL","source":"MODEL","status":"DONE"}"#
+        );
+        std::fs::write(&path, tail_sized).unwrap();
+        assert_eq!(transcript_model(&path), None);
+        let user_model =
+            r#"{"type":"USER_INPUT","source":"USER","status":"DONE","model":"claude-sonnet-4-6"}"#;
+        std::fs::write(&path, format!("{old}\n{user_model}\n")).unwrap();
+        assert_eq!(
+            transcript_model(&path).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+    }
+
     #[test]
     fn the_session_model_is_the_newest_transcript_step_that_names_one() {
         let dir = tempfile::tempdir().unwrap();
