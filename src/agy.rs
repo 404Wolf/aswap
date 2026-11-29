@@ -111,9 +111,10 @@ pub fn session_model(args: &[String]) -> Option<&str> {
     }
     None
 }
-/// The model an agy session last ran: the newest transcript step that
-/// names one (it follows an in-session /model). None when the transcript
-/// is missing or names none. Only the last 256 KiB are read.
+/// The model an agy session last ran: the newest model step (source MODEL)
+/// that names one (it follows an in-session /model). None when the
+/// transcript is missing or names none. Reads the last 256 KiB, or up to
+/// 8 MiB when those hold no model step.
 pub fn transcript_model(path: &Path) -> Option<String> {
     let newest = |text: &str| {
         text.lines().rev().find_map(|line| {
@@ -281,7 +282,16 @@ const SANDBOX_DIRS: [(&str, &str); 6] = [
 /// A disposable agy root (0700, deleted on drop): `<root>/.gemini` is its
 /// gemini dir, with paid G1 credits off.
 fn sandbox() -> Result<tempfile::TempDir> {
-    let temporary = tempfile::tempdir().safe("cannot create an agy sandbox")?;
+    sandbox_in(None)
+}
+/// `sandbox` in `parent` (a private directory) rather than the system
+/// temp directory.
+fn sandbox_in(parent: Option<&Path>) -> Result<tempfile::TempDir> {
+    let temporary = match parent {
+        Some(parent) => tempfile::Builder::new().prefix("renew-").tempdir_in(parent),
+        None => tempfile::tempdir(),
+    }
+    .safe("cannot create an agy sandbox")?;
     let root = temporary.path();
     store::json_write(
         &root.join(".gemini").join(APP).join("settings.json"),
@@ -471,26 +481,34 @@ pub(crate) fn renew_with(
         return Renewal::Skipped(Skip::NotRefreshable);
     };
     let login_path = profile.join(AUTH_FILE);
-    let Ok(login) = store::json_read::<Value>(&login_path) else {
-        return Renewal::Skipped(Skip::NotRefreshable);
-    };
-    if !auth_valid(&login) || email(&login).is_none() {
-        return Renewal::Skipped(Skip::NotRefreshable);
-    }
-    if expires_at(&login).is_some_and(|expiry| expiry > at.saturating_add(RENEW_MARGIN)) {
-        return Renewal::Skipped(Skip::Fresh);
-    }
     let state_path = profile.join(RENEW_STATE);
-    let mut state: RenewState = store::json_read(&state_path).unwrap_or_default();
-    if state.revoked_login.is_some() && state.revoked_login == login_stamp(&login_path) {
-        return Renewal::Revoked;
-    }
-    if at < state.attempted_at.saturating_add(RENEW_INTERVAL) {
-        return if state.unavailable {
-            Renewal::Unavailable
-        } else {
-            Renewal::Skipped(Skip::Cooldown)
+    // Everything that says no request is due, from what is on disk now.
+    let due = || -> std::result::Result<(Value, RenewState), Renewal> {
+        let Ok(login) = store::json_read::<Value>(&login_path) else {
+            return Err(Renewal::Skipped(Skip::NotRefreshable));
         };
+        if !auth_valid(&login) || email(&login).is_none() {
+            return Err(Renewal::Skipped(Skip::NotRefreshable));
+        }
+        if expires_at(&login).is_some_and(|expiry| expiry > at.saturating_add(RENEW_MARGIN)) {
+            return Err(Renewal::Skipped(Skip::Fresh));
+        }
+        let state: RenewState = store::json_read(&state_path).unwrap_or_default();
+        if state.revoked_login.is_some() && state.revoked_login == login_stamp(&login_path) {
+            return Err(Renewal::Revoked);
+        }
+        if at < state.attempted_at.saturating_add(RENEW_INTERVAL) {
+            return Err(if state.unavailable {
+                Renewal::Unavailable
+            } else {
+                Renewal::Skipped(Skip::Cooldown)
+            });
+        }
+        Ok((login, state))
+    };
+    // Cheap answers first, without the lock.
+    if let Err(outcome) = due() {
+        return outcome;
     }
     let live = store
         .lock()
@@ -499,9 +517,24 @@ pub(crate) fn renew_with(
     if live > 0 {
         return Renewal::Skipped(Skip::LiveSession);
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RENEW_LOCK.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     let Ok(Some(_renewing)) = store.agy_renew_lock() else {
         return Renewal::Skipped(Skip::Busy);
     };
+    // Again under the lock: a renewal that ended while this caller waited
+    // for it has renewed the login or counted its attempt.
+    let (login, mut state) = match due() {
+        Ok(due) => due,
+        Err(outcome) => return outcome,
+    };
+    let sandboxes = store.root.join(RENEW_SANDBOXES);
+    if store::private_dir(&sandboxes).is_err() {
+        return Renewal::Unavailable;
+    }
+    sweep_leftovers(&sandboxes);
     // Count the attempt before asking: a crash mid-renewal still cools down.
     state.attempted_at = at;
     state.revoked_login = None;
@@ -509,7 +542,7 @@ pub(crate) fn renew_with(
     if store::json_write(&state_path, &state).is_err() {
         return Renewal::Unavailable;
     }
-    let outcome = match run_refresh(&login, &make_command) {
+    let outcome = match run_refresh(&sandboxes, &login, &make_command) {
         None => Renewal::Unavailable,
         Some((renewed, refused)) => {
             match adopt(store, account, &login_path, renewed.as_ref(), at) {
@@ -529,16 +562,37 @@ pub(crate) fn renew_with(
     outcome
 }
 
+/// Remove renewal sandboxes a killed aswap left behind (older than
+/// RENEW_LEFTOVER). Called under the store's renewal lock, so none is in use.
+fn sweep_leftovers(sandboxes: &Path) {
+    let Ok(entries) = std::fs::read_dir(sandboxes) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > RENEW_LEFTOVER);
+        let ours = entry.file_name().to_string_lossy().starts_with("renew-");
+        if old && ours && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Run `agy models` in a sandbox holding the whole login. agy refreshes an
 /// expired token before anything else and rewrites its login file then.
 /// Returns the sandbox's login afterwards and whether agy logged
 /// invalid_grant; None if the sandbox could not be set up or run.
 fn run_refresh(
+    sandboxes: &Path,
     login: &Value,
     make_command: &impl Fn(&Path) -> Command,
 ) -> Option<(Option<Value>, bool)> {
     use std::os::unix::process::CommandExt;
-    let temporary = sandbox().ok()?;
+    let temporary = sandbox_in(Some(sandboxes)).ok()?;
     let root = temporary.path();
     let gemini = root.join(".gemini");
     store::json_write(&gemini.join(AUTH_FILE), login).ok()?;
@@ -555,25 +609,38 @@ fn run_refresh(
         .stderr(output)
         .process_group(0);
     let mut child = command.spawn().ok()?;
+    let pid = child.id() as libc::pid_t;
     let deadline = Instant::now() + RENEW_DEADLINE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                // SAFETY: the child leads its own process group (process_group(0)).
-                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-                let _ = child.wait();
-                break;
-            }
-        }
+    // Wait for the leader without reaping it (WNOWAIT): while it is a
+    // zombie its pid, and so the group id, cannot be reused, so killing the
+    // group afterwards only ever reaches this renewal's processes.
+    while !exited_unreaped(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
-    // The group may have left helpers behind after a normal exit, too.
-    // SAFETY: as above; ESRCH once the group is gone.
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    // At the deadline, or helpers the leader left behind after it exited.
+    // SAFETY: the child leads its own process group (process_group(0)) and
+    // is not yet reaped.
+    unsafe { libc::killpg(pid, libc::SIGKILL) };
+    let _ = child.wait();
     let renewed = read_settled(&gemini.join(AUTH_FILE)).ok();
     let refused = log_mentions(&log, INVALID_GRANT);
     Some((renewed, refused))
+}
+
+/// Whether the child `pid` has exited, leaving it unreaped.
+fn exited_unreaped(pid: libc::pid_t) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is a valid siginfo_t; WNOWAIT leaves the child waitable.
+    let done = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: si_pid is set when waitid reported a child.
+    done == 0 && unsafe { info.si_pid() } == pid
 }
 
 fn log_mentions(path: &Path, needle: &[u8]) -> bool {
@@ -885,7 +952,8 @@ pub fn worked_since(transcript: &Path, since: std::time::SystemTime) -> bool {
 }
 
 /// Whether the transcript holds a user turn made after `since`: a new
-/// prompt of this run (typed, or sent by a tool), not a redraw.
+/// prompt agy accepted in this run (typed, or sent by a tool), not a
+/// redraw.
 pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool {
     // Only the last 256 KiB, lossily: a turn of this run is near the end.
     let Some((text, _)) = tail(transcript, 256 * 1024) else {
@@ -905,17 +973,21 @@ pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool 
     })
 }
 
-/// The last `bytes` of a file, decoded lossily; None if unreadable.
-/// A line cut by the start of the tail is dropped: it is no whole step.
-/// Also says whether the file holds more before the tail.
+/// The whole lines among the last `bytes` of a file, decoded lossily, and
+/// whether the file holds more before them; None if unreadable. A line the
+/// tail's start cuts is dropped; one it starts exactly at is kept.
 fn tail(path: &Path, bytes: u64) -> Option<(String, bool)> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(bytes);
-    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    // One byte before the tail too: it says whether the tail starts a line.
+    file.seek(std::io::SeekFrom::Start(start.saturating_sub(1)))
+        .ok()?;
     let mut data = Vec::new();
     file.read_to_end(&mut data).ok()?;
     if start > 0 {
+        // Up to and including the first newline: the byte before the tail
+        // and the rest of a cut line, or just that byte if it was a newline.
         let first = data
             .iter()
             .position(|&b| b == b'\n')
