@@ -867,3 +867,67 @@ fn stale_config_child() {
         claude_login("other")["claudeAiOauth"]
     );
 }
+
+#[test]
+fn a_login_whose_backup_fails_stays_in_the_run() {
+    let stderr = child("backup_fails_child");
+    assert!(stderr.contains("or backed up"), "{stderr}");
+}
+#[test]
+fn backup_fails_child() {
+    if !is_child("backup_fails_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let two = claude_two(&store);
+    let before = claude_auth(&store, "one");
+    // Backups can't be written.
+    std::fs::create_dir_all(store.root.join("live-backups")).unwrap();
+    std::fs::write(store.root.join("live-backups/claude"), "").unwrap();
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    log_in(&view, &claude_login("other"), "synthetic-account-3");
+    synced(&mut view, &store, &one);
+    assert_eq!(claude_auth(&store, "one"), before);
+    // Refused and not backed up: the view keeps it, and a switch that
+    // would replace it is refused.
+    assert_eq!(
+        view_auth(&view)["claudeAiOauth"],
+        claude_login("other")["claudeAiOauth"]
+    );
+    assert!(view.select(&store, &two).is_err());
+    assert_eq!(
+        view_auth(&view)["claudeAiOauth"],
+        claude_login("other")["claudeAiOauth"]
+    );
+}
+
+#[test]
+fn a_changed_account_starts_the_wait_again() {
+    child("identity_restart_child");
+}
+#[test]
+fn identity_restart_child() {
+    if !is_child("identity_restart_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(std::time::Duration::from_millis(400));
+    log_in(&view, &claude_login("other"), "synthetic-account-1");
+    view.sync(&store, &one).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Same login, another account now: the wait starts again.
+    edit(&view.path.join(".claude.json"), |c| {
+        c["oauthAccount"] = oauth_account("synthetic-account-2");
+    });
+    view.sync(&store, &one).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    view.sync(&store, &one).unwrap();
+    assert!(backups(&store, "claude").is_empty(), "not settled yet");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    view.sync(&store, &one).unwrap();
+    assert_eq!(backups(&store, "claude").len(), 1, "settled, and refused");
+}

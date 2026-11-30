@@ -671,6 +671,16 @@ pub(crate) fn shared_home(root: &Path, provider: Provider, mut home: PathBuf) ->
     }
     Err(Error("provider home is a chain of aswap launch views"))
 }
+/// What a login made in a view needs from the view now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Nothing: none, saved, or refused and backed up.
+    Free,
+    /// The view keeps it (held or not settled yet; backed up when it had to be).
+    Kept,
+    /// The view keeps it and it is the only copy: its backup failed.
+    Unsaved,
+}
 /// A private auth/config view; actual history lives in the caller's home.
 pub struct View {
     pub path: PathBuf,
@@ -977,20 +987,24 @@ impl View {
                 provider: self.provider,
                 label: previous,
             };
-            self.save_native_login(store, &previous, true)?;
+            if self.save_native_login(store, &previous, true)? == Hold::Unsaved {
+                return Err(Error(
+                    "this run's login is neither saved nor backed up; not switching accounts",
+                ));
+            }
         }
         self.select_locked(store, account)
     }
     /// A provider login made in this view (`claude auth login`, `codex
     /// login`): saved to the profile when it is provably the same account,
     /// otherwise backed up and reported once. Returns whether the view must
-    /// keep it for now (held, or not settled yet; the next sync tries
-    /// again). A launch copy is never taken for a login. With `last` (the
+    /// keep it for now ([`Hold`]: held or not settled yet, and the next sync
+    /// tries again; or its backup failed, so it is the only copy). A launch copy is never taken for a login. With `last` (the
     /// run ends, or the view switches account) a login that can't be saved
     /// now is backed up and reported, so it is never lost.
-    fn save_native_login(&mut self, store: &Store, account: &Account, last: bool) -> Result<bool> {
+    fn save_native_login(&mut self, store: &Store, account: &Account, last: bool) -> Result<Hold> {
         if !matches!(self.provider, Provider::Claude | Provider::Codex) {
-            return Ok(false);
+            return Ok(Hold::Free);
         }
         let provider = self.provider;
         let label = &account.label;
@@ -1001,14 +1015,14 @@ impl View {
                     "aswap: this run's Codex login file was removed (a logout, or a login Codex saved outside its file store, such as the keyring). aswap can't save that login; sign in again with: aswap reauth codex {label}"
                 );
             }
-            return Ok(false);
+            return Ok(Hold::Free);
         }
         let Ok(login) = store::json_read::<Value>(&auth_path) else {
-            return Ok(false);
+            return Ok(Hold::Free);
         };
         if !provider::native_login(provider, &login) {
             self.unsettled_login = None;
-            return Ok(false);
+            return Ok(Hold::Free);
         }
         let config_path = self.path.join(".claude.json");
         let config = if provider == Provider::Claude {
@@ -1046,14 +1060,14 @@ impl View {
             }
         } else {
             if !last {
-                return Ok(true);
+                return Ok(Hold::Kept);
             }
             provider::ViewLogin::Held("its account wasn't written yet")
         };
         let (held, why) = match outcome {
             provider::ViewLogin::Installed => {
                 self.reported_logins.remove(&note);
-                return Ok(false);
+                return Ok(Hold::Free);
             }
             provider::ViewLogin::Held(why) => (true, why),
             provider::ViewLogin::Refused(why) => (false, why),
@@ -1074,7 +1088,8 @@ impl View {
                                 auth_path.display()
                             );
                         }
-                        return Ok(held);
+                        // Kept in the view, so nothing overwrites it.
+                        return Ok(Hold::Unsaved);
                     }
                 }
             }
@@ -1096,7 +1111,7 @@ impl View {
                 );
             }
         }
-        Ok(held)
+        Ok(if held { Hold::Kept } else { Hold::Free })
     }
     /// The run's last sync, as it ends: a login made in it that can't be
     /// saved now is backed up and reported rather than left behind.
@@ -1118,7 +1133,7 @@ impl View {
         // A login made inside the run is saved first (it hands the new login
         // to every view, this one included, so no view lock is held), or
         // kept in the view until it can be.
-        let keep_login = self.save_native_login(store, account, last)?;
+        let keep_login = self.save_native_login(store, account, last)? != Hold::Free;
         // Read the profile and write the view under the view's lock, so a
         // hand-out cannot land in between and be rolled back to the old token.
         let held = view_lock(&self.path, true)?;
