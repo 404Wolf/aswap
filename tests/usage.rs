@@ -1506,6 +1506,182 @@ fn forced_reads_of_aliases_poll_one_login_once() {
     assert_eq!(calls.get(), 3);
 }
 
+/// A counting fake usage endpoint: each call returns the next answer.
+struct Endpoint(
+    std::cell::RefCell<Vec<std::result::Result<Usage, usage::Failure>>>,
+    std::cell::Cell<usize>,
+);
+impl Endpoint {
+    fn new() -> Self {
+        Self(Default::default(), Default::default())
+    }
+    fn answer(&self, result: std::result::Result<Usage, usage::Failure>) -> &Self {
+        self.0.borrow_mut().push(result);
+        self
+    }
+    fn fetch(
+        &self,
+    ) -> impl FnOnce(&std::path::Path) -> std::result::Result<Usage, usage::Failure> + '_ {
+        move |_| {
+            self.1.set(self.1.get() + 1);
+            self.0.borrow_mut().remove(0)
+        }
+    }
+    fn calls(&self) -> usize {
+        self.1.get()
+    }
+}
+
+/// An alias's own auth failure is its own: a sibling's 429 or (forced)
+/// success never replaces it, so its row still asks for a sign-in and a
+/// re-login still clears its backoff.
+#[test]
+fn an_alias_keeps_its_own_auth_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    let own = usage::cached_with(&store, &alias, 1000, e.fetch()).unwrap();
+    assert_eq!(own.http_status, Some(401));
+    e.answer(Err(usage::Failure::http(429, 3600)));
+    usage::cached_with(&store, &first, 1010, e.fetch()).unwrap();
+    // Past the alias's own backoff: it asks for itself, and stays 401.
+    e.answer(Err(usage::Failure::http(401, 0)));
+    let own = usage::cached_with(&store, &alias, 1000 + 900, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 3);
+    assert_eq!(own.http_status, Some(401));
+    assert_eq!(own.error.as_deref(), Some("http-401"));
+    // A forced read right after a sibling's success polls for itself too.
+    e.answer(Ok(observation(10.0, 2000).usage));
+    usage::cached_mode_with(&store, &first, 2000, true, e.fetch()).unwrap();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    let own = usage::cached_mode_with(&store, &alias, 2005, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 5);
+    assert_eq!(own.http_status, Some(401));
+}
+
+/// Only the usage endpoint's own 429 is shared, and only while it lasts
+/// and only if it is newer than the alias's own last poll.
+#[test]
+fn only_a_current_newer_usage_429_is_shared() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let e = Endpoint::new();
+    // A token endpoint's 429 is no usage rate limit.
+    e.answer(Err(usage::Failure {
+        kind: "refresh-http-429",
+        ..usage::Failure::http(429, 600)
+    }));
+    usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
+    e.answer(Ok(observation(10.0, 1010).usage));
+    let row = usage::cached_with(&store, &alias, 1010, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.error, None);
+
+    // A forced read never adopts a 429 whose Retry-After has passed.
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(429, 5)));
+    usage::cached_mode_with(&store, &first, 1000, true, e.fetch()).unwrap();
+    e.answer(Ok(observation(10.0, 1010).usage));
+    let row = usage::cached_mode_with(&store, &alias, 1010, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.error, None);
+
+    // An older 429 never blocks a login its alias has since read.
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(429, 900)));
+    usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
+    e.answer(Ok(observation(10.0, 1040).usage));
+    usage::cached_mode_with(&store, &alias, 1040, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2, "a forced read past the window polls");
+    e.answer(Ok(observation(11.0, 1220).usage));
+    let row = usage::cached_with(&store, &alias, 1040 + usage::TTL, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 3, "an older 429 blocked a recovered login");
+    assert_eq!(row.error, None);
+}
+
+/// A forced read just past ALIAS_FORCED_WINDOW of a sibling's success polls.
+#[test]
+fn a_forced_read_past_the_alias_window_polls() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let e = Endpoint::new();
+    e.answer(Ok(observation(10.0, 1000).usage));
+    usage::cached_mode_with(&store, &account("first"), 1000, true, e.fetch()).unwrap();
+    e.answer(Ok(observation(20.0, 1030).usage));
+    let row = usage::cached_mode_with(
+        &store,
+        &account("alias"),
+        1000 + usage::ALIAS_FORCED_WINDOW,
+        true,
+        e.fetch(),
+    )
+    .unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.used(1030), Some(20.0));
+}
+
+/// Two Codex profiles in one workspace (synthetic: same account_id,
+/// different members). Their identity is the workspace, not the member,
+/// so they are "aliases": the 429 and forced-read sharing is Claude's only.
+/// Documents the pre-existing behaviour too: an unforced read still adopts
+/// the other member's successful reading.
+#[test]
+fn codex_members_of_one_workspace_share_no_429_and_no_forced_read() {
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::open(t.path().join("store")).unwrap();
+    let codex = |label: &str| Account {
+        provider: Provider::Codex,
+        label: label.into(),
+    };
+    {
+        let _guard = store.lock().unwrap();
+        let mut s = store.load().unwrap();
+        for (label, member) in [("one", "a"), ("two", "b")] {
+            s.accounts.push(codex(label));
+            let profile = store.profile(Provider::Codex, label).unwrap();
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join(Provider::Codex.auth_file()),
+                format!(
+                    r#"{{"email":"member-{member}@example.com","tokens":{{"account_id":"synthetic-workspace"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        store.save(&s).unwrap();
+    }
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(429, 600)));
+    usage::cached_with(&store, &codex("one"), 1000, e.fetch()).unwrap();
+    e.answer(Ok(observation(10.0, 1010).usage));
+    let two = usage::cached_with(&store, &codex("two"), 1010, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2, "a 429 was shared across workspace members");
+    assert_eq!(two.error, None);
+    e.answer(Ok(observation(20.0, 1020).usage));
+    usage::cached_mode_with(&store, &codex("one"), 1020, true, e.fetch()).unwrap();
+    e.answer(Ok(observation(30.0, 1025).usage));
+    usage::cached_mode_with(&store, &codex("two"), 1025, true, e.fetch()).unwrap();
+    assert_eq!(
+        e.calls(),
+        4,
+        "a forced read was shared across workspace members"
+    );
+    // Pre-existing (not changed here): an unforced read adopts the other
+    // member's fresh success.
+    let one = usage::cached_with(&store, &codex("one"), 1020 + usage::TTL, |_| {
+        panic!("pre-existing success sharing changed")
+    })
+    .unwrap();
+    assert_eq!(one.used(1025 + 10), Some(30.0));
+}
+
 /// A store with one agy login whose access token has aged out while its
 /// refresh token remains, and a fake agy: `models` runs agy's refresh flow
 /// (rewriting the login, or failing as an unreachable token endpoint does,
