@@ -261,6 +261,17 @@ pub struct Cached {
     /// keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_digest: Option<String>,
+    /// Until when the usage endpoint's last 429 asked to wait, whatever
+    /// error the row shows since (a sticky auth failure, a failed renewal).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub usage_retry_until: u64,
+    /// The login changed after an auth failure: the next read is due at
+    /// once, floor or not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_changed: bool,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -949,8 +960,15 @@ pub fn updated(old: Cached, result: std::result::Result<Usage, Failure>, at: u64
             // A usage 429 says nothing about the login: a profile's own auth
             // failure stays (until its login changes), with the 429's wait.
             let sticky = e.kind == "http-429" && auth_failure(&old);
+            let until = at.saturating_add(backoff);
             Cached {
-                next_poll_at: at.saturating_add(backoff),
+                usage_retry_until: if e.kind == "http-429" {
+                    until
+                } else {
+                    old.usage_retry_until
+                },
+                login_changed: false,
+                next_poll_at: until,
                 failures,
                 error: if sticky {
                     old.error.clone()
@@ -1108,6 +1126,11 @@ enum Decision {
 pub(crate) fn usage_rate_limited(c: &Cached) -> bool {
     c.error.as_deref() == Some("http-429") && c.http_status == Some(429)
 }
+/// The usage endpoint's 429 still asks this row to wait, whatever error it
+/// shows now.
+fn usage_wait(c: &Cached, at: u64) -> bool {
+    at < c.usage_retry_until || (usage_rate_limited(c) && at < c.next_poll_at)
+}
 /// For a row whose usage check is rate-limited (the usage endpoint's 429):
 /// its last known use, if that reading is from the weekly window still
 /// running (none of its windows has reset since, bar the session window,
@@ -1237,22 +1260,24 @@ fn failure_is_auth(f: &Failure) -> bool {
 /// applies: clear it (a usage Retry-After still running stays a 429).
 /// True if it changed `c`.
 fn clear_if_login_changed(store: &Store, account: &Account, c: &mut Cached, at: u64) -> bool {
-    if !auth_failure(c)
-        || c.auth_digest.is_none()
-        || credential_digest(store, account) == c.auth_digest
-    {
+    // Compared only when both are known: an unreadable login is no change.
+    let Some(now_digest) = credential_digest(store, account) else {
+        return false;
+    };
+    if !auth_failure(c) || c.auth_digest.as_ref().is_none_or(|d| *d == now_digest) {
         return false;
     }
     c.auth_digest = None;
     c.failures = 0;
-    if c.retry_after.is_some() && at < c.next_poll_at {
+    c.login_changed = true;
+    if usage_wait(c, at) {
         c.error = Some("http-429".into());
         c.http_status = Some(429);
     } else {
         c.error = None;
         c.http_status = None;
         c.retry_after = None;
-        c.next_poll_at = at;
+        c.next_poll_at = 0;
     }
     true
 }
@@ -1305,13 +1330,16 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     // at most once per CLAUDE_USAGE_FLOOR, and never during its 429's
     // Retry-After, not even for a passed reset. Meanwhile a read is served
     // from cache (or a sibling's newer reading).
+    // An auth failure earns no usage 429, and a changed login should be
+    // read: neither waits for the floor (a running Retry-After still holds).
+    let floor_free = auth_failure(&old) || old.login_changed;
     let held = account.provider == Provider::Claude && {
         let polled = |c: &Cached| c.last_attempt.max(c.fetched_at);
         let last = siblings.iter().map(polled).fold(polled(&old), u64::max);
-        (last > 0 && at < last.saturating_add(CLAUDE_USAGE_FLOOR))
+        (!floor_free && last > 0 && at < last.saturating_add(CLAUDE_USAGE_FLOOR))
             || std::iter::once(&old)
                 .chain(&siblings)
-                .any(|c| usage_rate_limited(c) && at < c.next_poll_at)
+                .any(|c| usage_wait(c, at))
     };
     // A Claude alias waiting (its own 429, or the floor) still takes a
     // sibling's newer reading (no request): the login may be spent since.
@@ -1361,6 +1389,7 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
                 retry_after: other.retry_after,
                 next_poll_at: other.next_poll_at,
                 last_attempt: other.last_attempt,
+                usage_retry_until: other.usage_retry_until.max(old.usage_retry_until),
                 ..old
             };
             store::json_write(&path, &entry)?;
@@ -1406,7 +1435,7 @@ where
         // earn another: no answer until its Retry-After has passed.
         if account.provider == Provider::Claude {
             let state = store.load().ok()?;
-            let limited = |c: &Cached| usage_rate_limited(c) && at < c.next_poll_at;
+            let limited = |c: &Cached| usage_wait(c, at);
             let sibling_limited = crate::identity::duplicates(store, account, &state.accounts)
                 .iter()
                 .filter_map(|alias| store.profile(account.provider, alias).ok())

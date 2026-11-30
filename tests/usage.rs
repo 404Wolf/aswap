@@ -1507,8 +1507,8 @@ impl Endpoint {
 
 /// An alias's own auth failure is its own: a sibling's 429 or (forced)
 /// success never replaces it, so its row still asks for a sign-in and a
-/// re-login still clears its backoff. It still waits out the login's floor
-/// and Retry-After, as every profile of the login does.
+/// re-login still clears its backoff. It still waits out the login's
+/// usage Retry-After (not the floor: a 401 earns no 429).
 #[test]
 fn an_alias_keeps_its_own_auth_failure() {
     let t = tempfile::tempdir().unwrap();
@@ -1525,12 +1525,13 @@ fn an_alias_keeps_its_own_auth_failure() {
     assert_eq!(e.calls(), 2);
     assert_eq!(own.error.as_deref(), Some("http-401"));
     assert_eq!(own.http_status, Some(401));
-    // A forced read right after a sibling's success: no request, no
-    // adoption.
+    // A forced read right after a sibling's success: no adoption; a 401
+    // row is not held by the floor (a 401 earns no 429), so it asks.
     e.answer(Ok(observation(10.0, 5000).usage));
     usage::cached_mode_with(&store, &first, 5000, true, e.fetch()).unwrap();
+    e.answer(Err(usage::Failure::http(401, 0)));
     let own = usage::cached_mode_with(&store, &alias, 5005, true, e.fetch()).unwrap();
-    assert_eq!(e.calls(), 3);
+    assert_eq!(e.calls(), 4);
     assert_eq!(own.http_status, Some(401));
     assert_eq!(own.used(5005), None);
 }

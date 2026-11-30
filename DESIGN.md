@@ -315,7 +315,12 @@ sibling's newer success, without a request.
 
 Claude cadence: a login (all its profiles in one store) is asked at most once
 per CLAUDE_USAGE_FLOOR (300 s; TTL is 180 s), forced reads and passed resets
-included, and never during its usage 429's Retry-After. The per-login usage
+included, and never during its usage 429's Retry-After. Every attempt counts,
+a network error too, so a failed read also holds `usage --refresh` for the
+floor. The Retry-After is kept apart from the row's error (`usage_retry_until`),
+so a sticky auth failure or a failed renewal shown since never opens it. An
+auth-failure row, and a login that has just changed, are not held by the
+floor (a 401 earns no 429; the new login is read at once). The per-login usage
 lock (an flock keyed by login identity in the store root) serializes
 fetches across processes of one store; separate stores, and separate OS
 users, do not share it: each polls on its own. One refresh owner with
