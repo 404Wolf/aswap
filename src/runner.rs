@@ -1632,7 +1632,10 @@ fn recovery_target<'a>(
 /// quota read at launch). None keeps `current`.
 ///
 /// agy moves only off a default over the threshold or exhausted, never for
-/// a sooner weekly reset alone.
+/// a sooner weekly reset alone. A default known to be out without a usable
+/// reading ([`agy_out`]) counts as exhausted: then, as in recovery, the
+/// session may start on an untested account when none with a known reading
+/// has room.
 fn launch_choice<'a>(
     provider: Provider,
     current: &str,
@@ -1641,11 +1644,52 @@ fn launch_choice<'a>(
     at: u64,
     pinned: Option<&str>,
 ) -> Option<&'a Account> {
-    usage::choose(current, entries, settings, at, false, pinned).or_else(|| {
+    let best = usage::choose(current, entries, settings, at, false, pinned).or_else(|| {
         (pinned.is_none() && provider != Provider::Agy)
             .then(|| usage::prefer_at_launch(current, entries, settings, at))
             .flatten()
-    })
+    });
+    if best.is_some() || provider != Provider::Agy || pinned.is_some() {
+        return best;
+    }
+    let (_, cache) = entries.iter().find(|(a, _)| a.label == current)?;
+    if !agy_out(cache, at) {
+        return None;
+    }
+    usage::choose(current, entries, settings, at, true, pinned)
+        .or_else(|| untested_agy(current, entries, settings, at, pinned))
+}
+
+/// Whether an agy account is known to be out, with or without a usable
+/// reading: its reading shows it spent; or, unread now (aged, or its access
+/// token aged out), its last reading showed a bucket spent until a reset
+/// still ahead; or its login can't be renewed (revoked, or no refresh
+/// token).
+fn agy_out(cache: &usage::Cached, at: u64) -> bool {
+    if cache.error.as_deref().is_some_and(|e| {
+        matches!(
+            e,
+            "agy-refresh-invalid-grant" | "agy-usage-access-expired" | "agy-usage-auth-unavailable"
+        )
+    }) {
+        return true;
+    }
+    match cache.used(at) {
+        Some(used) => used >= 100.0,
+        None => agy_last_known(cache, at) >= 100.0,
+    }
+}
+
+/// An agy account's highest bucket use in its last reading, among buckets
+/// whose window hasn't reset since.
+fn agy_last_known(cache: &usage::Cached, at: u64) -> f64 {
+    cache
+        .usage
+        .windows
+        .iter()
+        .filter(|w| w.resets_at.is_none_or(|reset| reset > at))
+        .map(|w| w.used_percent)
+        .fold(0.0_f64, f64::max)
 }
 
 /// agy renews its own login only while it runs, so an account no session
@@ -1663,15 +1707,7 @@ fn untested_agy<'a>(
     at: u64,
     pinned: Option<&str>,
 ) -> Option<&'a Account> {
-    let last_known = |cache: &usage::Cached| {
-        cache
-            .usage
-            .windows
-            .iter()
-            .filter(|w| w.resets_at.is_none_or(|reset| reset > at))
-            .map(|w| w.used_percent)
-            .fold(0.0_f64, f64::max)
-    };
+    let last_known = |cache: &usage::Cached| agy_last_known(cache, at);
     entries
         .iter()
         .filter(|(a, cache)| {
@@ -2549,12 +2585,19 @@ mod wake_tests {
             let entries = [unread("default", 100.0, ahead, error), fresh("room", 10.0)];
             assert_eq!(pick(&entries), Some("room".into()), "{error:?}");
         }
-        // A revoked default is never launched on while another can be.
-        let entries = [
-            unread("default", 10.0, ahead, Some("agy-refresh-invalid-grant")),
-            fresh("room", 10.0),
-        ];
-        assert_eq!(pick(&entries), Some("room".into()));
+        // A login that can't be renewed (revoked, or no refresh token) is
+        // never launched on while another can be.
+        for error in [
+            "agy-refresh-invalid-grant",
+            "agy-usage-access-expired",
+            "agy-usage-auth-unavailable",
+        ] {
+            let entries = [
+                unread("default", 10.0, ahead, Some(error)),
+                fresh("room", 10.0),
+            ];
+            assert_eq!(pick(&entries), Some("room".into()), "{error}");
+        }
         // Out, and no account with a known reading has room: the best
         // untested one (lowest last-known use), never a revoked or spent one.
         let entries = [

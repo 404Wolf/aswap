@@ -235,8 +235,14 @@ configuration keep the standalone behavior.
   account that no session ran for an hour has an aged-out access token, so
   its quota is unknown until it runs. When no account has known room, the
   session may move to such an account unless it was last seen out. If it is
-  out too, its notice rejects it for the run. A new `--auto` launch starts on
-  the selected default; cached buckets never choose the launch account.
+  out too, its notice rejects it for the run. A new `--auto` launch reads no
+  quota: from cached readings (judged by the session model's family) it
+  moves off a default over the threshold or known to be out, and otherwise
+  starts on the default. A default is known to be out when its last reading
+  showed a bucket spent until a reset still ahead, even after that reading
+  aged or its access token did, or when its login can't be renewed. Then,
+  with no account of known room left, the launch may start on an account
+  whose quota is unknown, as above.
 - **Usage.** Antigravity CLI 1.1.11 and later versions in the 1.x series
   report model quota buckets through their headless `/usage` command,
   without starting a model turn. aswap uses the profile's current access

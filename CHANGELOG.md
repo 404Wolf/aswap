@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **An agy `--auto` launch no longer starts on a default known to be out.** A launch kept its default whenever the default's reading couldn't be used: older than 10 minutes, or unreadable because its access token aged out, which is an idle machine's usual state. So a default whose last reading showed its weekly bucket spent, with the reset still ahead, was launched on and waited for agy's own notice to move. Such a default, and one whose login can't be renewed (revoked, or no refresh token), now counts as out: the launch moves to an account with known room, or, with none left, to the account of unknown quota with the lowest last-known use (never a revoked or spent one), as a running session already does. Still from cached readings only; a default with room left, or whose spent window has since reset, is kept.
+
 ## 0.2.2-preview.agy.12
 
 Local integration of the reviewed branches on agy.11 (f804500): the agy weekly-window keeper, automatic Codex usage-limit resets, usage failures and re-login. Not a release.
