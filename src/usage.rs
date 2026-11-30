@@ -1106,29 +1106,51 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     if !force && !reset_due && at < old.next_poll_at {
         return Ok(Decision::Cached(old));
     }
-    // Aliases of one login share one quota: reuse a fresh sibling observation
-    // instead of fetching again, which would double the provider's rate limit.
-    if !force {
-        for alias in crate::identity::duplicates(store, account, &state.accounts) {
-            let sibling = store
-                .profile(account.provider, &alias)?
-                .join("usage-cache.json");
-            if !sibling.exists() {
+    // Aliases of one login share one quota and one rate limit: use a
+    // sibling's newer outcome instead of polling again, which would double
+    // the requests (and, after a 429, earn another). A forced read uses only
+    // a poll from the last ALIAS_FORCED_WINDOW seconds, so one pass over
+    // every row asks each login once.
+    let recent = |polled: u64| !force || at < polled.saturating_add(ALIAS_FORCED_WINDOW);
+    for alias in crate::identity::duplicates(store, account, &state.accounts) {
+        let sibling = store
+            .profile(account.provider, &alias)?
+            .join("usage-cache.json");
+        if !sibling.exists() {
+            continue;
+        }
+        let mut other: Cached = store::json_read(&sibling)?;
+        if other.error.is_none()
+            && other.fetched_at > old.fetched_at
+            && recent(other.fetched_at)
+            && at < other.fetched_at.saturating_add(TTL)
+            && other.used(at).is_some()
+        {
+            other.preserve_limits(&old);
+            if other.used(at).is_none() {
                 continue;
             }
-            let mut other: Cached = store::json_read(&sibling)?;
-            if other.error.is_none()
-                && other.fetched_at > old.fetched_at
-                && at < other.fetched_at.saturating_add(TTL)
-                && other.used(at).is_some()
-            {
-                other.preserve_limits(&old);
-                if other.used(at).is_none() {
-                    continue;
-                }
-                store::json_write(&path, &other)?;
-                return Ok(Decision::Cached(other));
-            }
+            store::json_write(&path, &other)?;
+            return Ok(Decision::Cached(other));
+        }
+        // The provider rate-limits the login, not the profile: every alias
+        // waits out its Retry-After. Auth failures stay per profile (each
+        // may hold its own grant).
+        if other.http_status == Some(429)
+            && other.last_attempt > old.last_attempt
+            && recent(other.last_attempt)
+            && (force || at < other.next_poll_at)
+        {
+            let entry = Cached {
+                error: other.error,
+                http_status: other.http_status,
+                retry_after: other.retry_after,
+                next_poll_at: other.next_poll_at,
+                last_attempt: other.last_attempt,
+                ..old
+            };
+            store::json_write(&path, &entry)?;
+            return Ok(Decision::Cached(entry));
         }
     }
     Ok(Decision::Fetch { old, path, profile })

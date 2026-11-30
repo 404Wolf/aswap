@@ -1078,8 +1078,10 @@ fn duplicate_logins_share_one_fresh_fetch() {
     .unwrap();
     assert_eq!(own.used(1180), Some(43.0));
 
-    usage::cached_mode_with(&store, &a, 1200, true, |_| {
-        Ok(weekly(100.0, Some(2000), 1200).usage)
+    // Past ALIAS_FORCED_WINDOW of the alias's own read, so this forced
+    // read polls.
+    usage::cached_mode_with(&store, &a, 1220, true, |_| {
+        Ok(weekly(100.0, Some(2000), 1220).usage)
     })
     .unwrap();
     usage::cached_mode_with(
@@ -1092,9 +1094,9 @@ fn duplicate_logins_share_one_fresh_fetch() {
     .unwrap();
     // A sibling's newer partial snapshot cannot replace the known limit.
     let partial =
-        usage::cached_with(&store, &a, 1380, |_| Ok(observation(39.0, 1380).usage)).unwrap();
-    assert_eq!(partial.fetched_at, 1380);
-    assert_eq!(partial.used(1380), None);
+        usage::cached_with(&store, &a, 1400, |_| Ok(observation(39.0, 1400).usage)).unwrap();
+    assert_eq!(partial.fetched_at, 1400);
+    assert_eq!(partial.used(1400), None);
 }
 
 #[test]
@@ -1405,7 +1407,11 @@ fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
     // The alias honours the login's Retry-After: no second request, and its
     // own row says why, with the same retry time.
     let alias = usage::cached_with(&store, &account("alias"), 1010, limited).unwrap();
-    assert_eq!(calls.get(), 1, "the alias polled a rate-limited login again");
+    assert_eq!(
+        calls.get(),
+        1,
+        "the alias polled a rate-limited login again"
+    );
     assert_eq!(alias.http_status, Some(429));
     assert_eq!(alias.retry_after, Some(300));
     assert_eq!(alias.next_poll_at, 1300);
@@ -1428,7 +1434,11 @@ fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
     usage::cached_with(&store, &account("alias"), 1300, ok).unwrap();
     assert_eq!(calls.get(), 3);
     let first = usage::cached_with(&store, &account("first"), 1305, ok).unwrap();
-    assert_eq!(calls.get(), 3, "the first profile adopts its alias's reading");
+    assert_eq!(
+        calls.get(),
+        3,
+        "the first profile adopts its alias's reading"
+    );
     assert_eq!(first.used(1305), Some(20.0));
     assert_eq!(first.error, None);
 }
