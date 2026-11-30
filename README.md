@@ -252,6 +252,14 @@ configuration keep the standalone behavior.
   aged or its access token did, or when its login can't be renewed. Then,
   with no account of known room left, the launch may start on an account
   whose quota is unknown, as above.
+- **One-shot calls from scripts.** `aswap run agy --auto -- -p ...` whose
+  input or output isn't a terminal runs agy without a PTY: its stdout and
+  stderr reach yours byte for byte (nothing echoed, no `\r\n`, no terminal
+  queries, the streams kept apart), and piped input is read whole first.
+  If the call hits its limit before writing any answer, aswap runs the same
+  call, with the same input, on the next account; once an answer has begun,
+  the call ends as agy ended it, so a caller never gets two answers. A
+  one-shot call in a terminal, and every interactive session, keep the PTY.
 - **Usage.** Antigravity CLI 1.1.11 and later versions in the 1.x series
   report model quota buckets through their headless `/usage` command,
   without starting a model turn. aswap uses the profile's current access

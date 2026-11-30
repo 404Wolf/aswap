@@ -194,8 +194,20 @@ pub fn run(
             provider, args, &help,
         )?);
     }
+    // A one-shot agy call from a script (its input or output isn't a
+    // terminal) runs without a PTY: a PTY would echo piped input, turn
+    // "\n" into "\r\n", merge stderr into stdout and let agy's own
+    // terminal queries through. Interactive sessions keep the PTY.
+    let pass = auto
+        && provider == Provider::Agy
+        && auto_args.as_ref().is_some_and(|a| a.one_shot)
+        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
     let mut terminal = if auto {
-        let mut terminal = Terminal::open()?;
+        let mut terminal = if pass {
+            Terminal::passthrough()?
+        } else {
+            Terminal::open()?
+        };
         terminal.codex = provider == Provider::Codex;
         terminal.agy = provider == Provider::Agy;
         Some(terminal)
@@ -217,6 +229,8 @@ pub fn run(
         let sticky = &mut auto_args.as_mut().expect("auto model arguments").sticky;
         sticky.extend(["--model".into(), model.clone()]);
     }
+    // Pass-through: a limit hit before any answer runs this same call again.
+    let first_args = launch_args.clone();
     let mut tracker = if let Some(args) = &auto_args {
         Some(crate::session::Tracker::new(
             provider,
@@ -438,7 +452,8 @@ pub fn run(
                 && provider == Provider::Codex
                 && rejected_as.is_none()
                 && wake.due(now());
-            if !unsupported
+            if !pass
+                && !unsupported
                 && auth_restarts < AUTH_RESTARTS
                 && (quota_rotation || (auth_failed && !limited))
                 && !restarts.capped()
@@ -551,7 +566,9 @@ pub fn run(
                 } else {
                     wake.retry(now());
                 }
-                if target.is_some() && !restarts.capped() {
+                // A one-shot call is never stopped midway: it ends, and
+                // its exit decides (see `pass` below).
+                if target.is_some() && !restarts.capped() && !pass {
                     match prepare_live_resume(
                         store,
                         provider,
@@ -666,7 +683,11 @@ pub fn run(
             })?
         {
             store::set_patience(PREPARE_PATIENCE);
+            if pass && (status.success() || terminal.as_ref().is_some_and(Terminal::wrote_output)) {
+                return Ok(status.code().unwrap_or(1));
+            }
             let resume_args = match prepared_resume.take() {
+                _ if pass => first_args.clone(),
                 Some(args) => args,
                 None => prepare_resume(
                     store,
@@ -695,6 +716,11 @@ pub fn run(
         }
         if status.success() && target.is_none() && !expired && !unsupported {
             return Ok(0);
+        }
+        // A one-shot call that finished, or that already began its answer,
+        // ends as the provider did: a caller never gets two answers.
+        if pass && (status.success() || terminal.as_ref().is_some_and(Terminal::wrote_output)) {
+            return Ok(status.code().unwrap_or(1));
         }
         expired |= terminal.as_ref().is_some_and(|t| t.auth_expired);
         let did_limit = limited || expired || unsupported;
@@ -796,6 +822,8 @@ pub fn run(
             return Ok(status.code().filter(|code| *code != 0).unwrap_or(1));
         }
         let resume_args = match prepared_resume {
+            // The same call, with the same input, on the next account.
+            _ if pass => first_args.clone(),
             Some(args) => args,
             None => prepare_resume(
                 store,
@@ -962,7 +990,12 @@ pub fn run(
             wake.retry(now());
         };
         report_quota_fallback(&next, fallback);
-        if quota_wait {
+        if pass {
+            eprintln!(
+                "aswap: {provider}:{} stopped before answering; running the same call on {provider}:{}",
+                account.label, next.label
+            );
+        } else if quota_wait {
             eprintln!(
                 "aswap: quota available on {provider}:{}; resuming the same session{}",
                 next.label,
@@ -1561,6 +1594,10 @@ fn rotation_by(
     }
 }
 fn omit_one_shot(args: &crate::session::AutoArgs, terminal: &mut Option<Terminal>) -> Result<()> {
+    // Pass-through re-runs the whole call, input included.
+    if terminal.as_ref().is_some_and(Terminal::is_passthrough) {
+        return Ok(());
+    }
     if args.one_shot || !std::io::stdin().is_terminal() {
         writeln!(std::io::stderr(), "aswap: automatic restart omitted one-shot initial input/print mode; piped stdin is not replayed").safe("cannot report automatic restart")?;
         if let Some(terminal) = terminal {

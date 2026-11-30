@@ -1,4 +1,5 @@
 //! A Linux PTY keeps the provider's interactive UI intact during supervision.
+//! A one-shot call from a script runs without one (see [`Terminal::passthrough`]).
 use crate::{Error, Result, Safe};
 use std::{
     fs::File,
@@ -40,6 +41,9 @@ pub struct Terminal {
     interrupt: Interrupt,
     master: File,
     slave: File,
+    /// Set for a pass-through terminal (no PTY in between): `master` and
+    /// `slave` are then unused placeholders.
+    pass: Option<Pass>,
     original: Option<libc::termios>,
     input_open: bool,
     started: bool,
@@ -61,6 +65,21 @@ pub struct Terminal {
     /// The terminal's size (rows, columns), for the screen model.
     size: (u16, u16),
 }
+
+/// A one-shot call's plain streams: its stdout and stderr are pipes copied
+/// raw to ours, and piped input, read whole before the first launch, is
+/// written to each launch (so a re-run gets it too).
+struct Pass {
+    input: Option<std::sync::Arc<Vec<u8>>>,
+    out: Option<std::process::ChildStdout>,
+    err: Option<std::process::ChildStderr>,
+    /// stderr's own scanner: rows of the two streams never mix.
+    err_diagnostics: Diagnostics,
+    /// Whether this launch wrote anything to stdout.
+    wrote: bool,
+}
+/// Piped input a pass-through call buffers, at most.
+const PASS_INPUT_MAX: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InputActivity {
@@ -152,6 +171,7 @@ impl Terminal {
             interrupt,
             master,
             slave,
+            pass: None,
             original,
             input_open: true,
             started: false,
@@ -167,7 +187,197 @@ impl Terminal {
             size: (24, 80),
         })
     }
+    /// A terminal without a PTY, for a one-shot call whose input or output
+    /// isn't a terminal: the provider gets plain pipes, its output reaches
+    /// ours byte for byte (nothing echoed, translated or merged), and both
+    /// streams are scanned for notices. Piped input is read whole now (a
+    /// terminal one is inherited), so every launch gets the same input.
+    pub fn passthrough() -> Result<Self> {
+        let interrupt = Interrupt::new()?;
+        let input = if io::stdin().is_terminal() {
+            None
+        } else {
+            let mut input = Vec::new();
+            io::stdin()
+                .lock()
+                .take(PASS_INPUT_MAX + 1)
+                .read_to_end(&mut input)
+                .safe("cannot read piped input")?;
+            if input.len() as u64 > PASS_INPUT_MAX {
+                return Err(Error(
+                    "piped input over 16 MiB; run the provider without --auto",
+                ));
+            }
+            Some(std::sync::Arc::new(input))
+        };
+        let placeholder = || File::open("/dev/null").safe("cannot open /dev/null");
+        Ok(Self {
+            interrupt,
+            master: placeholder()?,
+            slave: placeholder()?,
+            pass: Some(Pass {
+                input,
+                out: None,
+                err: None,
+                err_diagnostics: Diagnostics::default(),
+                wrote: false,
+            }),
+            original: None,
+            input_open: false,
+            started: false,
+            childless: true,
+            diagnostics: Diagnostics::default(),
+            codex: false,
+            agy: false,
+            last_input: None,
+            auth_expired: false,
+            model_unsupported: false,
+            quiet_auth: false,
+            held_auth: Vec::new(),
+            size: (24, 80),
+        })
+    }
+    /// Whether this is a pass-through terminal (no PTY).
+    pub fn is_passthrough(&self) -> bool {
+        self.pass.is_some()
+    }
+    /// Pass-through: whether the provider wrote to stdout since its launch.
+    pub fn wrote_output(&self) -> bool {
+        self.pass.as_ref().is_some_and(|p| p.wrote)
+    }
+    fn spawn_pass(&mut self, command: &mut Command) -> Result<Child> {
+        let input = self.pass.as_ref().and_then(|p| p.input.clone());
+        command
+            .stdin(if input.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::inherit()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let fresh = |old: &mut Diagnostics, codex, agy| Diagnostics {
+            codex,
+            agy,
+            agy_errors: std::mem::take(&mut old.agy_errors),
+            ..Diagnostics::default()
+        };
+        self.diagnostics = fresh(&mut self.diagnostics, self.codex, self.agy);
+        self.last_input = None;
+        self.auth_expired = false;
+        self.model_unsupported = false;
+        self.quiet_auth = false;
+        self.held_auth.clear();
+        let mut child = command.spawn().safe("cannot launch provider")?;
+        let (codex, agy) = (self.codex, self.agy);
+        let pass = self.pass.as_mut().expect("pass-through terminal");
+        pass.err_diagnostics = fresh(&mut pass.err_diagnostics, codex, agy);
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // A writer of its own: the provider may read its input only as
+            // it goes, while we read its output. Dropping it ends the input.
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        }
+        pass.out = child.stdout.take();
+        pass.err = child.stderr.take();
+        pass.wrote = false;
+        self.started = true;
+        self.childless = false;
+        Ok(child)
+    }
+    /// Pass-through: copy what the provider wrote to our own stdout and
+    /// stderr as it is, and scan it. The second result tells whether
+    /// anything was read.
+    fn pump_pass(&mut self, wait_ms: i32) -> Result<(ScreenLimits, bool)> {
+        if self
+            .interrupt
+            .flag
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(Error("provider session interrupted"));
+        }
+        let pass = self.pass.as_mut().expect("pass-through terminal");
+        let mut fds = [
+            libc::pollfd {
+                fd: pass.out.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pass.err.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if fds.iter().all(|fd| fd.fd < 0) {
+            if wait_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+            }
+            return Ok((ScreenLimits::default(), false));
+        }
+        // SAFETY: fds points to two initialized pollfd structs for this call.
+        let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+        if count < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                return Ok((ScreenLimits::default(), true));
+            }
+            return Err(Error("provider output polling failed"));
+        }
+        let mut buffer = [0u8; 8192];
+        let mut limited = ScreenLimits::default();
+        let mut more_output = false;
+        for (index, fd) in fds.iter().enumerate() {
+            if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+            let pass = self.pass.as_mut().expect("pass-through terminal");
+            let read = if index == 0 {
+                pass.out.as_mut().map(|p| p.read(&mut buffer))
+            } else {
+                pass.err.as_mut().map(|p| p.read(&mut buffer))
+            };
+            let n = match read {
+                Some(Ok(n)) => n,
+                Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    more_output = true;
+                    continue;
+                }
+                Some(Err(_)) => return Err(Error("cannot read provider output")),
+                None => continue,
+            };
+            if n == 0 {
+                if index == 0 {
+                    pass.out = None;
+                } else {
+                    pass.err = None;
+                }
+                continue;
+            }
+            more_output = true;
+            let signals = if index == 0 {
+                pass.wrote = true;
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(&buffer[..n])
+                    .safe("cannot forward provider output")?;
+                stdout.flush().safe("cannot flush provider output")?;
+                self.diagnostics.feed(&buffer[..n])
+            } else {
+                let mut stderr = io::stderr().lock();
+                stderr
+                    .write_all(&buffer[..n])
+                    .safe("cannot forward provider output")?;
+                stderr.flush().safe("cannot flush provider output")?;
+                pass.err_diagnostics.feed(&buffer[..n])
+            };
+            limited.merge(self.apply_signals(signals));
+        }
+        Ok((limited, more_output))
+    }
     pub fn spawn(&mut self, command: &mut Command) -> Result<Child> {
+        if self.pass.is_some() {
+            return self.spawn_pass(command);
+        }
         for file in [&self.master, &self.slave] {
             // SAFETY: descriptors are open; prevents retaining the master in exec.
             unsafe {
@@ -236,7 +446,7 @@ impl Terminal {
         Ok(child)
     }
     pub fn discard_piped_input(&mut self) {
-        if !io::stdin().is_terminal() {
+        if self.pass.is_none() && !io::stdin().is_terminal() {
             self.input_open = false;
         }
     }
@@ -259,6 +469,9 @@ impl Terminal {
     }
     /// Forward terminal I/O and inspect a bounded trailing slice for limit errors.
     pub fn pump(&mut self, wait_ms: i32) -> Result<bool> {
+        if self.pass.is_some() {
+            return self.pump_pass(wait_ms).map(|(limits, _)| limits.any());
+        }
         self.pump_inner(wait_ms, !self.childless, None)
             .map(|(limits, _)| limits.any())
     }
@@ -273,10 +486,16 @@ impl Terminal {
         wait_ms: i32,
         child: &mut Child,
     ) -> Result<ScreenLimits> {
-        let mut limits = self
-            .pump_inner(wait_ms, !self.childless, Some(child))
-            .map(|(limits, _)| limits)?;
+        let mut limits = if self.pass.is_some() {
+            self.pump_pass(wait_ms)?.0
+        } else {
+            self.pump_inner(wait_ms, !self.childless, Some(child))
+                .map(|(limits, _)| limits)?
+        };
         limits.notice |= self.diagnostics.agy_settle(AGY_ID_WAIT);
+        if let Some(pass) = &mut self.pass {
+            limits.notice |= pass.err_diagnostics.agy_settle(AGY_ID_WAIT);
+        }
         Ok(limits)
     }
     pub fn child_exited(&mut self) -> Result<bool> {
@@ -285,6 +504,30 @@ impl Terminal {
     pub(crate) fn child_exit_signals(&mut self) -> Result<ScreenLimits> {
         self.childless = true;
         let mut limits = ScreenLimits::default();
+        if self.pass.is_some() {
+            // Read the pipes to their end: the whole answer reaches the
+            // caller. A descendant that keeps one open is given 2 s.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let (observed, more_output) = self.pump_pass(50)?;
+                limits.merge(observed);
+                let pass = self.pass.as_ref().expect("pass-through terminal");
+                let open = pass.out.is_some() || pass.err.is_some();
+                if !open || (!more_output && std::time::Instant::now() >= deadline) {
+                    break;
+                }
+            }
+            let signals = self.diagnostics.finish();
+            limits.merge(self.apply_signals(signals));
+            let signals = self
+                .pass
+                .as_mut()
+                .expect("pass-through terminal")
+                .err_diagnostics
+                .finish();
+            limits.merge(self.apply_signals(signals));
+            return Ok(limits);
+        }
         // The slave stays open for reuse. Drain queued output before treating
         // the final unterminated row as complete. Bound the drain in case a
         // descendant still holds the slave and keeps writing after child exit.
@@ -303,10 +546,16 @@ impl Terminal {
     /// must not queue up in the PTY and replay when the session resumes.
     pub fn wait_for_restart(&mut self, wait_ms: i32) -> Result<()> {
         self.childless = true;
+        if self.pass.is_some() {
+            return self.pump_pass(wait_ms).map(|_| ());
+        }
         self.pump_inner(wait_ms, false, None).map(|_| ())
     }
 
     pub(crate) fn input_activity(&self) -> InputActivity {
+        if self.pass.is_some() {
+            return InputActivity::default();
+        }
         let mut input = libc::pollfd {
             fd: if self.input_open { 0 } else { -1 },
             events: libc::POLLIN,
