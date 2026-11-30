@@ -645,3 +645,60 @@ fn go_style_single_dash_flags_are_read_like_double_dash_ones() {
             .one_shot
     );
 }
+
+#[test]
+fn a_sync_never_waits_for_a_busy_agy_account() {
+    let _ = child("busy_sync_child", "none");
+}
+#[test]
+fn busy_sync_child() {
+    if !is_child("busy_sync_child") {
+        return;
+    }
+    use fs2::FileExt;
+    let store = two_accounts();
+    let state = store.load().unwrap();
+    let one = store.account(&state, Provider::Agy, Some("one")).unwrap();
+    let profile = store
+        .profile(Provider::Agy, "one")
+        .unwrap()
+        .join(Provider::Agy.auth_file());
+    let mut view = aswap::shared::View::prepare(&store, &one).unwrap();
+    let in_view = view.path.join(Provider::Agy.auth_file());
+    // A first renewal in the view is written back (and creates the lock).
+    store::json_write(&in_view, &login("one@example.com", "2099-01-01T00:00:00Z")).unwrap();
+    view.sync(&store, &one).unwrap();
+    let lock = fs::read_dir(&store.root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("agy-") && name.ends_with(".refresh.lock")
+        })
+        .expect("the account's refresh lock");
+    // While something holds it, a sync holding the store lock must not
+    // wait for it (lock order: refresh lock before the store lock).
+    let held = fs::File::open(&lock).unwrap();
+    held.lock_exclusive().unwrap();
+    let newest = login("one@example.com", "2099-06-01T00:00:00Z");
+    store::json_write(&in_view, &newest).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = view.path.clone();
+    std::thread::spawn(move || {
+        let result = view.sync(&store, &one).map_err(|e| e.to_string());
+        let _ = tx.send((result, view, store, one));
+    });
+    let (result, mut view, store, one) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a sync waited on the refresh lock while holding the store lock");
+    result.unwrap();
+    // Held: the view keeps the newer login; the profile still has the first.
+    let kept: Value = store::json_read(&path.join(Provider::Agy.auth_file())).unwrap();
+    assert_eq!(kept, newest);
+    let saved: Value = store::json_read(&profile).unwrap();
+    assert_eq!(saved["token"]["expiry"], "2099-01-01T00:00:00Z");
+    FileExt::unlock(&held).unwrap();
+    view.sync(&store, &one).unwrap();
+    let saved: Value = store::json_read(&profile).unwrap();
+    assert_eq!(saved["token"]["expiry"], "2099-06-01T00:00:00Z");
+}

@@ -75,6 +75,19 @@ enum Action {
         #[arg(long)]
         force: bool,
     },
+    /// Sign an existing profile in again: runs the provider's own login
+    /// (`claude auth login`, `codex login`) in a fresh private directory and
+    /// saves the new login to that profile only, keeping its label,
+    /// settings and history. Running sessions on it get the new login.
+    /// agy isn't supported: sign in inside `aswap run agy` instead.
+    Reauth {
+        provider: Provider,
+        label: String,
+        /// Accept a login of a different account than the profile had (its
+        /// usage reading is dropped).
+        #[arg(long)]
+        allow_different: bool,
+    },
     /// Rename a stored label, its usage cache and retained sessions.
     Rename {
         provider: Provider,
@@ -643,6 +656,31 @@ fn execute(cli: Cli) -> Result<i32> {
                         replaced.display()
                     ),
                 },
+            )?;
+        }
+        Action::Reauth {
+            provider,
+            label,
+            allow_different,
+        } => {
+            let store = view.for_provider(provider)?;
+            let done = aswap::provider::reauth(&store, provider, &label, allow_different)?;
+            let changed = match &done.previous_identity {
+                Some(before) => format!(" (account {before} -> {})", done.identity),
+                None => format!(" (account {})", done.identity),
+            };
+            output(
+                &json!({
+                    "reauthed": done.account,
+                    "identity": done.identity,
+                    "previous_identity": done.previous_identity,
+                    "replaced_login_backup": done.replaced_login_backup,
+                }),
+                cli.json,
+                format!(
+                    "Signed in {provider}:{label} again{changed}; the replaced login is in {}",
+                    done.replaced_login_backup.display()
+                ),
             )?;
         }
         Action::Rename { provider, old, new } => {

@@ -435,7 +435,12 @@ fn back_up(
     }
     store::json_write(&backup.path().join(BACKUP_NOTE), note)?;
     let backup = backup.keep();
-    prune_backups(&backups, &backup);
+    if matches!(
+        prefix,
+        "before-switch-" | "before-reauth-" | VIEW_LOGIN_HELD | VIEW_LOGIN_KEPT
+    ) {
+        prune_backups(&backups, &backup, prefix);
+    }
     Ok(backup)
 }
 /// A profile's login and config, and its authoritative account key.
@@ -538,18 +543,137 @@ fn preserve_live(
     }
     Ok(())
 }
-/// Keep the newest `LIVE_BACKUPS` backups (and `keep`).
-fn prune_backups(dir: &std::path::Path, keep: &std::path::Path) {
+/// What became of a provider login made inside a run's launch view.
+#[derive(Debug)]
+pub(crate) enum ViewLogin {
+    /// It is the profile's login now.
+    Installed,
+    /// Not saved yet (a token refresh or pending rotation holds the
+    /// account, or saving failed); the next sync tries again.
+    Held(&'static str),
+    /// Never saved: not provably this profile's account, or this host takes
+    /// its logins from another.
+    Refused(&'static str),
+}
+/// A complete provider login in a launch view, as a native login writes
+/// it: one with a real refresh token. aswap's own launch copy never has
+/// one (Codex's is empty, Claude's holds [`crate::refresh::OWNER_MANAGED`]),
+/// so a launch copy is never mistaken for a login.
+pub(crate) fn native_login(provider: Provider, auth: &Value) -> bool {
+    if provider == Provider::Agy {
+        return false;
+    }
+    let (refresh, access) = tokens(provider, auth);
+    access.is_some() && refresh.is_some_and(|r| r != crate::refresh::OWNER_MANAGED)
+}
+/// The profile login a view login would become: the profile's file with
+/// only the provider's own login replaced (Claude's MCP OAuth in the view
+/// is the store-wide record's), or the view's login when there is none.
+fn as_profile_login(provider: Provider, saved: Option<&Value>, login: &Value) -> Value {
+    match (provider, saved) {
+        (Provider::Claude, Some(saved)) => {
+            let mut next = saved.clone();
+            next["claudeAiOauth"] = login["claudeAiOauth"].clone();
+            next
+        }
+        (Provider::Claude, None) => {
+            serde_json::json!({"claudeAiOauth": login["claudeAiOauth"].clone()})
+        }
+        _ => login.clone(),
+    }
+}
+/// Backs up a login made inside `account`'s view that wasn't saved:
+/// `held` ones (to be saved later) and the rest have separate budgets.
+pub(crate) fn back_up_view_login(
+    store: &Store,
+    account: &Account,
+    login: &Value,
+    config: &Value,
+    held: bool,
+) -> Result<PathBuf> {
+    let provider = account.provider;
+    let saved = stored(store, account).ok().map(|(saved, _)| saved);
+    let next = as_profile_login(provider, saved.as_ref(), login);
+    back_up(
+        store,
+        provider,
+        if held {
+            VIEW_LOGIN_HELD
+        } else {
+            VIEW_LOGIN_KEPT
+        },
+        &serde_json::to_vec(&next).safe("cannot encode the run's login")?,
+        (provider == Provider::Claude).then_some(config),
+        &BackupNote {
+            label: Some(account.label.clone()),
+            profile_credential: saved.as_ref().and_then(|s| credential(provider, s)),
+            profile_pair: saved.as_ref().and_then(|s| credential_pair(provider, s)),
+        },
+    )
+}
+/// Saves a login made inside `account`'s launch view (`login`, with the
+/// view's Claude `config`) as that profile's login, when it provably is the
+/// same account. It backs nothing up (the caller does, once). Caller holds
+/// the store lock and no launch-view lock (the install hands the new login
+/// to every view of the account).
+pub(crate) fn adopt_view_login(
+    store: &Store,
+    account: &Account,
+    login: &Value,
+    config: &Value,
+) -> Result<ViewLogin> {
+    let provider = account.provider;
+    let bytes = serde_json::to_vec(login).safe("cannot encode the run's login")?;
+    validate_auth(provider, &bytes)?;
+    if !native_login(provider, login) {
+        return Err(Error("not a provider login"));
+    }
+    let (saved, saved_key) = stored(store, account)?;
+    let next = as_profile_login(provider, Some(&saved), login);
+    if credential_pair(provider, &next) == credential_pair(provider, &saved) {
+        return Ok(ViewLogin::Installed);
+    }
+    if crate::coordination::follower(store)? {
+        return Ok(ViewLogin::Refused(
+            "this host takes its logins from another; sign in there",
+        ));
+    }
+    let key = crate::identity::account_key(provider, login, config);
+    if saved_key.is_none() || key.is_none() {
+        return Ok(ViewLogin::Refused("aswap can't tell which account it is"));
+    }
+    if key != saved_key {
+        return Ok(ViewLogin::Refused("it is a different account"));
+    }
+    // Under the store lock: only try (lock order).
+    let Some(_refresh) = store.try_refresh_lock(account)? else {
+        return Ok(ViewLogin::Held(
+            "a token refresh of that account is running",
+        ));
+    };
+    let aliases = crate::refresh::aliases(store, account)?;
+    if crate::refresh::pending_exists(store, account)
+        || crate::refresh::require_clear_aliases(store, &aliases).is_err()
+    {
+        return Ok(ViewLogin::Held("that account has a rotation pending"));
+    }
+    if crate::refresh::install_login(store, account, &aliases, &next).is_err() {
+        return Ok(ViewLogin::Held("saving it failed"));
+    }
+    Ok(ViewLogin::Installed)
+}
+/// Backups of logins made inside a run: ones to be saved later, and ones
+/// never saved (separate budgets, so refusals never prune a held login).
+const VIEW_LOGIN_HELD: &str = "view-login-held-";
+const VIEW_LOGIN_KEPT: &str = "view-login-kept-";
+/// Keep the newest `LIVE_BACKUPS` backups named `prefix` (and `keep`).
+fn prune_backups(dir: &std::path::Path, keep: &std::path::Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut backups: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
         .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("before-switch-")
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     backups.sort();
@@ -652,6 +776,242 @@ pub fn restore(
     }
     crate::refresh::install_login(store, &account, &aliases, &backup)?;
     Ok((account, Some(replaced)))
+}
+/// What `aswap reauth` did.
+#[derive(Debug, serde::Serialize)]
+pub struct Reauth {
+    pub account: Account,
+    /// The new login's account, as a short hash.
+    pub identity: String,
+    /// The profile's account before, as a short hash, when it was another.
+    pub previous_identity: Option<String>,
+    /// Where the replaced login was backed up.
+    pub replaced_login_backup: PathBuf,
+}
+/// The lock a running reauth holds inside its private login directory.
+const REAUTH_LOCK: &str = ".aswap-reauth.lock";
+/// Removes private login directories an interrupted reauth left behind:
+/// each one whose lock no running reauth holds.
+fn sweep_reauth_dirs(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // A directory under a minute old may be a reauth just starting.
+        let young = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_none_or(|age| age.as_secs() < 60);
+        if young {
+            continue;
+        }
+        let free = match std::fs::OpenOptions::new()
+            .write(true)
+            .open(path.join(REAUTH_LOCK))
+        {
+            Ok(lock) => fs2::FileExt::try_lock_exclusive(&lock).is_ok(),
+            // Never locked: left before its lock was taken.
+            Err(_) => true,
+        };
+        if free && path.starts_with(parent) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+/// An account key, shortened for display: never an email or a token.
+fn short(key: &str) -> String {
+    key.chars().take(8).collect()
+}
+/// `aswap reauth <provider> <label> [--allow-different]`: runs the
+/// provider's own login (`claude auth login`, `codex login`) in a fresh
+/// private directory, then installs the new login as that profile's,
+/// keeping its label, settings and history. A login of another account
+/// is refused unless `allow_different`. Running sessions of the account
+/// get the new login as a token refresh would hand it out.
+pub fn reauth(
+    store: &Store,
+    provider: Provider,
+    label: &str,
+    allow_different: bool,
+) -> Result<Reauth> {
+    if provider == Provider::Agy {
+        return Err(Error(
+            "agy signs in inside its own session: run `aswap run agy` on that account and sign in there; a newer login there is saved to the profile",
+        ));
+    }
+    let account = {
+        let _lock = store.lock()?;
+        let state = store.load()?;
+        store.account(&state, provider, Some(label))?
+    };
+    if crate::coordination::follower(store)? {
+        return Err(Error(
+            "this host takes its logins from another; run aswap reauth there",
+        ));
+    }
+    // A fresh private directory for the provider's own login: never the
+    // profile, a view or the live home. It holds its own lock while in use;
+    // ones left by an interrupted reauth are removed.
+    let parent = store.root.join("reauth");
+    store::private_dir(&parent)?;
+    sweep_reauth_dirs(&parent);
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{provider}-"))
+        .tempdir_in(&parent)
+        .safe("cannot create a private login directory")?;
+    let in_use = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.path().join(REAUTH_LOCK))
+        .safe("cannot lock the private login directory")?;
+    fs2::FileExt::lock_exclusive(&in_use).safe("cannot lock the private login directory")?;
+    if provider == Provider::Claude {
+        store::json_write(
+            &dir.path().join(".claude.json"),
+            &serde_json::json!({"hasCompletedOnboarding": true}),
+        )?;
+    } else {
+        store::atomic(
+            &dir.path().join("config.toml"),
+            b"cli_auth_credentials_store = \"file\"\n",
+        )?;
+    }
+    let mut command = provider.command(dir.path());
+    command.args(match provider {
+        Provider::Claude => &["auth", "login"][..],
+        _ => &["login"][..],
+    });
+    // Ctrl-C belongs to the login: aswap ignores it meanwhile, so it
+    // still cleans up; the login itself gets the default.
+    // SAFETY: signal() only changes this process's disposition; the
+    // pre_exec hook runs in the forked child, where signal() is
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let status = command.status();
+    unsafe {
+        libc::signal(libc::SIGINT, previous);
+    }
+    let status = status.safe("cannot start the provider's login")?;
+    if !status.success() {
+        return Err(Error(
+            "the provider's login did not finish; nothing changed",
+        ));
+    }
+    let path = dir.path().join(provider.auth_file());
+    if !path.exists() {
+        return Err(Error(match provider {
+            Provider::Codex => {
+                "codex saved no login file (it may have used the keyring); nothing changed"
+            }
+            _ => "the provider's login saved no login file; nothing changed",
+        }));
+    }
+    let bytes = store::read_private(&path)?;
+    validate_auth(provider, &bytes)?;
+    let login: Value =
+        serde_json::from_slice(&bytes).safe("invalid login JSON; contents redacted")?;
+    if !native_login(provider, &login) {
+        return Err(Error("the new login has no refresh token; nothing changed"));
+    }
+    let config: Value = store::json_read(&dir.path().join(".claude.json"))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let key = crate::identity::account_key(provider, &login, &config).ok_or(Error(
+        "aswap can't tell which account the new login is; nothing changed",
+    ))?;
+    // The refresh lock first, then the store lock (lock order).
+    let _refresh = store.refresh_lock(&account)?;
+    let _lock = store.lock()?;
+    let state = store.load()?;
+    let account = store.account(&state, provider, Some(label))?;
+    let (saved, saved_key) = stored(store, &account)?;
+    let same = saved_key.as_deref() == Some(key.as_str());
+    if !same {
+        eprintln!(
+            "aswap: the new login is account {}; {provider}:{label} was {}",
+            short(&key),
+            saved_key.as_deref().map_or("unknown".into(), short)
+        );
+        if !allow_different {
+            return Err(Error(
+                "the new login is a different account; nothing changed (--allow-different replaces it)",
+            ));
+        }
+    }
+    // Only the same account's aliases share its login.
+    let aliases = if same {
+        let aliases = crate::refresh::aliases(store, &account)?;
+        crate::refresh::require_clear_aliases(store, &aliases)?;
+        aliases
+    } else {
+        Vec::new()
+    };
+    let profile = store.profile(provider, label)?;
+    let own_config = profile.join(".claude.json");
+    let current_config: Option<Value> = store::json_read(&own_config).ok();
+    let replaced = back_up(
+        store,
+        provider,
+        "before-reauth-",
+        &store::read_private(&profile.join(provider.auth_file()))?,
+        current_config.as_ref(),
+        &BackupNote {
+            label: Some(label.to_owned()),
+            profile_credential: credential(provider, &saved),
+            profile_pair: credential_pair(provider, &saved),
+        },
+    )?;
+    let mut next = saved.clone();
+    match provider {
+        // The rest of the profile's file (MCP OAuth of older releases) stays.
+        Provider::Claude => next["claudeAiOauth"] = login["claudeAiOauth"].clone(),
+        _ => next = login,
+    }
+    crate::refresh::forget_backoff(store, &account);
+    // The login first, then its account fields. If those can't be written,
+    // the replaced login goes back, so the profile never holds one
+    // account's login under another's fields.
+    crate::refresh::install_login(store, &account, &aliases, &next)?;
+    let fields = (|| -> Result<()> {
+        if provider != Provider::Claude {
+            return Ok(());
+        }
+        // The new login's account fields replace the profile's; its other
+        // settings stay.
+        let mut merged = current_config.unwrap_or_else(|| serde_json::json!({}));
+        if let Some(object) = merged.as_object_mut() {
+            object.retain(|k, _| !crate::shared::account_key(k));
+            if let Some(fresh) = crate::shared::account_config(&config).as_object() {
+                object.extend(fresh.clone());
+            }
+        }
+        store::json_write(&own_config, &merged)
+    })();
+    if let Err(error) = fields {
+        let _ = crate::refresh::install_login(store, &account, &aliases, &saved);
+        return Err(error);
+    }
+    // Keyed by the account the profile names now.
+    crate::refresh::forget_backoff(store, &account);
+    crate::usage::login_replaced(store, &account, same)?;
+    Ok(Reauth {
+        account,
+        identity: short(&key),
+        previous_identity: (!same).then(|| saved_key.as_deref().map_or("unknown".into(), short)),
+        replaced_login_backup: replaced,
+    })
 }
 fn require_native_credential_writes(store: &Store) -> Result<()> {
     if store.legacy_compatibility() {

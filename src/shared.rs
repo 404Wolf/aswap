@@ -413,6 +413,26 @@ pub(crate) fn view_lock_path(view: &Path) -> PathBuf {
     name.push(".lock");
     PathBuf::from(name)
 }
+/// In a view (private: never shared or kept): touched each time aswap
+/// writes the view's login, so a config the provider wrote after it can be
+/// told from one left from before. Another run's aswap may write a view (a
+/// hand-out), so this is a file, not process state.
+fn auth_written_path(view: &Path) -> PathBuf {
+    view.join(".auth-written")
+}
+fn mark_auth_written(view: &Path) -> Result<()> {
+    let path = auth_written_path(view);
+    store::no_links(&path)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+        .safe("cannot mark the launch view's login")
+}
 fn view_lock(view: &Path, create: bool) -> Result<File> {
     let path = view_lock_path(view);
     store::no_links(&path)?;
@@ -432,6 +452,11 @@ fn carry(lock: &File, account: &Account) -> Result<()> {
     lock.set_len(0).safe("cannot record launch view account")?;
     lock.write_all_at(account.label.as_bytes(), 0)
         .safe("cannot record launch view account")
+}
+/// The label of the account a view carries, read without locking it.
+fn carried(view: &Path) -> Option<String> {
+    let label = fs::read_to_string(view_lock_path(view)).ok()?;
+    (!label.is_empty()).then_some(label)
 }
 fn carries(mut lock: &File, account: &Account) -> bool {
     let mut label = String::new();
@@ -480,6 +505,11 @@ fn hand_to(view: &Path, account: &Account, fresh: &Value) -> Result<bool> {
     }
     let path = view.join(account.provider.auth_file());
     let seen: Value = store::json_read(&path)?;
+    // A login made in that run and not saved yet: its own sync saves or
+    // backs it up first, then takes the new login.
+    if crate::provider::native_login(account.provider, &seen) {
+        return Ok(false);
+    }
     let mut next = fresh.clone();
     if account.provider == Provider::Claude
         && let Some(next) = next.as_object_mut()
@@ -493,6 +523,9 @@ fn hand_to(view: &Path, account: &Account, fresh: &Value) -> Result<bool> {
     if seen == next {
         return Ok(false);
     }
+    // The mark first: one that fails stops the write, and one written for
+    // a write that then fails only makes the view's config vouch later.
+    mark_auth_written(view)?;
     replace_view_auth(
         &path,
         &serde_json::to_vec(&next).safe("cannot encode launch auth")?,
@@ -640,6 +673,16 @@ pub(crate) fn shared_home(root: &Path, provider: Provider, mut home: PathBuf) ->
     }
     Err(Error("provider home is a chain of aswap launch views"))
 }
+/// What a login made in a view needs from the view now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Nothing: none, saved, or refused and backed up.
+    Free,
+    /// The view keeps it (held or not settled yet; backed up when it had to be).
+    Kept,
+    /// The view keeps it and it is the only copy: its backup failed.
+    Unsaved,
+}
 /// A private auth/config view; actual history lives in the caller's home.
 pub struct View {
     pub path: PathBuf,
@@ -656,9 +699,24 @@ pub struct View {
     /// The canonical profile auth this view last copied; a different stamp
     /// means the owner rotated or a follower installed a new token.
     auth_stamp: Option<Stamp>,
+    /// Backups of logins made in this view that weren't saved, by
+    /// credential, so each is backed up once.
+    kept_logins: BTreeMap<String, PathBuf>,
+    /// Logins (by credential) already reported.
+    reported_logins: BTreeSet<String>,
+    /// A login seen once whose credential and account may not have both
+    /// landed yet (credential, account): saved only when the next sync sees
+    /// the same pair.
+    unsettled_login: Option<(String, Option<String>, std::time::Instant)>,
+    /// How long a login and its account must stay the same before it is
+    /// saved ([`LOGIN_SETTLE`]).
+    login_settle: std::time::Duration,
     _lifetime: File,
 }
 pub(crate) const VIEW_LIFETIME_LOCK: &str = ".aswap-active";
+/// How long a login made in a run, and its account, must stay the same
+/// before it is saved.
+pub const LOGIN_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 impl Drop for View {
     /// An agy view holds a refresh-capable login (agy refreshes it there);
     /// it goes when the run ends, after its last write-back.
@@ -821,6 +879,10 @@ impl View {
             managed: BTreeSet::new(),
             stamps: BTreeMap::new(),
             auth_stamp: None,
+            kept_logins: BTreeMap::new(),
+            reported_logins: BTreeSet::new(),
+            unsettled_login: None,
+            login_settle: LOGIN_SETTLE,
             _lifetime: lifetime,
         };
         for name in names {
@@ -864,6 +926,9 @@ impl View {
             auth = with_mcp(auth, &self.merge_mcp(store, seen.as_ref())?);
         }
         let auth = serde_json::to_vec(&auth).safe("cannot encode launch auth")?;
+        // The mark first (see hand_to), so a failed mark never leaves the
+        // new login under the previous account's label.
+        mark_auth_written(&self.path)?;
         store::atomic(&auth_path, &auth)?;
         carry(&lock, account)?;
         drop(lock);
@@ -891,6 +956,8 @@ impl View {
                 .or_insert(Value::Bool(true));
             self.account_baseline = account_config(&config);
             store::json_write(&self.path.join(".claude.json"), &config)?;
+            // aswap's own config write vouches for nothing: mark after it.
+            mark_auth_written(&self.path)?;
         }
         Ok(())
     }
@@ -919,11 +986,160 @@ impl View {
     }
     pub fn select(&mut self, store: &Store, account: &Account) -> Result<()> {
         let _lock = store.lock()?;
+        // A login made in this view for the account it carried is saved
+        // (or backed up) before the switch replaces it.
+        if let Some(previous) = carried(&self.path) {
+            let previous = Account {
+                provider: self.provider,
+                label: previous,
+            };
+            if self.save_native_login(store, &previous, true)? == Hold::Unsaved {
+                return Err(Error(
+                    "this run's login is neither saved nor backed up; not switching accounts",
+                ));
+            }
+        }
         self.select_locked(store, account)
     }
+    /// A provider login made in this view (`claude auth login`, `codex
+    /// login`): saved to the profile when it is provably the same account,
+    /// otherwise backed up and reported once. Returns whether the view must
+    /// keep it for now ([`Hold`]: held or not settled yet, and the next sync
+    /// tries again; or its backup failed, so it is the only copy). A launch copy is never taken for a login. With `last` (the
+    /// run ends, or the view switches account) a login that can't be saved
+    /// now is backed up and reported, so it is never lost.
+    fn save_native_login(&mut self, store: &Store, account: &Account, last: bool) -> Result<Hold> {
+        if !matches!(self.provider, Provider::Claude | Provider::Codex) {
+            return Ok(Hold::Free);
+        }
+        let provider = self.provider;
+        let label = &account.label;
+        let auth_path = self.path.join(provider.auth_file());
+        if provider == Provider::Codex && !auth_path.exists() {
+            if self.reported_logins.insert(String::new()) {
+                eprintln!(
+                    "aswap: this run's Codex login file was removed (a logout, or a login Codex saved outside its file store, such as the keyring). aswap can't save that login; sign in again with: aswap reauth codex {label}"
+                );
+            }
+            return Ok(Hold::Free);
+        }
+        let Ok(login) = store::json_read::<Value>(&auth_path) else {
+            return Ok(Hold::Free);
+        };
+        if !provider::native_login(provider, &login) {
+            self.unsettled_login = None;
+            return Ok(Hold::Free);
+        }
+        let config_path = self.path.join(".claude.json");
+        let config = if provider == Provider::Claude {
+            store::json_read(&config_path).unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        };
+        let note = provider::credential_pair(provider, &login).unwrap_or_default();
+        let key = crate::identity::account_key(provider, &login, &config);
+        // Claude writes the account, then the login (at a sign-in and at
+        // its own refreshes), and rewrites its config all the time. So a
+        // login is settled only once the same login and account have been
+        // seen for LOGIN_SETTLE of monotonic time, with the config written
+        // after aswap last wrote this view's login (a config from before
+        // never vouches for a login). Codex's login names its own account.
+        let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+        let since = match &self.unsettled_login {
+            Some((seen, seen_key, at)) if *seen == note && *seen_key == key => *at,
+            _ => {
+                let now = std::time::Instant::now();
+                self.unsettled_login = Some((note.clone(), key.clone(), now));
+                now
+            }
+        };
+        let settled = provider == Provider::Codex
+            || (modified(&config_path)
+                .zip(modified(&auth_written_path(&self.path)))
+                .is_some_and(|(config, written)| config > written)
+                && since.elapsed() >= self.login_settle);
+        let outcome = if settled {
+            self.unsettled_login = None;
+            match provider::adopt_view_login(store, account, &login, &config) {
+                Ok(outcome) => outcome,
+                Err(_) => provider::ViewLogin::Held("aswap couldn't check it"),
+            }
+        } else {
+            if !last {
+                return Ok(Hold::Kept);
+            }
+            provider::ViewLogin::Held("its account wasn't written yet")
+        };
+        let (held, why) = match outcome {
+            provider::ViewLogin::Installed => {
+                self.reported_logins.remove(&note);
+                return Ok(Hold::Free);
+            }
+            provider::ViewLogin::Held(why) => (true, why),
+            provider::ViewLogin::Refused(why) => (false, why),
+        };
+        let backup = match self.kept_logins.get(&note) {
+            Some(backup) => backup.clone(),
+            None => {
+                match provider::back_up_view_login(store, account, &login, &config, held) {
+                    Ok(backup) => {
+                        self.kept_logins.insert(note.clone(), backup.clone());
+                        backup
+                    }
+                    Err(e) => {
+                        // Never silent: the login is still in the view.
+                        if self.reported_logins.insert(format!("{note}:unsaved")) || last {
+                            eprintln!(
+                                "aswap: the {provider} login made in this run couldn't be saved to {provider}:{label} ({why}) or backed up ({e}); it is still in {}",
+                                auth_path.display()
+                            );
+                        }
+                        // Kept in the view, so nothing overwrites it.
+                        return Ok(Hold::Unsaved);
+                    }
+                }
+            }
+        };
+        if self.reported_logins.insert(note) || (held && last) {
+            let backup = backup.display();
+            if held {
+                eprintln!(
+                    "aswap: the {provider} login made in this run isn't saved to {provider}:{label} yet ({why}); it is kept in {backup}. {}aswap restore {provider} {label} --from {backup}",
+                    if last {
+                        "Save it with: "
+                    } else {
+                        "The next sync tries again; if this run ends first, save it with: "
+                    }
+                );
+            } else {
+                eprintln!(
+                    "aswap: the {provider} login made in this run was not saved to {provider}:{label}: {why}. It is in {backup}; to replace that profile's login, use: aswap reauth {provider} {label}"
+                );
+            }
+        }
+        Ok(if held { Hold::Kept } else { Hold::Free })
+    }
+    /// The run's last sync, as it ends: a login made in it that can't be
+    /// saved now is backed up and reported rather than left behind.
+    pub fn sync_last(&mut self, store: &Store, account: &Account) -> Result<()> {
+        self.sync_with(store, account, true)
+    }
+    /// How long a login made in the view must stay unchanged before it is
+    /// saved (tests only shorten it).
+    #[doc(hidden)]
+    pub fn set_login_settle(&mut self, settle: std::time::Duration) {
+        self.login_settle = settle;
+    }
     pub fn sync(&mut self, store: &Store, account: &Account) -> Result<()> {
+        self.sync_with(store, account, false)
+    }
+    fn sync_with(&mut self, store: &Store, account: &Account, last: bool) -> Result<()> {
         let _lock = store.lock()?;
         let profile = store.profile(account.provider, &account.label)?;
+        // A login made inside the run is saved first (it hands the new login
+        // to every view, this one included, so no view lock is held), or
+        // kept in the view until it can be.
+        let keep_login = self.save_native_login(store, account, last)? != Hold::Free;
         // Read the profile and write the view under the view's lock, so a
         // hand-out cannot land in between and be rolled back to the old token.
         let held = view_lock(&self.path, true)?;
@@ -938,19 +1154,25 @@ impl View {
         // agy refreshes its own login in the view. Adopt a newer one into
         // the profile under the profile's refresh lock, rather than roll the
         // view back to the older login.
+        // Under the store lock the refresh lock is only tried (lock order):
+        // while it is busy the view keeps its newer login for the next sync.
+        let mut agy_busy = false;
         if self.provider == Provider::Agy
             && let Some(view) = seen.as_ref()
             && crate::agy::newer_view_login(view, &canonical).is_some()
         {
-            let _refresh = store.refresh_lock(account)?;
-            let path = profile.join(account.provider.auth_file());
-            let current: Value = store::json_read(&path)?;
-            if let Some(newer) = crate::agy::newer_view_login(view, &current) {
-                store::json_write(&path, &newer)?;
-                canonical = newer;
-                observed = stamp(&path);
+            if let Some(_refresh) = store.try_refresh_lock(account)? {
+                let path = profile.join(account.provider.auth_file());
+                let current: Value = store::json_read(&path)?;
+                if let Some(newer) = crate::agy::newer_view_login(view, &current) {
+                    store::json_write(&path, &newer)?;
+                    canonical = newer;
+                    observed = stamp(&path);
+                } else {
+                    canonical = current;
+                }
             } else {
-                canonical = current;
+                agy_busy = true;
             }
         }
         let mut auth = crate::refresh::launch_auth(account.provider, &canonical);
@@ -961,9 +1183,11 @@ impl View {
         // after the read above: that edit merges on the next pass instead.
         // An unreadable agy login is mid-write by agy itself: never write
         // over it; the next tick sees the finished file.
-        let mid_write = self.provider == Provider::Agy && seen.is_none();
+        let mid_write =
+            (self.provider == Provider::Agy && seen.is_none()) || keep_login || agy_busy;
         if !mid_write && seen.as_ref() != Some(&auth) {
             if store::json_read::<Value>(&auth_path).ok() == seen {
+                mark_auth_written(&self.path)?;
                 store::json_write(&auth_path, &auth)?;
                 self.auth_stamp = observed;
             } else if let Some(native) = seen.as_ref().and_then(|s| s.get(MCP_OAUTH)) {
@@ -984,9 +1208,19 @@ impl View {
                 } else {
                     json!({})
                 };
-                merge_changes(&self.account_baseline, &after, &mut current);
-                store::json_write(&own, &current)?;
-                self.account_baseline = after;
+                // The account fields merge back only while the view names
+                // the profile's own account: a logout (no account) or a
+                // login of another account inside the run never changes
+                // the account the profile records.
+                let identity =
+                    |c: &Value| crate::identity::account_key(Provider::Claude, &json!({}), c);
+                let own_account =
+                    identity(&after).is_some() && identity(&after) == identity(&current);
+                if own_account {
+                    merge_changes(&self.account_baseline, &after, &mut current);
+                    store::json_write(&own, &current)?;
+                    self.account_baseline = after;
+                }
             }
             let after = shared_config(&config);
             let mut current = read_config(&self.config_path)?;

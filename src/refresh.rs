@@ -613,6 +613,20 @@ pub(crate) fn install_login(
     discard_pending(store, account);
     Ok(())
 }
+/// Drops the account's token-refresh failure backoff (a new login starts
+/// clean). Keyed by the profile's identity as it is now.
+pub(crate) fn forget_backoff(store: &Store, account: &Account) {
+    let Ok(profile) = store.profile(account.provider, &account.label) else {
+        return;
+    };
+    let identity = crate::identity::read(account.provider, &profile).unwrap_or_default();
+    let key = identity.lock_key().unwrap_or_else(|| account.label.clone());
+    let _ = std::fs::remove_file(
+        store
+            .root
+            .join(format!("{}-{key}.refresh-backoff.json", account.provider)),
+    );
+}
 /// Install pending auth under the refresh lock before a rename.
 pub(crate) fn settle_pending(store: &Store, account: &Account) -> crate::Result<()> {
     if store.legacy_compatibility() {
@@ -771,6 +785,9 @@ pub fn access_only(provider: Provider, auth: &Value) -> Value {
     auth
 }
 
+/// The refresh token a Claude launch copy carries in place of the real one.
+pub const OWNER_MANAGED: &str = "aswap-owner-managed";
+
 /// Native Claude's 401 recovery first requires a nonempty refresh field, then
 /// reloads a changed access token from disk. A public non-credential sentinel
 /// enables that reload path without distributing a refresh-capable token.
@@ -784,7 +801,7 @@ pub fn launch_auth(provider: Provider, auth: &Value) -> Value {
     let mut auth = access_only(provider, auth);
     if provider == Provider::Claude {
         if let Some(o) = auth.get_mut("claudeAiOauth").and_then(Value::as_object_mut) {
-            o.insert("refreshToken".into(), json!("aswap-owner-managed"));
+            o.insert("refreshToken".into(), json!(OWNER_MANAGED));
             if let Some(expiry) = o.get("expiresAt").and_then(Value::as_u64) {
                 o.insert("expiresAt".into(), json!(expiry.saturating_add(86400000)));
             }
