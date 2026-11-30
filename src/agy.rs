@@ -499,6 +499,16 @@ pub(crate) fn renewal_may_ask(store: &store::Store, account: &store::Account, at
         && at >= state.attempted_at.saturating_add(RENEW_INTERVAL)
 }
 
+/// When this account's renewal may try again: RENEW_INTERVAL after its last
+/// attempt (0: never attempted).
+pub(crate) fn renewal_retry_at(store: &store::Store, account: &store::Account) -> u64 {
+    store
+        .profile(account.provider, &account.label)
+        .ok()
+        .and_then(|p| store::json_read::<RenewState>(&p.join(RENEW_STATE)).ok())
+        .map_or(0, |state| state.attempted_at.saturating_add(RENEW_INTERVAL))
+}
+
 /// Renew an agy account's login from its saved refresh grant, if it is
 /// stale and no session runs it. Same per-login usage lock as a usage
 /// fetch, one renewal per store at a time, at most one attempt per
