@@ -1505,3 +1505,176 @@ fn forced_reads_of_aliases_poll_one_login_once() {
     .unwrap();
     assert_eq!(calls.get(), 3);
 }
+
+/// A store with one agy login whose access token has aged out while its
+/// refresh token remains, and a fake agy: `models` runs agy's refresh flow
+/// (rewriting the login, or failing as an unreachable token endpoint does,
+/// by the `mode` file), `-p /usage` answers a quota. Each call is counted.
+struct StaleAgy {
+    root: tempfile::TempDir,
+}
+impl StaleAgy {
+    fn new(mode: &str) -> Self {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let store = Store::open(root.join("agy-store")).unwrap();
+        let account = Account {
+            provider: Provider::Agy,
+            label: "synthetic".into(),
+        };
+        let mut state = store.load().unwrap();
+        state.accounts.push(account.clone());
+        store.save(&state).unwrap();
+        let profile = store.profile(Provider::Agy, &account.label).unwrap();
+        aswap::store::json_write(
+            &profile.join(Provider::Agy.auth_file()),
+            &json!({
+                "auth_method":"consumer",
+                "id_token_email":"fake@example.com",
+                "token":{"access_token":"synthetic-access",
+                    "refresh_token":"synthetic-refresh","expiry":"2026-01-01T00:00:00Z"}
+            }),
+        )
+        .unwrap();
+        fs::write(root.join("mode"), mode).unwrap();
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let response = json!({
+            "status":"SUCCESS", "conversation_id":"", "num_turns":0,
+            "command":{"name":"usage","data":{"groups":[{"buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,
+                    "reset_time":"2099-01-01T00:00:00Z"}
+            ]}]}}
+        });
+        let control = root.display();
+        let program = root.join("synthetic-agy");
+        fs::write(
+            &program,
+            format!(
+                r#"#!{shell}
+gemini=; log=
+for a in "$@"; do
+  case "$a" in
+    --gemini_dir=*) gemini=${{a#--gemini_dir=}} ;;
+    --log-file=*) log=${{a#--log-file=}} ;;
+  esac
+done
+auth="$gemini/antigravity-cli/antigravity-oauth-token"
+case " $* " in
+  *" --version "*) echo 1.5.13 ;;
+  *" models "*)
+    echo renewal >> "{control}/calls"
+    case "$(cat "{control}/mode")" in
+      ok) printf '%s' '{{"auth_method":"consumer","id_token_email":"fake@example.com","token":{{"access_token":"synthetic-renewed","refresh_token":"synthetic-refresh","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}}}' > "$auth"
+          echo 'Error: Eligibility check failed' ;;
+      *) echo 'W browser.go:258] token refresh failed: oauth2: "backend_error"' >> "$log"
+         echo 'Error: Please sign in to view available models.'; exit 1 ;;
+    esac ;;
+  *" -p /usage --output-format json "*)
+    echo usage >> "{control}/calls"
+    grep -q synthetic-renewed "$auth" || exit 3
+    printf '%s\n' '{response}' ;;
+  *) exit 1 ;;
+esac
+"#,
+                shell = shell.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.join("config");
+        fs::create_dir_all(config.join("aswap")).unwrap();
+        fs::write(
+            config.join("aswap/config.toml"),
+            format!(
+                "[stores.agy]\nroot = {:?}\nprivate_root = {:?}\nprogram = {program:?}\n",
+                store.root,
+                root.join("agy-private"),
+            ),
+        )
+        .unwrap();
+        Self { root: t }
+    }
+    /// `aswap usage agy --refresh --json`: the account's row.
+    fn usage(&self) -> serde_json::Value {
+        let root = self.root.path();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_aswap"))
+            .args([
+                "usage",
+                "agy",
+                "--account",
+                "synthetic",
+                "--refresh",
+                "--json",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("legacy-data"))
+            .env("ASWAP_AGY_BIN", root.join("missing-agy"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        status["accounts"][0].clone()
+    }
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// An idle agy login with an aged-out access token (refresh token present)
+/// is renewed by a usage check, which then reads its quota, instead of
+/// staying "stale" until something runs it.
+#[test]
+fn a_usage_check_renews_a_stale_agy_login_and_reads_its_quota() {
+    let agy = StaleAgy::new("ok");
+    let row = agy.usage();
+    assert_eq!(agy.calls(), ["renewal", "usage"], "{row}");
+    assert!(row["usage_error"].is_null(), "{row}");
+    let bucket = &row["usage"]["windows"][0];
+    assert_eq!(bucket["name"], "gemini-weekly", "{row}");
+    assert_eq!(bucket["used_percent"], 25.0);
+}
+
+/// A renewal that failed without a verdict says so until the renewal can
+/// try again (RENEW_INTERVAL later), never "stale; renews on the next
+/// check" in between, and the row's next check is that retry.
+#[test]
+fn a_failed_agy_renewal_is_reported_until_its_retry() {
+    let agy = StaleAgy::new("backend");
+    let started = aswap::now();
+    let row = agy.usage();
+    assert_eq!(agy.calls(), ["renewal"], "{row}");
+    assert_eq!(
+        row["usage_error"]["class"], "agy-refresh-unavailable",
+        "{row}"
+    );
+    let next = row["next_poll_at"].as_u64().unwrap();
+    assert!(
+        next >= started + aswap::agy::RENEW_INTERVAL,
+        "next check {}s after the failure, renewal retries after {}s: {row}",
+        next - started,
+        aswap::agy::RENEW_INTERVAL
+    );
+    // Asked again during the cooldown: still the failure, and nothing run.
+    let row = agy.usage();
+    assert_eq!(agy.calls(), ["renewal"], "{row}");
+    assert_eq!(
+        row["usage_error"]["class"], "agy-refresh-unavailable",
+        "{row}"
+    );
+}
