@@ -984,9 +984,18 @@ impl View {
                 } else {
                     json!({})
                 };
-                merge_changes(&self.account_baseline, &after, &mut current);
-                store::json_write(&own, &current)?;
-                self.account_baseline = after;
+                // Another account's identity in the view (a login of a
+                // different account inside the run) never becomes this
+                // profile's: its account config is left as it is.
+                let identity =
+                    |c: &Value| crate::identity::account_key(Provider::Claude, &json!({}), c);
+                let other = identity(&current)
+                    .is_some_and(|own| identity(&after).is_some_and(|seen| seen != own));
+                if !other {
+                    merge_changes(&self.account_baseline, &after, &mut current);
+                    store::json_write(&own, &current)?;
+                    self.account_baseline = after;
+                }
             }
             let after = shared_config(&config);
             let mut current = read_config(&self.config_path)?;
