@@ -316,6 +316,12 @@ fn snapshot_renewing(
                     usage::Cached::default()
                 }
             };
+            // A locally expired login shows over any cached usage error.
+            let cached = usage::judged(
+                cached,
+                usage::local_login(store, &account, aswap::now()),
+                true,
+            );
             result.rows.push(SnapshotRow {
                 store,
                 active: state.active.get(&account.provider) == Some(&account.label),

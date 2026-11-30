@@ -129,6 +129,13 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         "refresh-invalid-grant" | "expired-or-invalid-token" => {
             (format!("login expired ({detail})"), Some(readd))
         }
+        // The access token expired and nothing here can renew it.
+        "claude-login-expired" => ("Claude login expired".into(), Some(readd)),
+        // Expired, with a refresh token: the next refresh or run renews it.
+        "claude-access-stale" => (
+            "Claude access token expired; renews on the next refresh or run".into(),
+            None,
+        ),
         // No refresh token: running the account cannot renew it.
         "agy-usage-access-expired" => ("Agy access token expired".into(), Some(readd)),
         // The refresh token remains; agy renews the access token itself.

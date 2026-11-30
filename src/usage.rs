@@ -299,6 +299,8 @@ impl Cached {
             "refresh-invalid-response" => "refresh-invalid-response",
             "sync-unavailable" => "sync-unavailable",
             "owner-profile-missing" => "owner-profile-missing",
+            "claude-login-expired" => "claude-login-expired",
+            "claude-access-stale" => "claude-access-stale",
             "agy-usage-access-expired" => "agy-usage-access-expired",
             "agy-usage-access-stale" => "agy-usage-access-stale",
             "agy-refresh-unavailable" => "agy-refresh-unavailable",
@@ -1117,12 +1119,67 @@ pub enum Login {
     /// Expired with nothing to renew it from.
     Expired,
 }
-pub fn local_login(_store: &Store, _account: &Account, _at: u64) -> Login {
-    Login::Valid
+pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
+    if account.provider != Provider::Claude {
+        return Login::Valid;
+    }
+    let Some(auth) = store
+        .profile(account.provider, &account.label)
+        .ok()
+        .and_then(|p| store::json_read::<Value>(&p.join(account.provider.auth_file())).ok())
+    else {
+        return Login::Valid;
+    };
+    if crate::refresh::expires_at(account.provider, &auth).is_none_or(|expiry| expiry > at) {
+        return Login::Valid;
+    }
+    let refreshable = auth
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    if refreshable {
+        Login::Renewable
+    } else {
+        Login::Expired
+    }
 }
-/// The row as selection (and, with `display`, status) should judge it.
-pub fn judged(c: Cached, _login: Login, _display: bool) -> Cached {
+/// The row as selection (and, with `display`, status) should judge it: a
+/// locally expired login wins over any usage error but an auth one, which
+/// already says the login is the trouble. Selection skips an expired login
+/// with nothing to renew it from; status also says when a renewable one
+/// is stale rather than showing the usage error it hides. Never stored.
+pub fn judged(mut c: Cached, login: Login, display: bool) -> Cached {
+    let class = match login {
+        Login::Valid => return c,
+        Login::Expired => "claude-login-expired",
+        Login::Renewable if display && c.error.is_some() => "claude-access-stale",
+        Login::Renewable => return c,
+    };
+    if !auth_failure(&c) {
+        c.error = Some(class.into());
+        c.http_status = None;
+        c.retry_after = None;
+    }
     c
+}
+/// A renewal attempted outside a usage fetch failed: the row says so (an
+/// auth-class failure) and keeps its usage backoff.
+fn record_refresh_failure(store: &Store, account: &Account, failure: &Failure) -> Result<()> {
+    let _lock = store.lock()?;
+    let state = store.load()?;
+    if store
+        .account(&state, account.provider, Some(&account.label))
+        .is_err()
+    {
+        return Ok(());
+    }
+    let path = store
+        .profile(account.provider, &account.label)?
+        .join("usage-cache.json");
+    let mut c = read_cache(&path, true)?;
+    c.error = Some(failure.kind.to_owned());
+    c.http_status = failure.status;
+    store::json_write(&path, &c)
 }
 /// A failure only this profile's own sign-in can fix.
 fn auth_failure(c: &Cached) -> bool {
@@ -1277,13 +1334,30 @@ pub fn cached_mode_refreshing<F>(
     account: &Account,
     at: u64,
     force: bool,
-    _refresh: impl Fn(bool) -> std::result::Result<bool, Failure>,
+    refresh: impl Fn(bool) -> std::result::Result<bool, Failure>,
     fetcher: F,
 ) -> Result<Cached>
 where
     F: FnOnce(&Path) -> std::result::Result<Usage, Failure>,
 {
-    cached_mode_with(store, account, at, force, fetcher)
+    // A fetch renews a due login itself (fetch_refreshing); a backoff
+    // skips the fetch, and with it the only renewal of an idle login, for
+    // as long as a Retry-After lasts. Renew it anyway: the token endpoint
+    // is not the usage endpoint, and refresh keeps its own backoff.
+    if local_login(store, account, at) == Login::Renewable {
+        let waiting = {
+            let _lock = store.lock()?;
+            let path = store
+                .profile(account.provider, &account.label)?
+                .join("usage-cache.json");
+            !force && at < read_cache(&path, true)?.next_poll_at
+        };
+        if waiting && let Err(failure) = refresh(false) {
+            record_refresh_failure(store, account, &failure)?;
+        }
+    }
+    let cached = cached_mode_with(store, account, at, force, fetcher)?;
+    Ok(judged(cached, local_login(store, account, at), false))
 }
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
@@ -1322,7 +1396,7 @@ fn cached_renewing(store: &Store, account: &Account, force: bool, renew: bool) -
         }
         crate::refresh::refresh(store, account, now(), force)
     };
-    cached_mode_with(store, account, now(), force, |p| {
+    cached_mode_refreshing(store, account, now(), force, refresh, |p| {
         fetch_refreshing(account, p, refresh, |p| {
             fetch_with_agy_program(account, p, store.agy_program())
         })
