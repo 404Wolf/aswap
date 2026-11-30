@@ -1076,19 +1076,25 @@ impl View {
         // agy refreshes its own login in the view. Adopt a newer one into
         // the profile under the profile's refresh lock, rather than roll the
         // view back to the older login.
+        // Under the store lock the refresh lock is only tried (lock order):
+        // while it is busy the view keeps its newer login for the next sync.
+        let mut agy_busy = false;
         if self.provider == Provider::Agy
             && let Some(view) = seen.as_ref()
             && crate::agy::newer_view_login(view, &canonical).is_some()
         {
-            let _refresh = store.refresh_lock(account)?;
-            let path = profile.join(account.provider.auth_file());
-            let current: Value = store::json_read(&path)?;
-            if let Some(newer) = crate::agy::newer_view_login(view, &current) {
-                store::json_write(&path, &newer)?;
-                canonical = newer;
-                observed = stamp(&path);
+            if let Some(_refresh) = store.try_refresh_lock(account)? {
+                let path = profile.join(account.provider.auth_file());
+                let current: Value = store::json_read(&path)?;
+                if let Some(newer) = crate::agy::newer_view_login(view, &current) {
+                    store::json_write(&path, &newer)?;
+                    canonical = newer;
+                    observed = stamp(&path);
+                } else {
+                    canonical = current;
+                }
             } else {
-                canonical = current;
+                agy_busy = true;
             }
         }
         let mut auth = crate::refresh::launch_auth(account.provider, &canonical);
@@ -1099,7 +1105,8 @@ impl View {
         // after the read above: that edit merges on the next pass instead.
         // An unreadable agy login is mid-write by agy itself: never write
         // over it; the next tick sees the finished file.
-        let mid_write = (self.provider == Provider::Agy && seen.is_none()) || keep_login;
+        let mid_write =
+            (self.provider == Provider::Agy && seen.is_none()) || keep_login || agy_busy;
         if !mid_write && seen.as_ref() != Some(&auth) {
             if store::json_read::<Value>(&auth_path).ok() == seen {
                 store::json_write(&auth_path, &auth)?;
