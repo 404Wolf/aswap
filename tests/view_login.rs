@@ -97,6 +97,9 @@ fn identity_child() {
 /// A Claude login as `claude auth login` writes it: the login, then its
 /// account in the config.
 fn log_in(view: &View, login: &Value, uuid: &str) {
+    // After aswap's own last write, by more than the coarse file clock's
+    // tick: a login comes seconds after its launch.
+    std::thread::sleep(std::time::Duration::from_millis(30));
     store::json_write(&view.path.join(".credentials.json"), login).unwrap();
     edit(&view.path.join(".claude.json"), |c| {
         c["oauthAccount"] = oauth_account(uuid);
@@ -244,6 +247,7 @@ fn other_login_child() {
     let before: Value = store::json_read(&path).unwrap();
     let mut view = View::prepare(&store, &one).unwrap();
     view.set_login_settle(SETTLE);
+    std::thread::sleep(std::time::Duration::from_millis(30));
     store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
     edit(&view.path.join(".claude.json"), |c| {
         c["oauthAccount"] = oauth_account("synthetic-account-2");
@@ -682,6 +686,7 @@ fn no_account_child() {
     let before = claude_auth(&store, "one");
     let mut view = View::prepare(&store, &one).unwrap();
     view.set_login_settle(SETTLE);
+    std::thread::sleep(std::time::Duration::from_millis(30));
     store::json_write(&view.path.join(".credentials.json"), &claude_login("new")).unwrap();
     edit(&view.path.join(".claude.json"), |c| {
         c.as_object_mut().unwrap().remove("oauthAccount");
@@ -828,11 +833,11 @@ fn config_first_child() {
     view.set_login_settle(SETTLE);
     // Claude writes the account, then the login, at a sign-in and at its
     // own refreshes.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(30));
     edit(&view.path.join(".claude.json"), |c| {
         c["oauthAccount"] = oauth_account("synthetic-account-1");
     });
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(30));
     store::json_write(&view.path.join(".credentials.json"), &claude_login("new")).unwrap();
     synced(&mut view, &store, &one);
     assert_eq!(
@@ -857,7 +862,7 @@ fn stale_config_child() {
     view.set_login_settle(SETTLE);
     // Another account's login lands; the config still holds what it held
     // before aswap wrote this view's login.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(30));
     store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
     synced(&mut view, &store, &one);
     synced(&mut view, &store, &one);
@@ -930,4 +935,72 @@ fn identity_restart_child() {
     std::thread::sleep(std::time::Duration::from_millis(250));
     view.sync(&store, &one).unwrap();
     assert_eq!(backups(&store, "claude").len(), 1, "settled, and refused");
+}
+
+/// Another account's login lands after aswap rewrote the view, with the
+/// config from before that rewrite: it must never be vouched for.
+fn never_vouched_after_a_rewrite(rewrite: impl FnOnce(&Store, &aswap::store::Account, &mut View)) {
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    edit(&view.path.join(".claude.json"), |c| {
+        c["syntheticRewrite"] = json!(1);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    rewrite(&store, &one, &mut view);
+    let before = claude_auth(&store, "one");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
+    synced(&mut view, &store, &one);
+    synced(&mut view, &store, &one);
+    assert_eq!(claude_auth(&store, "one"), before);
+}
+
+#[test]
+fn a_config_older_than_a_hand_out_never_vouches() {
+    child("hand_out_mark_child");
+}
+#[test]
+fn hand_out_mark_child() {
+    if !is_child("hand_out_mark_child") {
+        return;
+    }
+    never_vouched_after_a_rewrite(|store, one, view| {
+        // Another run of the account saves a login: this run gets it.
+        let lease = store.lease(one).unwrap();
+        lease.view(&view.path).unwrap();
+        std::mem::forget(lease);
+        let mut other = View::prepare(store, one).unwrap();
+        other.set_login_settle(SETTLE);
+        log_in(&other, &claude_login("second"), "synthetic-account-1");
+        synced(&mut other, store, one);
+        assert_eq!(
+            view_auth(view)["claudeAiOauth"]["accessToken"],
+            "synthetic-second-access"
+        );
+    });
+}
+
+#[test]
+fn a_config_older_than_a_syncs_rewrite_never_vouches() {
+    child("sync_mark_child");
+}
+#[test]
+fn sync_mark_child() {
+    if !is_child("sync_mark_child") {
+        return;
+    }
+    never_vouched_after_a_rewrite(|store, one, view| {
+        // A changed launch copy in the view: the sync rewrites it.
+        let mut copy = view_auth(view);
+        copy["claudeAiOauth"]["accessToken"] = json!("synthetic-stray-access");
+        store::json_write(&view.path.join(".credentials.json"), &copy).unwrap();
+        view.sync(store, one).unwrap();
+        assert_eq!(
+            view_auth(view)["claudeAiOauth"]["accessToken"],
+            "synthetic-old-access"
+        );
+    });
 }

@@ -523,11 +523,13 @@ fn hand_to(view: &Path, account: &Account, fresh: &Value) -> Result<bool> {
     if seen == next {
         return Ok(false);
     }
+    // The mark first: one that fails stops the write, and one written for
+    // a write that then fails only makes the view's config vouch later.
+    mark_auth_written(view)?;
     replace_view_auth(
         &path,
         &serde_json::to_vec(&next).safe("cannot encode launch auth")?,
     )?;
-    mark_auth_written(view)?;
     Ok(true)
 }
 fn global_config(provider: Provider, home: &Path) -> Result<PathBuf> {
@@ -924,8 +926,10 @@ impl View {
             auth = with_mcp(auth, &self.merge_mcp(store, seen.as_ref())?);
         }
         let auth = serde_json::to_vec(&auth).safe("cannot encode launch auth")?;
-        store::atomic(&auth_path, &auth)?;
+        // The mark first (see hand_to), so a failed mark never leaves the
+        // new login under the previous account's label.
         mark_auth_written(&self.path)?;
+        store::atomic(&auth_path, &auth)?;
         carry(&lock, account)?;
         drop(lock);
         self.auth_stamp = observed;
@@ -952,6 +956,8 @@ impl View {
                 .or_insert(Value::Bool(true));
             self.account_baseline = account_config(&config);
             store::json_write(&self.path.join(".claude.json"), &config)?;
+            // aswap's own config write vouches for nothing: mark after it.
+            mark_auth_written(&self.path)?;
         }
         Ok(())
     }
@@ -1181,8 +1187,8 @@ impl View {
             (self.provider == Provider::Agy && seen.is_none()) || keep_login || agy_busy;
         if !mid_write && seen.as_ref() != Some(&auth) {
             if store::json_read::<Value>(&auth_path).ok() == seen {
-                store::json_write(&auth_path, &auth)?;
                 mark_auth_written(&self.path)?;
+                store::json_write(&auth_path, &auth)?;
                 self.auth_stamp = observed;
             } else if let Some(native) = seen.as_ref().and_then(|s| s.get(MCP_OAUTH)) {
                 // Leave the stamp: the next tick retries the canonical copy.
