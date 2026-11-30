@@ -35,6 +35,11 @@ pub struct Usage {
     /// Codex usage-limit reset credits as the app-server lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reset_credits: Vec<ResetCredit>,
+    /// Whether the read listed credit details (`credits` was an array). When
+    /// only the count is known (`credits` null), or the cache predates this
+    /// field, availability stays unknown rather than "none".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_credits_listed: bool,
     /// Codex's `ordinaryUsageAllowed`, the backend's permission for ordinary
     /// usage (see [`OrdinaryUsage`]).
     #[serde(default, skip_serializing_if = "OrdinaryUsage::not_reported")]
@@ -66,6 +71,11 @@ impl OrdinaryUsage {
             Some(Value::Bool(false)) => Self::Denied,
             Some(_) => Self::Unknown,
         }
+    }
+    /// Whether this reading may count as recovered usage: not denied, and
+    /// not unknown on a Codex that reports the permission.
+    pub fn permits_recovery(self) -> bool {
+        matches!(self, Self::NotReported | Self::Allowed)
     }
 }
 /// One Codex usage-limit reset credit. Redeeming it resets the account's
@@ -214,12 +224,17 @@ impl Usage {
         {
             return None;
         }
-        // Codex's backend denying ordinary usage is out of usage, whatever
-        // the percentages say: never a candidate, never "room".
-        if self.ordinary_usage == OrdinaryUsage::Denied {
-            return Some(100.0);
+        // Where Codex reports the backend's permission it decides: denied is
+        // out of usage whatever the percentages say, and unknown (null) is
+        // not a usable reading (upstream: "clients must not infer recovery
+        // from percentages or reset times").
+        match self.ordinary_usage {
+            OrdinaryUsage::Denied => Some(100.0),
+            OrdinaryUsage::Unknown => None,
+            OrdinaryUsage::Allowed | OrdinaryUsage::NotReported => {
+                self.windows.iter().map(|w| w.used_percent).reduce(f64::max)
+            }
         }
-        self.windows.iter().map(|w| w.used_percent).reduce(f64::max)
     }
     /// When the account-wide weekly window resets; model-specific weekly
     /// windows only stand in when no account-wide one was observed.
@@ -614,6 +629,9 @@ pub fn parse_codex(v: &Value) -> Result<Usage> {
         credits,
         available_usage_resets,
         reset_credits: parse_reset_credits(v),
+        reset_credits_listed: v
+            .pointer("/rateLimitResetCredits/credits")
+            .is_some_and(Value::is_array),
         ordinary_usage: OrdinaryUsage::from_read(v),
     })
 }
@@ -1180,6 +1198,74 @@ where
 }
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
+}
+/// The read a usage-reset step makes: the cached reading while it's due
+/// for no poll, as an ordinary read, except that it is due now when
+/// - it was taken before `since` (when a reset was redeemed, or a redeem
+///   request sent), or in that same second, without a failure since; or
+/// - it carries aswap's own limit mark (`provider-limit`), which only
+///   spaces out ordinary polls of an account a session just found limited.
+///
+/// A failure's backoff and a provider's Retry-After always hold, so this
+/// fetches at most once per redemption or limit mark.
+pub fn cached_for_reset(store: &Store, account: &Account, since: Option<u64>) -> Result<Cached> {
+    let cached = cached(store, account)?;
+    if reset_read_due(&cached, since, now()) {
+        return cached_force(store, account, true);
+    }
+    Ok(cached)
+}
+/// Whether [`cached_for_reset`] reads `cached` again now.
+fn reset_read_due(cached: &Cached, since: Option<u64>, at: u64) -> bool {
+    if cached.retry_after.is_some_and(|r| r > at) {
+        return false;
+    }
+    let before = since.is_some_and(|since| {
+        cached.error.is_none() && cached.last_attempt.max(cached.fetched_at) <= since
+    });
+    before || cached.error.as_deref() == Some("provider-limit")
+}
+#[cfg(test)]
+mod reset_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_read_fetches_only_a_reading_it_knows_is_out_of_date() {
+        const AT: u64 = 1_800_000_000;
+        let fresh = Cached {
+            fetched_at: AT - 10,
+            last_attempt: AT - 10,
+            next_poll_at: AT + 170,
+            ..Default::default()
+        };
+        // An ordinary reading is used as it is: no forced read.
+        assert!(!reset_read_due(&fresh, None, AT));
+        // Taken before (or in the second of) a redemption: due.
+        assert!(reset_read_due(&fresh, Some(AT - 10), AT));
+        assert!(reset_read_due(&fresh, Some(AT - 5), AT));
+        assert!(!reset_read_due(&fresh, Some(AT - 11), AT));
+        // aswap's own limit mark: due.
+        let marked = Cached {
+            error: Some("provider-limit".into()),
+            ..fresh.clone()
+        };
+        assert!(reset_read_due(&marked, None, AT));
+        // A failure's backoff holds, before a redemption or not.
+        let failed = Cached {
+            error: Some("codex-rpc-unavailable".into()),
+            ..fresh.clone()
+        };
+        assert!(!reset_read_due(&failed, None, AT));
+        assert!(!reset_read_due(&failed, Some(AT), AT));
+        // And a provider's Retry-After holds over everything.
+        for c in [&fresh, &marked] {
+            let throttled = Cached {
+                retry_after: Some(AT + 60),
+                ..c.clone()
+            };
+            assert!(!reset_read_due(&throttled, Some(AT), AT));
+        }
+    }
 }
 pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cached> {
     cached_renewing(store, account, force, true)
@@ -2064,5 +2150,94 @@ mod fresh_commit_tests {
             kept.usage.windows[0].used_percent, 20.0,
             "the confirming read stays"
         );
+    }
+}
+
+#[cfg(test)]
+mod read_contract_tests {
+    use super::*;
+
+    fn read(extra: serde_json::Value) -> Usage {
+        let mut v = serde_json::json!({"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":2000000000}}});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        parse_codex(&v).unwrap()
+    }
+
+    #[test]
+    fn ordinary_usage_permission_is_kept_as_reported() {
+        assert_eq!(
+            read(serde_json::json!({})).ordinary_usage,
+            OrdinaryUsage::NotReported
+        );
+        let null = read(serde_json::json!({"ordinaryUsageAllowed": null}));
+        assert_eq!(null.ordinary_usage, OrdinaryUsage::Unknown);
+        assert!(!null.ordinary_usage.permits_recovery());
+        let denied = read(serde_json::json!({"ordinaryUsageAllowed": false}));
+        assert_eq!(denied.ordinary_usage, OrdinaryUsage::Denied);
+        assert!(!denied.ordinary_usage.permits_recovery());
+        let allowed = read(serde_json::json!({"ordinaryUsageAllowed": true}));
+        assert!(allowed.ordinary_usage.permits_recovery());
+        assert!(OrdinaryUsage::NotReported.permits_recovery());
+    }
+
+    #[test]
+    fn credit_details_null_and_empty_stay_distinct() {
+        let counted =
+            read(serde_json::json!({"rateLimitResetCredits":{"availableCount":2,"credits":null}}));
+        assert_eq!(counted.available_usage_resets, Some(2));
+        assert!(!counted.reset_credits_listed);
+        let empty =
+            read(serde_json::json!({"rateLimitResetCredits":{"availableCount":0,"credits":[]}}));
+        assert!(empty.reset_credits_listed && empty.reset_credits.is_empty());
+        let none = read(serde_json::json!({}));
+        assert_eq!(none.available_usage_resets, None);
+        assert!(!none.reset_credits_listed);
+    }
+}
+#[cfg(test)]
+mod permission_selection_tests {
+    use super::*;
+
+    #[test]
+    fn a_denied_or_unknown_permission_is_never_chosen() {
+        let at = 1_800_000_000;
+        let reading = |used: f64, ordinary: OrdinaryUsage| Cached {
+            usage: Usage {
+                windows: vec![Window {
+                    name: "weekly".into(),
+                    used_percent: used,
+                    resets_at: Some(at + 86_400),
+                    duration_minutes: Some(10080),
+                    codex_slot: Some(1),
+                }],
+                ordinary_usage: ordinary,
+                ..Default::default()
+            },
+            fetched_at: at,
+            ..Default::default()
+        };
+        let account = |label: &str| Account {
+            provider: Provider::Codex,
+            label: label.into(),
+        };
+        let settings = store::Auto::default();
+        for (ordinary, chosen) in [
+            (OrdinaryUsage::Allowed, true),
+            (OrdinaryUsage::NotReported, true),
+            (OrdinaryUsage::Denied, false),
+            (OrdinaryUsage::Unknown, false),
+        ] {
+            let entries = vec![
+                (
+                    account("current"),
+                    reading(100.0, OrdinaryUsage::NotReported),
+                ),
+                (account("other"), reading(5.0, ordinary)),
+            ];
+            let pick = choose("current", &entries, &settings, at, true, None);
+            assert_eq!(pick.is_some(), chosen, "{ordinary:?}");
+        }
     }
 }

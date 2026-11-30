@@ -329,6 +329,8 @@ pub fn run(
         let mut rotated = false;
         let mut reported_resume = false;
         let mut wake = Wake::new(wake_seed);
+        let mut reset_log = None;
+        wake.poke(&mut reset_log, store, provider);
         let status = loop {
             // Whether the screen showed a limit this tick; for Claude, its
             // transcript decides whether that is live (see `limit_seen`).
@@ -434,6 +436,7 @@ pub fn run(
                     syncing = immediate_poll(store);
                 }
             }
+            wake.poke(&mut reset_log, store, provider);
             // A confirmed limit, or a notice that came with a rotated login
             // (that only reloads the same account; never a switch).
             let quota_rotation = (limited || limits.rotated_notice())
@@ -807,14 +810,25 @@ pub fn run(
         };
         // A CLI may exit on a limit instead of leaving a dialog open. Keep
         // the supervisor and exact resume argv until any account recovers.
+        // No account has room: this supervisor may redeem a reset itself,
+        // once as it starts waiting and then at each check.
+        let mut reset_now = true;
         let (next, next_lease, fallback) = loop {
             while quota_wait && (target.is_none() || restarts.capped()) {
+                wake.poke(&mut reset_log, store, provider);
+                if reset_now && target.is_none() {
+                    reset_now = false;
+                    reset_step(store, provider);
+                }
                 if wake.due(now()) {
                     let decided = (|| -> Result<Option<Account>> {
                         if rejected_as.is_none() {
                             rejected.reject(store, &account, true)?;
                             usage::mark_limited(store, &account)?;
                             rejected_as = Some(true);
+                        }
+                        if target.is_none() {
+                            reset_step(store, provider);
                         }
                         // At a switch only: resume the model the session last ran.
                         models.follow(
@@ -1434,6 +1448,27 @@ fn current_quota_available(store: &Store, account: &Account) -> bool {
     available
 }
 
+/// A waiting supervisor's reset step, so a reset doesn't depend on a
+/// monitor running. It is the monitor's own step (`reset::tick`): the same
+/// mode, refresh-owner check, reset lock and journal, so monitors and
+/// supervisors together spend at most one reset per decision. Failures are
+/// reported and retried at the next check.
+fn reset_step(store: &Store, provider: Provider) {
+    match crate::reset::tick(store, provider) {
+        Ok(step) => {
+            if trace_selection_enabled() {
+                eprintln!("aswap: reset step={step:?}");
+            }
+            if let Some(message) = step.as_ref().and_then(|s| s.message(now())) {
+                eprintln!("{message}");
+            }
+        }
+        Err(err) => {
+            eprintln!("aswap: usage reset check failed ({err}); retrying at the next check")
+        }
+    }
+}
+
 fn trace_selection_enabled() -> bool {
     std::env::var("ASWAP_TRACE_SELECTION").as_deref() == Ok("1")
 }
@@ -1746,6 +1781,26 @@ impl Wake {
     fn retry(&mut self, at: u64) {
         self.next = at.saturating_add(6 + self.stagger % 5);
     }
+    /// Check now: the Codex reset log changed (a reset may have been
+    /// redeemed), so waiting for the next scheduled check would only delay
+    /// the resume.
+    /// `log`: the reset log's stamp as last seen (None before the first look).
+    fn poke(
+        &mut self,
+        log: &mut Option<Option<crate::shared::Stamp>>,
+        store: &Store,
+        provider: Provider,
+    ) {
+        if provider != Provider::Codex {
+            return;
+        }
+        // The journal changes with every reset event, before the snapshot.
+        let now_stamp = crate::shared::stamp(&crate::reset::journal_path(store));
+        if log.as_ref().is_some_and(|seen| *seen != now_stamp) {
+            self.next = 0;
+        }
+        *log = Some(now_stamp);
+    }
     fn report(&mut self, provider: Provider, current: &str, at: u64) {
         if self.reported != Some(self.next) {
             eprintln!(
@@ -1789,12 +1844,29 @@ impl Lapse {
     fn hold(&self) -> u64 {
         (LIMIT_HOLD << self.count.saturating_sub(1).min(8)).min(LIMIT_HOLD_MAX)
     }
-    fn lapsed(&self, cache: &usage::Cached, threshold: f64, at: u64) -> bool {
-        let reset = self
-            .reset
-            .is_some_and(|reset| at >= reset && cache.fetched_at >= reset);
+    /// `redeemed`: when a usage-limit reset was last redeemed on this
+    /// account (crate::reset), which counts like the window resetting.
+    fn lapsed(
+        &self,
+        cache: &usage::Cached,
+        threshold: f64,
+        at: u64,
+        redeemed: Option<u64>,
+    ) -> bool {
+        // A reading taken after the redemption is fresh enough even within
+        // the second the account was rejected in. The redemption is stamped
+        // when its request returned, and only a reading from a later second
+        // counts: one from that same second may predate the spend.
+        let redeemed = redeemed.is_some_and(|when| when >= self.at && cache.fetched_at > when);
+        let reset = redeemed
+            || self
+                .reset
+                .is_some_and(|reset| at >= reset && cache.fetched_at >= reset);
         (at >= self.at.saturating_add(self.hold()) || reset)
-            && cache.fetched_at > self.at
+            && (cache.fetched_at > self.at || redeemed)
+            // A Codex that reports the backend's permission must grant it:
+            // percentages alone never prove recovery there.
+            && cache.usage.ordinary_usage.permits_recovery()
             && cache
                 .used(at)
                 .is_some_and(|used| used < if reset { 100.0 } else { threshold })
@@ -1918,17 +1990,26 @@ impl Rejected {
         entries: Vec<(Account, usage::Cached)>,
         at: u64,
     ) -> Vec<(Account, usage::Cached)> {
-        let held = |rejection: Option<&Option<Lapse>>, cache: &usage::Cached| match rejection {
-            None => false,
-            Some(None) => true,
-            Some(Some(lapse)) => !lapse.lapsed(cache, threshold, at),
+        let redeemed = if entries.iter().any(|(a, _)| a.provider == Provider::Codex) {
+            crate::reset::redeemed(store)
+        } else {
+            Default::default()
         };
+        let held =
+            |rejection: Option<&Option<Lapse>>, cache: &usage::Cached, label: &str| match rejection
+            {
+                None => false,
+                Some(None) => true,
+                Some(Some(lapse)) => {
+                    !lapse.lapsed(cache, threshold, at, redeemed.get(label).copied())
+                }
+            };
         entries
             .into_iter()
             .filter_map(|(a, mut cache)| {
-                let rejected = held(self.labels.get(&a.label), &cache)
+                let rejected = held(self.labels.get(&a.label), &cache, &a.label)
                     || Self::key(store, &a)
-                        .is_some_and(|key| held(self.identities.get(&key), &cache));
+                        .is_some_and(|key| held(self.identities.get(&key), &cache, &a.label));
                 if rejected && trace_selection_enabled() {
                     eprintln!(
                         "aswap: candidate={}:{} reason=run-rejected",
@@ -2143,15 +2224,15 @@ mod rejection_tests {
         };
         let later = 10_000 + LIMIT_HOLD;
         // Held for the hold, however good the reading.
-        assert!(!lapse.lapsed(&cache(5.0, later - 10), 90.0, later - 1));
-        assert!(lapse.lapsed(&cache(5.0, later - 10), 90.0, later));
+        assert!(!lapse.lapsed(&cache(5.0, later - 10), 90.0, later - 1, None));
+        assert!(lapse.lapsed(&cache(5.0, later - 10), 90.0, later, None));
         // Only a reading taken after the rejection, below the threshold, and
         // without an error counts.
-        assert!(!lapse.lapsed(&cache(5.0, 9_999), 90.0, 10_500 + LIMIT_HOLD));
-        assert!(!lapse.lapsed(&cache(95.0, later), 90.0, later));
+        assert!(!lapse.lapsed(&cache(5.0, 9_999), 90.0, 10_500 + LIMIT_HOLD, None));
+        assert!(!lapse.lapsed(&cache(95.0, later), 90.0, later, None));
         let mut failed = cache(5.0, later);
         failed.error = Some("provider-limit".into());
-        assert!(!lapse.lapsed(&failed, 90.0, later));
+        assert!(!lapse.lapsed(&failed, 90.0, later, None));
     }
 
     #[test]
@@ -2189,7 +2270,43 @@ mod rejection_tests {
             (1_031, 2, 2 * LIMIT_HOLD)
         );
         assert_eq!(next.reset, None);
-        assert!(!next.lapsed(&cache(2.0, 1_032), 90.0, 1_032));
+        assert!(!next.lapsed(&cache(2.0, 1_032), 90.0, 1_032, None));
+        // A reset redeemed after the rejection, with a fresh reading after it,
+        // releases the hold at once (below 100%, like a window reset).
+        assert!(next.lapsed(&cache(95.0, 1_040), 90.0, 1_041, Some(1_035)));
+        assert!(
+            !next.lapsed(&cache(95.0, 1_034), 90.0, 1_041, Some(1_035)),
+            "reading predates it"
+        );
+        assert!(
+            !next.lapsed(&cache(95.0, 1_035), 90.0, 1_041, Some(1_035)),
+            "a reading from the redemption's own second may predate it"
+        );
+        assert!(next.lapsed(&cache(95.0, 1_036), 90.0, 1_041, Some(1_035)));
+        assert!(
+            !next.lapsed(&cache(95.0, 1_040), 90.0, 1_041, Some(1_030)),
+            "redeemed before"
+        );
+        assert!(
+            !next.lapsed(&cache(100.0, 1_040), 90.0, 1_041, Some(1_035)),
+            "still full"
+        );
+        // Audit F6: where Codex reports the backend's permission, only a
+        // grant counts as recovery; percentages alone never do.
+        for (ordinary, recovers) in [
+            (usage::OrdinaryUsage::Allowed, true),
+            (usage::OrdinaryUsage::NotReported, true),
+            (usage::OrdinaryUsage::Unknown, false),
+            (usage::OrdinaryUsage::Denied, false),
+        ] {
+            let mut reading = cache(5.0, 1_040);
+            reading.usage.ordinary_usage = ordinary;
+            assert_eq!(
+                next.lapsed(&reading, 90.0, 1_041, Some(1_035)),
+                recovers,
+                "{ordinary:?}"
+            );
+        }
     }
 
     #[test]
@@ -2569,7 +2686,7 @@ mod wake_tests {
         assert_eq!(select(&held).as_deref(), Some("chatgpt1"));
         let verified_session_reset = usage::updated(full, Ok(partial.clone()), AT);
         write_cache(&third, &verified_session_reset);
-        assert!(!lapse.lapsed(&verified_session_reset, 90.0, AT));
+        assert!(!lapse.lapsed(&verified_session_reset, 90.0, AT, None));
         assert_eq!(select(&held).as_deref(), Some("chatgpt1"));
         assert_eq!(select(&rejected).as_deref(), Some("chatgpt1"));
 
@@ -2694,17 +2811,17 @@ mod wake_tests {
             resumed: false,
         };
         let (_, mut fresh) = entry(Provider::Claude, "a", 4.0, Some(AT + 3600), AT + 30);
-        assert!(lapse.lapsed(&fresh, 90.0, AT + 30));
+        assert!(lapse.lapsed(&fresh, 90.0, AT + 30, None));
         fresh.fetched_at = AT + 29;
-        assert!(!lapse.lapsed(&fresh, 90.0, AT + 30));
+        assert!(!lapse.lapsed(&fresh, 90.0, AT + 30, None));
         fresh.fetched_at = AT + 30;
         fresh.usage.windows[0].used_percent = 95.0;
-        assert!(lapse.lapsed(&fresh, 90.0, AT + 30));
+        assert!(lapse.lapsed(&fresh, 90.0, AT + 30, None));
         fresh.usage.windows[0].used_percent = 100.0;
-        assert!(!lapse.lapsed(&fresh, 90.0, AT + 30));
+        assert!(!lapse.lapsed(&fresh, 90.0, AT + 30, None));
         fresh.usage.windows[0].used_percent = 4.0;
         fresh.error = Some("network".into());
-        assert!(!lapse.lapsed(&fresh, 90.0, AT + 30));
+        assert!(!lapse.lapsed(&fresh, 90.0, AT + 30, None));
     }
 
     #[test]

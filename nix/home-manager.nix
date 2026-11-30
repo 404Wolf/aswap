@@ -25,10 +25,15 @@ let
         default = "weekly-reset";
         description = "Rank eligible accounts by the soonest weekly reset (the default; new launches also move to an account whose weekly quota resets sooner), or by most headroom.";
       };
+      resetSessionWindows = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Codex only, with autoReset: also redeem a reset when every usable account is out of its 5-hour window but still has weekly usage. Off: a reset needs every usable account out of weekly usage.";
+      };
       autoReset = mkOption {
         type = types.enum [ "off" "dry-run" "on" ];
         default = "off";
-        description = "Codex only, and only while this provider's monitor is enabled (enable = true). When every Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose weekly window resets farthest away (this resets its 5-hour and weekly windows together). dry-run only logs what it would reset.";
+        description = "Codex only, and only while this provider's monitor is enabled (enable = true). On the refresh owner, when every usable Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose quota comes back farthest away (it resets the account's eligible windows). The monitor redeems, and so does a `run --auto` session waiting with no account to go to; both use one reset lock and journal. dry-run only logs what it would reset. Every aswap on the refresh owner should be this version or newer: older builds read `on` as dry-run.";
       };
     };
   };
@@ -103,7 +108,10 @@ let
         "${cfg.package}/bin/aswap auto ${provider} threshold ${toString settings.threshold}"
         "${cfg.package}/bin/aswap auto ${provider} resume-prompt -- ${escapeExecArg (if settings.resumePrompt == null then "off" else settings.resumePrompt)}"
         "${cfg.package}/bin/aswap auto ${provider} prefer ${settings.prefer}"
-      ] ++ (lib.optional (provider == "codex") "${cfg.package}/bin/aswap auto ${provider} reset ${settings.autoReset}")
+      ] ++ (lib.optionals (provider == "codex") [
+        "${cfg.package}/bin/aswap auto ${provider} reset ${settings.autoReset}"
+        "${cfg.package}/bin/aswap auto ${provider} reset-session-windows ${if settings.resetSessionWindows then "on" else "off"}"
+      ])
         ++ [
         "${cfg.package}/bin/aswap auto switch-interval ${toString cfg.switchIntervalSeconds}"
         "${cfg.package}/bin/aswap auto ${provider} on"
@@ -241,7 +249,7 @@ in {
     assertions = [
       { assertion = !(cfg.refreshOwner == true && cfg.syncHost != null); message = "aswap refreshOwner and syncHost are mutually exclusive"; }
       { assertion = cfg.autoswitch.claude.autoReset == "off"; message = "aswap autoswitch.claude.autoReset: usage-limit resets are only supported for Codex"; }
-      { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: only the monitor redeems resets"; }
+      { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: the monitor sets the reset mode"; }
       { assertion = cfg.agyKeepWeekly.mode == "off" || cfg.agyKeepWeekly.host != null; message = "aswap agyKeepWeekly.mode needs agyKeepWeekly.host: the one host whose keeper may send"; }
       { assertion = cfg.agyKeepWeekly.mode == "off" || cfg.agyKeepWeekly.machineId != null; message = "aswap agyKeepWeekly.mode needs agyKeepWeekly.machineId (that host's /etc/machine-id): two machines with the same host name must not both send"; }
       { assertion = builtins.match "gemini-[0-9]+(\\.[0-9]+)*-flash(-low|-medium|-high|-extra-low|-lite)?" cfg.agyKeepWeekly.model != null; message = "aswap agyKeepWeekly.model must be a Gemini Flash model, such as gemini-3.8-flash-low"; }

@@ -17,36 +17,125 @@ pub struct Account {
     pub label: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "AutoDisk", into = "AutoDisk")]
 pub struct Auto {
-    #[serde(default = "default_resume_prompt")]
     pub resume_prompt: Option<String>,
     pub enabled: bool,
     pub threshold: f64,
     pub last_switch: u64,
-    #[serde(default)]
     pub prefer: Prefer,
-    #[serde(default)]
     pub reserved: Vec<String>,
     /// Opt-in redemption of Codex usage-limit reset credits; see `crate::reset`.
-    #[serde(default)]
+    /// On disk this is two fields; see [`AutoDisk`].
     pub auto_reset: AutoReset,
+    /// Also redeem when accounts are only out of their 5-hour (session)
+    /// windows, with weekly usage left. Off by default: a reset is then spent
+    /// only when every usable account is out of weekly usage.
+    pub reset_session_windows: bool,
     /// Agy only: the opt-in weekly-window keeper; see `crate::agy_keeper`.
-    #[serde(default, skip_serializing_if = "KeepWeekly::is_off")]
     pub keep_weekly: KeepWeekly,
     /// The one host whose keeper may send; none means no host may.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_weekly_host: Option<String>,
     /// That host's /etc/machine-id, so a second machine with the same host
     /// name never sends; none means no machine may.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_weekly_machine_id: Option<String>,
     /// The Flash model the keeper asks; none means `agy_keeper::MODEL`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_weekly_model: Option<String>,
     /// Settings a newer aswap wrote, kept as they are so this one doesn't
     /// drop them when it saves (docs/COMPATIBILITY.md: data directory).
-    #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+/// [`Auto`] as stored in state.json.
+///
+/// The reset mode is stored twice, so a build older than the reset journal
+/// never redeems. Such a build reads only `auto_reset`; an unknown value
+/// there would make it fail to read state.json at all, so `on` is never
+/// written to it: it holds `dry-run` instead, and an older build only logs.
+/// `auto_reset_mode` holds the real mode. Older builds keep it (or drop it)
+/// without reading it.
+///
+/// Reading: `auto_reset: off` is off whatever the other field says (an
+/// older build's `reset off` always wins). Otherwise `auto_reset_mode`
+/// decides, and a value this build doesn't know is off. Without it, `on` in
+/// `auto_reset` was written by an older build and counts as dry-run: only
+/// this build's `reset on` turns redemption on.
+#[derive(Serialize, Deserialize)]
+struct AutoDisk {
+    #[serde(default = "default_resume_prompt")]
+    resume_prompt: Option<String>,
+    enabled: bool,
+    threshold: f64,
+    last_switch: u64,
+    #[serde(default)]
+    prefer: Prefer,
+    #[serde(default)]
+    reserved: Vec<String>,
+    #[serde(default)]
+    auto_reset: AutoReset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_reset_mode: Option<String>,
+    #[serde(default)]
+    reset_session_windows: bool,
+    #[serde(default, skip_serializing_if = "KeepWeekly::is_off")]
+    keep_weekly: KeepWeekly,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_weekly_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_weekly_machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_weekly_model: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+impl From<AutoDisk> for Auto {
+    fn from(d: AutoDisk) -> Self {
+        let auto_reset = match (d.auto_reset, d.auto_reset_mode.as_deref()) {
+            (AutoReset::Off, _) => AutoReset::Off,
+            (_, Some("on")) => AutoReset::On,
+            (_, Some("dry-run")) => AutoReset::DryRun,
+            (_, Some(_)) => AutoReset::Off,
+            (AutoReset::On, None) => AutoReset::DryRun,
+            (legacy, None) => legacy,
+        };
+        Self {
+            resume_prompt: d.resume_prompt,
+            enabled: d.enabled,
+            threshold: d.threshold,
+            last_switch: d.last_switch,
+            prefer: d.prefer,
+            reserved: d.reserved,
+            auto_reset,
+            reset_session_windows: d.reset_session_windows,
+            keep_weekly: d.keep_weekly,
+            keep_weekly_host: d.keep_weekly_host,
+            keep_weekly_machine_id: d.keep_weekly_machine_id,
+            keep_weekly_model: d.keep_weekly_model,
+            extra: d.extra,
+        }
+    }
+}
+impl From<Auto> for AutoDisk {
+    fn from(a: Auto) -> Self {
+        Self {
+            resume_prompt: a.resume_prompt,
+            enabled: a.enabled,
+            threshold: a.threshold,
+            last_switch: a.last_switch,
+            prefer: a.prefer,
+            reserved: a.reserved,
+            auto_reset: match a.auto_reset {
+                AutoReset::On => AutoReset::DryRun,
+                mode => mode,
+            },
+            auto_reset_mode: (a.auto_reset != AutoReset::Off).then(|| a.auto_reset.as_str().into()),
+            reset_session_windows: a.reset_session_windows,
+            keep_weekly: a.keep_weekly,
+            keep_weekly_host: a.keep_weekly_host,
+            keep_weekly_machine_id: a.keep_weekly_machine_id,
+            keep_weekly_model: a.keep_weekly_model,
+            extra: a.extra,
+        }
+    }
 }
 /// Whether the monitor may spend a Codex usage-limit reset credit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
@@ -119,6 +208,7 @@ impl Default for Auto {
             prefer: Prefer::WeeklyReset,
             reserved: Vec::new(),
             auto_reset: AutoReset::Off,
+            reset_session_windows: false,
             keep_weekly: KeepWeekly::Off,
             keep_weekly_host: None,
             keep_weekly_machine_id: None,
@@ -136,6 +226,9 @@ impl Auto {
             for key in self.extra.keys() {
                 object.remove(key);
             }
+            // The real mode, not its older-build-safe form (see AutoDisk).
+            object.remove("auto_reset_mode");
+            object.insert("auto_reset".into(), self.auto_reset.as_str().into());
         }
         value
     }
@@ -1269,5 +1362,93 @@ mod retry_tests {
         let before = fs::metadata(&dir).unwrap().ctime_nsec();
         private_dir(&dir).unwrap();
         assert_eq!(fs::metadata(&dir).unwrap().ctime_nsec(), before);
+    }
+}
+
+#[cfg(test)]
+mod reset_mode_disk_tests {
+    use super::*;
+
+    fn stored(auto: &Auto) -> serde_json::Value {
+        serde_json::to_value(auto).unwrap()
+    }
+    fn read(v: serde_json::Value) -> AutoReset {
+        serde_json::from_value::<Auto>(v).unwrap().auto_reset
+    }
+    fn with(reset: serde_json::Value, mode: Option<&str>) -> serde_json::Value {
+        let mut v = stored(&Auto::default());
+        v["auto_reset"] = reset;
+        match mode {
+            Some(mode) => v["auto_reset_mode"] = mode.into(),
+            None => {
+                v.as_object_mut().unwrap().remove("auto_reset_mode");
+            }
+        }
+        v
+    }
+
+    /// The reset settings as the last build without the journal reads them:
+    /// only `auto_reset`, with exactly these three values (an unknown one
+    /// fails the whole state.json read there).
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(rename_all = "kebab-case")]
+    enum OlderReset {
+        Off,
+        DryRun,
+        On,
+    }
+    #[derive(Deserialize)]
+    struct OlderAuto {
+        #[serde(default = "older_off")]
+        auto_reset: OlderReset,
+    }
+    fn older_off() -> OlderReset {
+        OlderReset::Off
+    }
+
+    #[test]
+    fn an_older_build_never_reads_on() {
+        for mode in [AutoReset::Off, AutoReset::DryRun, AutoReset::On] {
+            let auto = Auto {
+                auto_reset: mode,
+                ..Auto::default()
+            };
+            let older: OlderAuto = serde_json::from_value(stored(&auto)).unwrap();
+            assert_ne!(older.auto_reset, OlderReset::On, "{mode:?}");
+            // And this build reads back what it wrote.
+            assert_eq!(read(stored(&auto)), mode);
+        }
+        let on = Auto {
+            auto_reset: AutoReset::On,
+            ..Auto::default()
+        };
+        assert_eq!(stored(&on)["auto_reset"], "dry-run");
+        assert_eq!(stored(&on)["auto_reset_mode"], "on");
+        assert!(stored(&Auto::default()).get("auto_reset_mode").is_none());
+    }
+
+    #[test]
+    fn an_older_builds_off_wins_and_its_on_is_only_dry_run() {
+        // An older build's `reset off` rewrites only auto_reset.
+        assert_eq!(read(with("off".into(), Some("on"))), AutoReset::Off);
+        // Its `reset dry-run` keeps this build's on: it only logged anyway.
+        assert_eq!(read(with("dry-run".into(), Some("on"))), AutoReset::On);
+        // Its `reset on`, without this build's field: dry-run until this
+        // build turns it on.
+        assert_eq!(read(with("on".into(), None)), AutoReset::DryRun);
+        assert_eq!(read(with("dry-run".into(), None)), AutoReset::DryRun);
+        // A mode this build doesn't know is off.
+        assert_eq!(read(with("dry-run".into(), Some("on-v9"))), AutoReset::Off);
+    }
+
+    #[test]
+    fn json_output_shows_the_real_mode() {
+        let on = Auto {
+            auto_reset: AutoReset::On,
+            ..Auto::default()
+        };
+        let public = on.public_json();
+        assert_eq!(public["auto_reset"], "on");
+        assert!(public.get("auto_reset_mode").is_none());
     }
 }
