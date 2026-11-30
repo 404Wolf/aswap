@@ -785,6 +785,13 @@ fn one_keeper_at_a_time() {
     assert!(exclusive(&store).unwrap().is_none());
     drop(first);
     assert!(exclusive(&store).unwrap().is_some());
+    // Released though a forked child shares the open file (a copy of the
+    // descriptor stands in for it).
+    let held = exclusive(&store).unwrap().unwrap();
+    let inherited = held.0.try_clone().unwrap();
+    drop(held);
+    assert!(exclusive(&store).unwrap().is_some());
+    drop(inherited);
 }
 
 #[test]

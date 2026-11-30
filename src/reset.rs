@@ -2024,8 +2024,16 @@ pub fn tick(store: &Store, provider: Provider) -> Result<Option<Step>> {
     )
     .map(Some)
 }
-/// The held reset lock (`codex-reset.lock`).
+/// The held reset lock (`codex-reset.lock`), unlocked explicitly when
+/// dropped: a process forked meanwhile shares the open file until it
+/// execs, and closing ours alone would leave the lock held through it (as
+/// `store::Guard` does for the store's locks).
 pub struct ResetLock(std::fs::File);
+impl Drop for ResetLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 fn exclusive(store: &Store) -> Result<Option<ResetLock>> {
     use fs2::FileExt;

@@ -887,7 +887,17 @@ fn access(profile: &Path, at: u64) -> Access {
     }
 }
 
-fn exclusive(store: &Store) -> Result<Option<std::fs::File>> {
+/// The held keeper lock, unlocked explicitly when dropped: a process forked
+/// meanwhile (the keeper's own agy prompt) shares the open file until it
+/// execs, and closing ours alone would leave the lock held through it.
+struct KeeperLock(std::fs::File);
+impl Drop for KeeperLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn exclusive(store: &Store) -> Result<Option<KeeperLock>> {
     use fs2::FileExt;
     use std::os::unix::fs::OpenOptionsExt;
     let path = store.root.join("agy-keeper.lock");
@@ -901,7 +911,10 @@ fn exclusive(store: &Store) -> Result<Option<std::fs::File>> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
         .safe("cannot open the agy keeper lock")?;
-    Ok(file.try_lock_exclusive().is_ok().then_some(file))
+    Ok(file
+        .try_lock_exclusive()
+        .is_ok()
+        .then_some(KeeperLock(file)))
 }
 
 struct StorePort<'a> {
