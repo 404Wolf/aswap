@@ -164,7 +164,9 @@ fn cache_serializes_fetches_and_backoff_survives_processes() {
     let c = usage::cached_with(&store, &a, 1000, |_| Ok(observation(42.0, 1000).usage)).unwrap();
     assert_eq!(c.used(1000), Some(42.0));
     usage::cached_with(&store, &a, 1179, |_| panic!("cache bypassed")).unwrap();
-    let c = usage::cached_with(&store, &a, 1180, |_| {
+    // Past its TTL, but a Claude login waits out its usage floor too.
+    usage::cached_with(&store, &a, 1180, |_| panic!("floor bypassed")).unwrap();
+    let c = usage::cached_with(&store, &a, 1300, |_| {
         Err(usage::Failure {
             status: Some(429),
             kind: "http-429",
@@ -172,8 +174,8 @@ fn cache_serializes_fetches_and_backoff_survives_processes() {
         })
     })
     .unwrap();
-    assert!(c.next_poll_at >= 4780);
-    assert_eq!(c.used(1180), None);
+    assert!(c.next_poll_at >= 4900);
+    assert_eq!(c.used(1300), None);
     usage::cached_with(&store, &a, 2000, |_| panic!("backoff bypassed")).unwrap();
     let c = usage::cached_with(&store, &a, 5000, |_| Ok(observation(10.0, 5000).usage)).unwrap();
     assert_eq!(c.used(5000), Some(10.0));
@@ -389,7 +391,11 @@ fn flat_retained_limits_decode_and_keep_the_cache_timestamp_when_migrated() {
 fn forced_poll_can_repair_earlier_and_undecodable_cache_formats() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path().join("store")).unwrap();
-    let account = account("synthetic");
+    // Codex: a Claude login's forced reads keep its usage floor.
+    let account = Account {
+        provider: Provider::Codex,
+        label: "synthetic".into(),
+    };
     let mut state = store.load().unwrap();
     state.accounts.push(account.clone());
     store.save(&state).unwrap();
@@ -795,7 +801,12 @@ fn percentages_are_percentage_points_and_windows_remain_separate() {
 fn expired_windows_refetch_once_then_respect_failure_backoff_and_manual_refresh() {
     let t = tempfile::tempdir().unwrap();
     let store = Store::open(t.path().join("store")).unwrap();
-    let a = account("one");
+    // Codex: a forced read of a Claude login never cuts its Retry-After
+    // short (claude_usage_is_polled_at_most_once_per_floor_per_login).
+    let a = Account {
+        provider: Provider::Codex,
+        label: "one".into(),
+    };
     let mut state = store.load().unwrap();
     state.accounts.push(a.clone());
     store.save(&state).unwrap();
@@ -1071,30 +1082,31 @@ fn duplicate_logins_share_one_fresh_fetch() {
     usage::cached_with(&store, &a, 1000, |_| Ok(observation(42.0, 1000).usage)).unwrap();
     let shared = usage::cached_with(&store, &b, 1010, |_| panic!("alias fetched again")).unwrap();
     assert_eq!(shared.used(1010), Some(42.0));
-    // Once the sibling's observation ages out, the alias fetches for itself.
-    let own = usage::cached_with(&store, &b, 1000 + usage::TTL, |_| {
-        Ok(observation(43.0, 1180).usage)
+    // Once the login's floor has passed (and the sibling's observation has
+    // aged out), the alias fetches for itself.
+    let floor = usage::CLAUDE_USAGE_FLOOR;
+    let own = usage::cached_with(&store, &b, 1000 + floor, |_| {
+        Ok(observation(43.0, 1000 + floor).usage)
     })
     .unwrap();
-    assert_eq!(own.used(1180), Some(43.0));
+    assert_eq!(own.used(1000 + floor), Some(43.0));
 
-    usage::cached_mode_with(&store, &a, 1200, true, |_| {
-        Ok(weekly(100.0, Some(2000), 1200).usage)
+    let (limit_at, alias_at) = (1000 + 2 * floor, 1000 + 3 * floor);
+    usage::cached_mode_with(&store, &a, limit_at, true, |_| {
+        Ok(weekly(100.0, Some(90_000), limit_at).usage)
     })
     .unwrap();
-    usage::cached_mode_with(
-        &store,
-        &b,
-        1280,
-        true,
-        |_| Ok(observation(39.0, 1280).usage),
-    )
+    usage::cached_mode_with(&store, &b, alias_at, true, |_| {
+        Ok(observation(39.0, alias_at).usage)
+    })
     .unwrap();
     // A sibling's newer partial snapshot cannot replace the known limit.
-    let partial =
-        usage::cached_with(&store, &a, 1380, |_| Ok(observation(39.0, 1380).usage)).unwrap();
-    assert_eq!(partial.fetched_at, 1380);
-    assert_eq!(partial.used(1380), None);
+    let partial = usage::cached_with(&store, &a, alias_at + 100, |_| {
+        panic!("polled within the floor")
+    })
+    .unwrap();
+    assert_eq!(partial.fetched_at, limit_at);
+    assert_eq!(partial.used(alias_at + 100), Some(100.0));
 }
 
 #[test]
@@ -1235,17 +1247,11 @@ fn concurrent_reads_of_one_account_fetch_once() {
         assert_eq!(slow.join().unwrap().used(1000), Some(10.0));
     });
     assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // A forced read waits for it, then fetches itself.
+    // A forced read (past the Claude floor) fetches itself.
+    let at = 1000 + usage::CLAUDE_USAGE_FLOOR;
     let forced =
-        usage::cached_mode_with(
-            &store,
-            &a,
-            1001,
-            true,
-            |_| Ok(observation(20.0, 1001).usage),
-        )
-        .unwrap();
-    assert_eq!(forced.used(1001), Some(20.0));
+        usage::cached_mode_with(&store, &a, at, true, |_| Ok(observation(20.0, at).usage)).unwrap();
+    assert_eq!(forced.used(at), Some(20.0));
 }
 
 #[test]
@@ -1364,4 +1370,1123 @@ fn an_account_denied_ordinary_usage_is_never_a_recovery_candidate() {
     assert_eq!(denied.used(at), Some(10.0));
     denied.ordinary_usage = aswap::usage::OrdinaryUsage::Denied;
     assert_eq!(denied.used(at), Some(100.0));
+}
+
+/// Two profiles of one login (and one other login) in a store, with a
+/// counting fake standing in for the usage endpoint.
+fn aliased_store(t: &std::path::Path) -> Store {
+    let store = Store::open(t.join("store")).unwrap();
+    let _guard = store.lock().unwrap();
+    let mut s = store.load().unwrap();
+    for (label, login) in [
+        ("first", "synthetic-same"),
+        ("alias", "synthetic-same"),
+        ("other", "synthetic-other"),
+    ] {
+        s.accounts.push(account(label));
+        let profile = store.profile(Provider::Claude, label).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join(Provider::Claude.auth_file()), b"{}").unwrap();
+        std::fs::write(
+            profile.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"accountUuid":"{login}"}}}}"#),
+        )
+        .unwrap();
+    }
+    store.save(&s).unwrap();
+    store
+}
+
+#[test]
+fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let calls = std::cell::Cell::new(0);
+    let limited = |_: &std::path::Path| {
+        calls.set(calls.get() + 1);
+        Err(usage::Failure::http(429, 300))
+    };
+    let first = usage::cached_with(&store, &account("first"), 1000, limited).unwrap();
+    assert_eq!(first.next_poll_at, 1300);
+    // The alias honours the login's Retry-After: no second request, and its
+    // own row says why, with the same retry time.
+    let alias = usage::cached_with(&store, &account("alias"), 1010, limited).unwrap();
+    assert_eq!(
+        calls.get(),
+        1,
+        "the alias polled a rate-limited login again"
+    );
+    assert_eq!(alias.http_status, Some(429));
+    assert_eq!(alias.retry_after, Some(300));
+    assert_eq!(alias.next_poll_at, 1300);
+    assert_eq!(alias.diagnostic().unwrap()["class"], "rate-limited");
+    // Stored per profile: a later read of the alias keeps waiting.
+    usage::cached_with(&store, &account("alias"), 1200, limited).unwrap();
+    assert_eq!(calls.get(), 1);
+    // Another login is not held back by it.
+    usage::cached_with(&store, &account("other"), 1010, |_| {
+        calls.set(calls.get() + 1);
+        Ok(observation(10.0, 1010).usage)
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 2);
+    // Once Retry-After has passed, the login is polled once more.
+    let ok = |_: &std::path::Path| {
+        calls.set(calls.get() + 1);
+        Ok(observation(20.0, 1300).usage)
+    };
+    usage::cached_with(&store, &account("alias"), 1300, ok).unwrap();
+    assert_eq!(calls.get(), 3);
+    let first = usage::cached_with(&store, &account("first"), 1305, ok).unwrap();
+    assert_eq!(
+        calls.get(),
+        3,
+        "the first profile adopts its alias's reading"
+    );
+    assert_eq!(first.used(1305), Some(20.0));
+    assert_eq!(first.error, None);
+}
+
+#[test]
+fn forced_reads_of_aliases_poll_one_login_once() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let e = Endpoint::new();
+    // `usage --refresh` forces every row in turn.
+    e.answer(Ok(observation(30.0, 1000).usage));
+    usage::cached_mode_with(&store, &first, 1000, true, e.fetch()).unwrap();
+    let row = usage::cached_mode_with(&store, &alias, 1002, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 1, "a forced alias read polled the login again");
+    assert_eq!(row.used(1002), Some(30.0));
+    // A forced pass that meets a 429 shares it too.
+    e.answer(Err(usage::Failure::http(429, 120)));
+    usage::cached_mode_with(&store, &first, 2000, true, e.fetch()).unwrap();
+    let row = usage::cached_mode_with(&store, &alias, 2003, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.http_status, Some(429));
+    assert_eq!(row.next_poll_at, 2120);
+    // Once the floor (and the Retry-After) has passed, a forced read asks.
+    e.answer(Ok(observation(40.0, 2300).usage));
+    usage::cached_mode_with(
+        &store,
+        &alias,
+        2000 + usage::CLAUDE_USAGE_FLOOR,
+        true,
+        e.fetch(),
+    )
+    .unwrap();
+    assert_eq!(e.calls(), 3);
+}
+
+/// A counting fake usage endpoint: each call returns the next answer.
+struct Endpoint(
+    std::cell::RefCell<Vec<std::result::Result<Usage, usage::Failure>>>,
+    std::cell::Cell<usize>,
+);
+impl Endpoint {
+    fn new() -> Self {
+        Self(Default::default(), Default::default())
+    }
+    fn answer(&self, result: std::result::Result<Usage, usage::Failure>) -> &Self {
+        self.0.borrow_mut().push(result);
+        self
+    }
+    fn fetch(
+        &self,
+    ) -> impl FnOnce(&std::path::Path) -> std::result::Result<Usage, usage::Failure> + '_ {
+        move |_| {
+            self.1.set(self.1.get() + 1);
+            self.0.borrow_mut().remove(0)
+        }
+    }
+    fn calls(&self) -> usize {
+        self.1.get()
+    }
+}
+
+/// An alias's own auth failure is its own: a sibling's 429 or (forced)
+/// success never replaces it, so its row still asks for a sign-in and a
+/// re-login still clears its backoff. It still waits out the login's
+/// usage Retry-After (not the floor: a 401 earns no 429).
+#[test]
+fn an_alias_keeps_its_own_auth_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    let own = usage::cached_with(&store, &alias, 1000, e.fetch()).unwrap();
+    assert_eq!(own.http_status, Some(401));
+    e.answer(Err(usage::Failure::http(429, 3600)));
+    usage::cached_mode_with(&store, &first, 1300, true, e.fetch()).unwrap();
+    // During the login's Retry-After: no request, and still its own 401.
+    let own = usage::cached_with(&store, &alias, 2000, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(own.error.as_deref(), Some("http-401"));
+    assert_eq!(own.http_status, Some(401));
+    // A forced read right after a sibling's success: no adoption; a 401
+    // row is not held by the floor (a 401 earns no 429), so it asks.
+    e.answer(Ok(observation(10.0, 5000).usage));
+    usage::cached_mode_with(&store, &first, 5000, true, e.fetch()).unwrap();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    let own = usage::cached_mode_with(&store, &alias, 5005, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 4);
+    assert_eq!(own.http_status, Some(401));
+    assert_eq!(own.used(5005), None);
+}
+
+/// Only the usage endpoint's own 429 is shared, only while it lasts, and
+/// only if it is newer than the alias's own last poll.
+#[test]
+fn only_a_current_newer_usage_429_is_shared() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let cache = |store: &Store, label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
+    // A token endpoint's 429 is no usage rate limit.
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure {
+        kind: "refresh-http-429",
+        ..usage::Failure::http(429, 600)
+    }));
+    usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
+    let row = usage::cached_with(&store, &alias, 1010, e.fetch()).unwrap();
+    assert_eq!(row.http_status, None);
+    assert_eq!(row.error, None);
+
+    // A 429 whose next check is due (as after a sign-in) is not taken.
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let mut lapsed = rate_limited(10.0, 90_000);
+    lapsed.last_attempt = 1000;
+    lapsed.next_poll_at = 1005;
+    cache(&store, "first", &lapsed);
+    let row = usage::cached_mode_with(&store, &alias, 1010, true, |_| panic!("floor")).unwrap();
+    assert_eq!(row.error, None);
+
+    // An older 429 never overrides a reading the alias took since.
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let mut older = rate_limited(10.0, 90_000);
+    older.last_attempt = 1000;
+    older.next_poll_at = 4600;
+    cache(&store, "first", &older);
+    let mut newer = weekly(20.0, Some(90_000), 1500);
+    newer.last_attempt = 1500;
+    cache(&store, "alias", &newer);
+    let row =
+        usage::cached_with(&store, &alias, 1500 + usage::TTL, |_| panic!("Retry-After")).unwrap();
+    assert_eq!(row.error, None, "an older 429 replaced a newer reading");
+    assert_eq!(row.fetched_at, 1500);
+}
+
+/// A forced read polls again exactly when the login's floor has passed.
+#[test]
+fn a_forced_read_past_the_floor_polls() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let floor = usage::CLAUDE_USAGE_FLOOR;
+    let e = Endpoint::new();
+    e.answer(Ok(observation(10.0, 1000).usage));
+    usage::cached_mode_with(&store, &account("first"), 1000, true, e.fetch()).unwrap();
+    usage::cached_mode_with(&store, &account("alias"), 1000 + floor - 1, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 1);
+    e.answer(Ok(observation(20.0, 1000 + floor).usage));
+    let row =
+        usage::cached_mode_with(&store, &account("alias"), 1000 + floor, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.used(1000 + floor), Some(20.0));
+}
+
+/// Two Codex profiles in one workspace (synthetic: same account_id,
+/// different members). Their identity is the workspace, not the member,
+/// so they are "aliases": the 429 and forced-read sharing is Claude's only.
+/// Documents the pre-existing behaviour too: an unforced read still adopts
+/// the other member's successful reading.
+#[test]
+fn codex_members_of_one_workspace_share_no_429_and_no_forced_read() {
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::open(t.path().join("store")).unwrap();
+    let codex = |label: &str| Account {
+        provider: Provider::Codex,
+        label: label.into(),
+    };
+    {
+        let _guard = store.lock().unwrap();
+        let mut s = store.load().unwrap();
+        for (label, member) in [("one", "a"), ("two", "b")] {
+            s.accounts.push(codex(label));
+            let profile = store.profile(Provider::Codex, label).unwrap();
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join(Provider::Codex.auth_file()),
+                format!(
+                    r#"{{"email":"member-{member}@example.com","tokens":{{"account_id":"synthetic-workspace"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        store.save(&s).unwrap();
+    }
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(429, 600)));
+    usage::cached_with(&store, &codex("one"), 1000, e.fetch()).unwrap();
+    e.answer(Ok(observation(10.0, 1010).usage));
+    let two = usage::cached_with(&store, &codex("two"), 1010, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2, "a 429 was shared across workspace members");
+    assert_eq!(two.error, None);
+    e.answer(Ok(observation(20.0, 1020).usage));
+    usage::cached_mode_with(&store, &codex("one"), 1020, true, e.fetch()).unwrap();
+    e.answer(Ok(observation(30.0, 1025).usage));
+    usage::cached_mode_with(&store, &codex("two"), 1025, true, e.fetch()).unwrap();
+    assert_eq!(
+        e.calls(),
+        4,
+        "a forced read was shared across workspace members"
+    );
+    // Pre-existing (not changed here): an unforced read adopts the other
+    // member's fresh success.
+    let one = usage::cached_with(&store, &codex("one"), 1020 + usage::TTL, |_| {
+        panic!("pre-existing success sharing changed")
+    })
+    .unwrap();
+    assert_eq!(one.used(1025 + 10), Some(30.0));
+}
+
+/// A store with one agy login whose access token has aged out while its
+/// refresh token remains, and a fake agy: `models` runs agy's refresh flow
+/// (rewriting the login, or failing as an unreachable token endpoint does,
+/// by the `mode` file), `-p /usage` answers a quota. Each call is counted.
+struct StaleAgy {
+    root: tempfile::TempDir,
+}
+impl StaleAgy {
+    fn new(mode: &str) -> Self {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let store = Store::open(root.join("agy-store")).unwrap();
+        let account = Account {
+            provider: Provider::Agy,
+            label: "synthetic".into(),
+        };
+        let mut state = store.load().unwrap();
+        state.accounts.push(account.clone());
+        store.save(&state).unwrap();
+        let profile = store.profile(Provider::Agy, &account.label).unwrap();
+        aswap::store::json_write(
+            &profile.join(Provider::Agy.auth_file()),
+            &json!({
+                "auth_method":"consumer",
+                "id_token_email":"fake@example.com",
+                "token":{"access_token":"synthetic-access",
+                    "refresh_token":"synthetic-refresh","expiry":"2026-01-01T00:00:00Z"}
+            }),
+        )
+        .unwrap();
+        fs::write(root.join("mode"), mode).unwrap();
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let response = json!({
+            "status":"SUCCESS", "conversation_id":"", "num_turns":0,
+            "command":{"name":"usage","data":{"groups":[{"buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,
+                    "reset_time":"2099-01-01T00:00:00Z"}
+            ]}]}}
+        });
+        let control = root.display();
+        let program = root.join("synthetic-agy");
+        fs::write(
+            &program,
+            format!(
+                r#"#!{shell}
+gemini=; log=
+for a in "$@"; do
+  case "$a" in
+    --gemini_dir=*) gemini=${{a#--gemini_dir=}} ;;
+    --log-file=*) log=${{a#--log-file=}} ;;
+  esac
+done
+auth="$gemini/antigravity-cli/antigravity-oauth-token"
+case " $* " in
+  *" --version "*) echo 1.5.13 ;;
+  *" models "*)
+    echo renewal >> "{control}/calls"
+    case "$(cat "{control}/mode")" in
+      ok) printf '%s' '{{"auth_method":"consumer","id_token_email":"fake@example.com","token":{{"access_token":"synthetic-renewed","refresh_token":"synthetic-refresh","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}}}' > "$auth"
+          echo 'Error: Eligibility check failed' ;;
+      *) echo 'W browser.go:258] token refresh failed: oauth2: "backend_error"' >> "$log"
+         echo 'Error: Please sign in to view available models.'; exit 1 ;;
+    esac ;;
+  *" -p /usage --output-format json "*)
+    echo usage >> "{control}/calls"
+    grep -q synthetic-renewed "$auth" || exit 3
+    printf '%s\n' '{response}' ;;
+  *) exit 1 ;;
+esac
+"#,
+                shell = shell.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.join("config");
+        fs::create_dir_all(config.join("aswap")).unwrap();
+        fs::write(
+            config.join("aswap/config.toml"),
+            format!(
+                "[stores.agy]\nroot = {:?}\nprivate_root = {:?}\nprogram = {program:?}\n",
+                store.root,
+                root.join("agy-private"),
+            ),
+        )
+        .unwrap();
+        Self { root: t }
+    }
+    /// `aswap usage agy --refresh --json`: the account's row.
+    fn usage(&self) -> serde_json::Value {
+        let root = self.root.path();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_aswap"))
+            .args([
+                "usage",
+                "agy",
+                "--account",
+                "synthetic",
+                "--refresh",
+                "--json",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("legacy-data"))
+            .env("ASWAP_AGY_BIN", root.join("missing-agy"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        status["accounts"][0].clone()
+    }
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// An idle agy login with an aged-out access token (refresh token present)
+/// is renewed by a usage check, which then reads its quota, instead of
+/// staying "stale" until something runs it.
+#[test]
+fn a_usage_check_renews_a_stale_agy_login_and_reads_its_quota() {
+    let agy = StaleAgy::new("ok");
+    let row = agy.usage();
+    assert_eq!(agy.calls(), ["renewal", "usage"], "{row}");
+    assert!(row["usage_error"].is_null(), "{row}");
+    let bucket = &row["usage"]["windows"][0];
+    assert_eq!(bucket["name"], "gemini-weekly", "{row}");
+    assert_eq!(bucket["used_percent"], 25.0);
+}
+
+/// A renewal that failed without a verdict says so until the renewal can
+/// try again (RENEW_INTERVAL later), never "stale; renews on the next
+/// check" in between, and the row's next check is that retry.
+#[test]
+fn a_failed_agy_renewal_is_reported_until_its_retry() {
+    let agy = StaleAgy::new("backend");
+    let started = aswap::now();
+    let row = agy.usage();
+    assert_eq!(agy.calls(), ["renewal"], "{row}");
+    assert_eq!(
+        row["usage_error"]["class"], "agy-refresh-unavailable",
+        "{row}"
+    );
+    let next = row["next_poll_at"].as_u64().unwrap();
+    assert!(
+        next >= started + aswap::agy::RENEW_INTERVAL,
+        "next check {}s after the failure, renewal retries after {}s: {row}",
+        next - started,
+        aswap::agy::RENEW_INTERVAL
+    );
+    // Asked again during the cooldown: still the failure, and nothing run.
+    let row = agy.usage();
+    assert_eq!(agy.calls(), ["renewal"], "{row}");
+    assert_eq!(
+        row["usage_error"]["class"], "agy-refresh-unavailable",
+        "{row}"
+    );
+}
+
+/// A reading whose usage check is now rate-limited (the usage endpoint's
+/// 429): last known `p`% with a weekly window resetting at `reset`.
+fn rate_limited(p: f64, reset: u64) -> Cached {
+    let mut c = weekly(p, Some(reset), 1000);
+    c.error = Some("http-429".into());
+    c.http_status = Some(429);
+    c.retry_after = Some(2500);
+    c.last_attempt = 4000;
+    c.next_poll_at = 6500;
+    c
+}
+
+/// Every known account is spent: an exhausted session may move to one whose
+/// usage check is rate-limited, if its last reading (this weekly window)
+/// was under the threshold, the lowest first.
+#[test]
+fn an_exhausted_session_moves_to_a_rate_limited_account_last_known_below_threshold() {
+    let at = 5000;
+    let settings = Auto::default();
+    let pick = |entries: &[(Account, Cached)]| {
+        usage::choose("current", entries, &settings, at, true, None).map(|a| a.label.clone())
+    };
+    let spent = [
+        (account("current"), weekly(100.0, Some(9000), at)),
+        (account("spent"), weekly(100.0, Some(9000), at)),
+        (account("high"), weekly(95.0, Some(9000), at)),
+    ];
+    let with = |extra: Vec<(Account, Cached)>| {
+        let mut entries = spent.to_vec();
+        entries.extend(extra);
+        entries
+    };
+    assert_eq!(
+        pick(&with(vec![
+            (account("limited-ten"), rate_limited(10.0, 9000)),
+            (account("limited-zero"), rate_limited(0.0, 9000)),
+        ]))
+        .as_deref(),
+        Some("limited-zero")
+    );
+    // Never over a known account under the threshold.
+    assert_eq!(
+        pick(&with(vec![
+            (account("limited-zero"), rate_limited(0.0, 9000)),
+            (account("good"), weekly(50.0, Some(9000), at)),
+        ]))
+        .as_deref(),
+        Some("good")
+    );
+    // A reading from a weekly window that has since reset says nothing now.
+    // (its session window, which never reset, does not stand in for it).
+    let past = rate_limited(0.0, 4500);
+    assert_eq!(
+        pick(&with(vec![(account("past"), past)])).as_deref(),
+        Some("high")
+    );
+    // Last known over the threshold.
+    assert_eq!(
+        pick(&with(vec![(account("over"), rate_limited(92.0, 9000))])).as_deref(),
+        Some("high")
+    );
+    // Auth failures, a token endpoint's 429 and a provider's limit notice
+    // (an inference rejection) are no rate-limited usage check.
+    for (error, status) in [
+        ("http-401", 401),
+        ("refresh-http-429", 429),
+        ("provider-limit", 429),
+    ] {
+        let mut c = rate_limited(0.0, 9000);
+        c.error = Some(error.into());
+        c.http_status = Some(status);
+        assert_eq!(
+            pick(&with(vec![(account("other"), c)])).as_deref(),
+            Some("high"),
+            "{error}"
+        );
+    }
+    // A session with room never moves for it.
+    let calm = [
+        (account("current"), weekly(40.0, Some(9000), at)),
+        (account("limited-zero"), rate_limited(0.0, 9000)),
+    ];
+    assert!(usage::choose("current", &calm, &settings, at, false, None).is_none());
+}
+
+/// A Claude alias waiting out its own 429 still takes its sibling's fresh
+/// reading (no request): an alias of a spent login never looks like a
+/// rate-limited account with room.
+#[test]
+fn a_rate_limited_alias_of_a_spent_login_takes_the_spent_reading() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    // As stored before aliases shared a 429: the alias waits out its own
+    // (last known 0%), while its sibling has read the login spent since.
+    let cache = |label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
+    cache("alias", &rate_limited(0.0, 90_000));
+    cache("first", &weekly(100.0, Some(90_000), 4100));
+    let alias = usage::cached_with(&store, &account("alias"), 4110, |_| panic!("polled")).unwrap();
+    assert_eq!(alias.error, None, "the alias kept its 429");
+    assert_eq!(alias.used(4110), Some(100.0));
+}
+
+#[test]
+fn a_rate_limited_row_says_last_known_and_rate_limited() {
+    let c = rate_limited(12.0, 9000);
+    let rendered = aswap::display::render(
+        &[aswap::display::Row {
+            provider: "claude",
+            label: "synthetic",
+            active: false,
+            reserved: false,
+            identity: &aswap::identity::Identity::default(),
+            duplicates: &[],
+            cached: &c,
+        }],
+        false,
+        120,
+        false,
+        5000,
+    );
+    assert!(
+        rendered.contains("last known 12%, usage check rate-limited"),
+        "{rendered}"
+    );
+}
+
+/// One Claude profile whose access token expired at 500 (with or without
+/// its refresh token) while its usage check waits out a 429 until 3500.
+fn expired_claude(refresh_token: bool) -> (tempfile::TempDir, Store, Account) {
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::open(t.path().join("store")).unwrap();
+    let a = account("expired");
+    let _guard = store.lock().unwrap();
+    let mut s = store.load().unwrap();
+    s.accounts.push(a.clone());
+    store.save(&s).unwrap();
+    let profile = store.profile(Provider::Claude, "expired").unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let mut oauth = serde_json::json!({"accessToken":"synthetic-a","expiresAt":500_000u64});
+    if refresh_token {
+        oauth["refreshToken"] = "synthetic-r".into();
+    }
+    aswap::store::json_write(
+        &profile.join(Provider::Claude.auth_file()),
+        &serde_json::json!({ "claudeAiOauth": oauth }),
+    )
+    .unwrap();
+    let mut c = rate_limited(0.0, 9000);
+    c.next_poll_at = 3500;
+    aswap::store::json_write(&profile.join("usage-cache.json"), &c).unwrap();
+    drop(_guard);
+    (t, store, a)
+}
+fn renew_to(store: &Store, expires_at: u64) {
+    let path = store
+        .profile(Provider::Claude, "expired")
+        .unwrap()
+        .join(Provider::Claude.auth_file());
+    let mut auth: serde_json::Value = aswap::store::json_read(&path).unwrap();
+    auth["claudeAiOauth"]["expiresAt"] = (expires_at * 1000).into();
+    aswap::store::json_write(&path, &auth).unwrap();
+}
+
+/// A usage 429 backoff must not stop an idle login's renewal: the login is
+/// renewed (one token request, no usage request) and its Retry-After kept.
+#[test]
+fn an_expired_claude_login_renews_while_its_usage_check_waits_out_a_429() {
+    let (_t, store, a) = expired_claude(true);
+    let refreshes = std::cell::Cell::new(0);
+    let row = usage::cached_mode_refreshing(
+        &store,
+        &a,
+        1000,
+        false,
+        |_| {
+            refreshes.set(refreshes.get() + 1);
+            renew_to(&store, 90_000);
+            Ok(true)
+        },
+        |_| panic!("polled usage during its Retry-After"),
+    )
+    .unwrap();
+    assert_eq!(refreshes.get(), 1, "the expired login was not renewed");
+    assert_eq!(usage::local_login(&store, &a, 1000), usage::Login::Valid);
+    assert_eq!(row.http_status, Some(429));
+    assert_eq!(row.next_poll_at, 3500);
+}
+
+/// A login that could not renew is judged by that, over its cached 429:
+/// its row says so, and it is no rate-limited fallback.
+#[test]
+fn a_cached_429_never_hides_an_expired_claude_login() {
+    let at = 1000;
+    let settings = Auto::default();
+    let spent = (account("current"), weekly(100.0, Some(9000), at));
+    // No refresh token: expired.
+    let (_t, store, a) = expired_claude(false);
+    assert_eq!(usage::local_login(&store, &a, at), usage::Login::Expired);
+    let row =
+        usage::cached_mode_refreshing(&store, &a, at, false, |_| Ok(false), |_| panic!("polled"))
+            .unwrap();
+    assert_eq!(row.diagnostic().unwrap()["class"], "claude-login-expired");
+    let entries = [spent.clone(), (a.clone(), row.clone())];
+    assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
+    let text = render(&row, at);
+    assert!(text.contains("Claude login expired"), "{text}");
+    assert!(!text.contains("rate-limited"), "{text}");
+    // A refresh that fails: the failure, not the 429.
+    let (_t, store, a) = expired_claude(true);
+    let row = usage::cached_mode_refreshing(
+        &store,
+        &a,
+        at,
+        false,
+        |_| Err(usage::Failure::new("refresh-http-error")),
+        |_| panic!("polled"),
+    )
+    .unwrap();
+    assert!(!usage::rate_limited_last_known(&row, at).is_some());
+    let entries = [spent.clone(), (a.clone(), row.clone())];
+    assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
+    assert!(!render(&row, at).contains("rate-limited"));
+    // Renewable but not renewed here (no refresh owner): still a fallback
+    // (a run renews it), and its row says it is stale, not rate-limited.
+    let (_t, store, a) = expired_claude(true);
+    assert_eq!(usage::local_login(&store, &a, at), usage::Login::Renewable);
+    let row =
+        usage::cached_mode_refreshing(&store, &a, at, false, |_| Ok(false), |_| panic!("polled"))
+            .unwrap();
+    let entries = [spent, (a.clone(), row.clone())];
+    assert_eq!(
+        usage::choose("current", &entries, &settings, at, true, None).map(|a| a.label.as_str()),
+        Some("expired")
+    );
+    let shown = usage::judged(row, usage::local_login(&store, &a, at), true);
+    let text = render(&shown, at);
+    assert!(
+        text.contains("Claude access token expired; renews"),
+        "{text}"
+    );
+}
+fn render(c: &Cached, at: u64) -> String {
+    aswap::display::render(
+        &[aswap::display::Row {
+            provider: "claude",
+            label: "synthetic",
+            active: false,
+            reserved: false,
+            identity: &aswap::identity::Identity::default(),
+            duplicates: &[],
+            cached: c,
+        }],
+        false,
+        120,
+        false,
+        at,
+    )
+}
+
+/// A Claude login is asked at most once per CLAUDE_USAGE_FLOOR, by any of
+/// its profiles, forced reads and passed resets included, and never during
+/// its usage Retry-After; a forced read meanwhile is served from cache.
+#[test]
+fn claude_usage_is_polled_at_most_once_per_floor_per_login() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let floor = usage::CLAUDE_USAGE_FLOOR;
+    let e = Endpoint::new();
+    e.answer(Ok(weekly(10.0, Some(1050), 1000).usage));
+    usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
+    for (who, at) in [(&first, 1100), (&alias, 1200), (&first, 1000 + floor - 1)] {
+        // Forced, and past the weekly reset at 1050: still no request.
+        let row =
+            usage::cached_mode_with(&store, who, at, true, |_| panic!("polled at {at}")).unwrap();
+        if who.label == "first" {
+            assert_eq!(row.fetched_at, 1000);
+        }
+    }
+    assert_eq!(e.calls(), 1);
+    e.answer(Err(usage::Failure::http(429, 2500)));
+    usage::cached_mode_with(&store, &alias, 1000 + floor, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    // A forced read never cuts a Retry-After short.
+    for who in [&first, &alias] {
+        let row = usage::cached_mode_with(&store, who, 1000 + floor + 1000, true, |_| {
+            panic!("polled during Retry-After")
+        })
+        .unwrap();
+        assert_eq!(row.http_status, Some(429));
+    }
+    // Other providers keep their own cadence.
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::open(t.path().join("store")).unwrap();
+    let codex = Account {
+        provider: Provider::Codex,
+        label: "solo".into(),
+    };
+    {
+        let _guard = store.lock().unwrap();
+        let mut s = store.load().unwrap();
+        s.accounts.push(codex.clone());
+        store.save(&s).unwrap();
+    }
+    let e = Endpoint::new();
+    e.answer(Ok(observation(10.0, 1000).usage))
+        .answer(Ok(observation(20.0, 1010).usage));
+    usage::cached_mode_with(&store, &codex, 1000, true, e.fetch()).unwrap();
+    usage::cached_mode_with(&store, &codex, 1010, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+}
+
+/// A confirming read (a limit notice's) never asks a Claude login during
+/// its usage Retry-After, by any of its profiles: it has no answer.
+#[test]
+fn a_confirming_read_waits_out_the_logins_retry_after() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let path = store
+        .profile(Provider::Claude, "first")
+        .unwrap()
+        .join("usage-cache.json");
+    aswap::store::json_write(&path, &rate_limited(10.0, 90_000)).unwrap();
+    for who in ["first", "alias"] {
+        let reading = usage::fresh_read_with(&store, &account(who), 5000, |_| {
+            panic!("asked during Retry-After")
+        });
+        assert!(reading.is_none());
+    }
+    // After it, the provider is asked.
+    let reading = usage::fresh_read_with(&store, &account("alias"), 6500, |_| {
+        Ok(observation(10.0, 6500).usage)
+    });
+    assert!(reading.is_some());
+}
+
+/// A synthetic Claude login file with the given tokens.
+fn claude_login(store: &Store, label: &str, access: &str) {
+    let path = store
+        .profile(Provider::Claude, label)
+        .unwrap()
+        .join(Provider::Claude.auth_file());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    aswap::store::json_write(
+        &path,
+        &serde_json::json!({"claudeAiOauth":{"accessToken":access,
+            "refreshToken":"synthetic-r","expiresAt":99_999_999_000u64}}),
+    )
+    .unwrap();
+}
+
+/// A profile's own 401 stays until its credential changes: a later usage
+/// 429 adds its Retry-After but never replaces the 401, and a changed
+/// login (by any path) clears it, the login's Retry-After still honoured.
+#[test]
+fn a_401_is_sticky_until_the_credential_changes() {
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    e.answer(Err(usage::Failure::http(429, 600)));
+    let row = usage::cached_with(&store, &a, 2000, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.error.as_deref(), Some("http-401"), "a 429 hid the 401");
+    assert_eq!(row.http_status, Some(401));
+    assert!(row.next_poll_at >= 2600);
+    // The same credential: the 401 stays.
+    {
+        let _lock = store.lock().unwrap();
+        usage::credentials_changed(&store, &a).unwrap();
+    }
+    let row = usage::cached_with(&store, &a, 2100, |_| panic!("Retry-After")).unwrap();
+    assert_eq!(row.http_status, Some(401));
+    // A re-login (new access token, written by any path): no longer 401;
+    // the login's Retry-After still holds, then it is asked again.
+    claude_login(&store, "one", "synthetic-a2");
+    let row = usage::cached_with(&store, &a, 2200, |_| panic!("Retry-After")).unwrap();
+    assert_ne!(row.http_status, Some(401), "a changed login kept its 401");
+    assert_ne!(row.error.as_deref(), Some("http-401"));
+    e.answer(Ok(observation(10.0, 2600).usage));
+    let row = usage::cached_with(&store, &a, 2600, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 3);
+    assert_eq!(row.used(2600), Some(10.0));
+    // credentials_changed on a changed login clears a 401 at once.
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 5000, true, e.fetch()).unwrap();
+    claude_login(&store, "one", "synthetic-a3");
+    {
+        let _lock = store.lock().unwrap();
+        usage::credentials_changed(&store, &a).unwrap();
+    }
+    let path = store
+        .profile(Provider::Claude, "one")
+        .unwrap()
+        .join("usage-cache.json");
+    let stored: Cached = aswap::store::json_read(&path).unwrap();
+    assert_eq!(stored.error, None);
+    assert!(stored.next_poll_at <= aswap::now());
+    // The hash of the login a 401 was answered for is stored only as that.
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 9000, true, e.fetch()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("synthetic-a3") && !text.contains("synthetic-r"));
+    let stored: Cached = aswap::store::json_read(&path).unwrap();
+    assert_eq!(stored.auth_digest.as_deref().map(str::len), Some(16));
+}
+
+/// A renewal that fails during a usage 429 records its failure, but the
+/// 429's Retry-After still holds every read, forced ones too.
+#[test]
+fn a_failed_renewal_never_opens_a_running_retry_after() {
+    let (_t, store, a) = store_with_one();
+    let path = store
+        .profile(Provider::Claude, "one")
+        .unwrap()
+        .join(Provider::Claude.auth_file());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    aswap::store::json_write(
+        &path,
+        &serde_json::json!({"claudeAiOauth":{"accessToken":"synthetic-a",
+            "refreshToken":"synthetic-r","expiresAt":500_000u64}}),
+    )
+    .unwrap();
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(429, 3000)));
+    let never = |_: bool| -> std::result::Result<bool, usage::Failure> { Ok(false) };
+    usage::cached_mode_refreshing(&store, &a, 1000, false, never, e.fetch()).unwrap();
+    let failing = |_: bool| -> std::result::Result<bool, usage::Failure> {
+        Err(usage::Failure::new("refresh-http-error"))
+    };
+    let row = usage::cached_mode_refreshing(&store, &a, 1400, false, failing, e.fetch()).unwrap();
+    assert_eq!(row.error.as_deref(), Some("refresh-http-error"));
+    for (at, force) in [(1500, true), (3999, true), (2000, false)] {
+        usage::cached_mode_refreshing(&store, &a, at, force, never, |_| {
+            panic!("asked at {at} inside the Retry-After")
+        })
+        .unwrap();
+    }
+    assert_eq!(e.calls(), 1);
+}
+
+/// A re-login's first read is due at once, floor or not: a 401 earns no
+/// usage 429, and the new login should be read.
+#[test]
+fn a_relogin_is_read_at_once() {
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    // A 401 row is not held for the floor (forced read of the same login).
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 1010, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    // New login right after that 401, noticed on a forced read: asked.
+    claude_login(&store, "one", "synthetic-a2");
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 1020, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 3);
+    // Then one more new login, noticed on an unforced read: asked at once.
+    claude_login(&store, "one", "synthetic-a2b");
+    e.answer(Ok(observation(10.0, 1100).usage));
+    let row = usage::cached_with(&store, &a, 1100, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 4);
+    assert_eq!(row.used(1100), Some(10.0));
+    // New login, installed with credentials_changed: the next read asks.
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 1500, true, e.fetch()).unwrap();
+    claude_login(&store, "one", "synthetic-a3");
+    {
+        let _lock = store.lock().unwrap();
+        usage::credentials_changed(&store, &a).unwrap();
+    }
+    e.answer(Ok(observation(20.0, 1510).usage));
+    let row = usage::cached_with(&store, &a, 1510, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 6);
+    assert_eq!(row.used(1510), Some(20.0));
+}
+
+/// Surviving mutations of the rate-limited fallback and of judged().
+#[test]
+fn the_rate_limited_fallback_and_judged_edges() {
+    let at = 5000;
+    let settings = Auto::default();
+    let pick = |entries: &[(Account, Cached)], limited: bool| {
+        usage::choose("current", entries, &settings, at, limited, None).map(|a| a.label.clone())
+    };
+    // Only on a forced switch: over the threshold but not spent, no move.
+    let mut over = weekly(95.0, Some(9000), at);
+    over.fetched_at = at;
+    let entries = [
+        (account("current"), over.clone()),
+        (account("high"), weekly(95.0, Some(9000), at)),
+        (account("limited-zero"), rate_limited(0.0, 9000)),
+    ];
+    assert_eq!(pick(&entries, false), None);
+    // Never the current account itself.
+    let entries = [
+        (account("current"), rate_limited(0.0, 9000)),
+        (account("high"), weekly(95.0, Some(9000), at)),
+    ];
+    assert_eq!(pick(&entries, true).as_deref(), Some("high"));
+    // Denied ordinary usage is spent, whatever its percentages.
+    let mut denied = rate_limited(0.0, 9000);
+    denied.usage.ordinary_usage = usage::OrdinaryUsage::Denied;
+    let entries = [
+        (account("current"), weekly(100.0, Some(9000), at)),
+        (account("high"), weekly(95.0, Some(9000), at)),
+        (account("denied"), denied),
+    ];
+    assert_eq!(pick(&entries, true).as_deref(), Some("high"));
+    // judged() never replaces an auth failure.
+    let mut auth = rate_limited(0.0, 9000);
+    auth.error = Some("http-401".into());
+    auth.http_status = Some(401);
+    for login in [usage::Login::Expired, usage::Login::Renewable] {
+        let shown = usage::judged(auth.clone(), login, true);
+        assert_eq!(shown.error.as_deref(), Some("http-401"));
+        assert_eq!(shown.http_status, Some(401));
+    }
+}
+
+/// An alias waiting out its own 429 keeps its own retry time even when a
+/// sibling's newer 429 ends sooner.
+#[test]
+fn an_alias_in_its_own_retry_after_keeps_it() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let write = |label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
+    write("alias", &rate_limited(10.0, 90_000)); // last 4000, next 6500
+    let mut sooner = rate_limited(10.0, 90_000);
+    sooner.last_attempt = 4500;
+    sooner.next_poll_at = 5000;
+    write("first", &sooner);
+    let row = usage::cached_with(&store, &account("alias"), 4600, |_| panic!("polled")).unwrap();
+    assert_eq!(row.next_poll_at, 6500);
+}
+
+/// A forced read past the Claude floor repairs an undecodable cache.
+#[test]
+fn a_forced_claude_read_past_the_floor_repairs_an_undecodable_cache() {
+    let (_t, store, a) = store_with_one();
+    let path = store
+        .profile(a.provider, &a.label)
+        .unwrap()
+        .join("usage-cache.json");
+    let flat = serde_json::to_vec(&flat_limit_cache()).unwrap();
+    let at = 1100 + usage::CLAUDE_USAGE_FLOOR;
+    for bytes in [flat.as_slice(), br#"{"truncated":"#, br#"{"usage":42}"#] {
+        aswap::store::atomic(&path, bytes).unwrap();
+        let cache = usage::cached_mode_with(&store, &a, at, true, |_| {
+            Ok(weekly(39.0, Some(99_999), at).usage)
+        })
+        .unwrap();
+        assert_eq!(cache.used(at), Some(39.0));
+        let repaired: Cached = aswap::store::json_read(&path).unwrap();
+        assert_eq!(repaired.used(at), Some(39.0));
+    }
+}
+
+/// A 401 row that met a usage 429 keeps its 401, and the 429's Retry-After
+/// still holds forced and confirming reads.
+#[test]
+fn a_sticky_401_still_waits_out_its_usage_retry_after() {
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)))
+        .answer(Err(usage::Failure::http(429, 3000)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    let row = usage::cached_with(&store, &a, 1400, e.fetch()).unwrap();
+    assert_eq!(row.http_status, Some(401));
+    usage::cached_mode_with(&store, &a, 1800, true, |_| {
+        panic!("forced inside Retry-After")
+    })
+    .unwrap();
+    assert!(usage::fresh_read_with(&store, &a, 1800, |_| panic!("confirm inside")).is_none());
+    assert_eq!(e.calls(), 2);
+}
+
+/// An unreadable login file is no changed login: the 401 stays.
+#[test]
+fn an_unreadable_login_never_clears_a_401() {
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    let login = store
+        .profile(Provider::Claude, "one")
+        .unwrap()
+        .join(Provider::Claude.auth_file());
+    std::fs::write(&login, b"not json").unwrap();
+    let row = usage::cached_with(&store, &a, 1001, |_| panic!("backoff")).unwrap();
+    assert_eq!(row.http_status, Some(401));
+}
+
+/// Pins of the re-login and Retry-After bookkeeping.
+#[test]
+fn relogin_and_retry_after_bookkeeping() {
+    // N7: any later failure ends a re-login's floor exemption.
+    let changed = Cached {
+        login_changed: true,
+        ..Default::default()
+    };
+    let failed = usage::updated(changed, Err(usage::Failure::new("network")), 1000);
+    assert!(!failed.login_changed);
+
+    // N9: an adopted 429 keeps the longer of the two usage waits.
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let write = |label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
+    let mut own = weekly(10.0, Some(90_000), 1000);
+    own.last_attempt = 1000;
+    own.next_poll_at = 1180;
+    own.usage_retry_until = 9000;
+    write("alias", &own);
+    let mut sibling = rate_limited(10.0, 90_000);
+    sibling.last_attempt = 1500;
+    sibling.next_poll_at = 5000;
+    sibling.usage_retry_until = 5000;
+    write("first", &sibling);
+    let row = usage::cached_with(&store, &account("alias"), 1600, |_| panic!("polled")).unwrap();
+    assert_eq!(row.usage_retry_until, 9000);
+
+    // N12: a changed login cleared during a usage wait shows the 429.
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)))
+        .answer(Err(usage::Failure::http(429, 3000)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    usage::cached_with(&store, &a, 1400, e.fetch()).unwrap();
+    claude_login(&store, "one", "synthetic-a2");
+    let row = usage::cached_with(&store, &a, 1500, |_| panic!("Retry-After")).unwrap();
+    assert_eq!(row.error.as_deref(), Some("http-429"));
+    assert_eq!(row.http_status, Some(429));
 }

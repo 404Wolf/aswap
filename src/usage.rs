@@ -271,6 +271,22 @@ pub struct Cached {
     /// Previously exhausted windows missing from the latest usable observation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unverified_limits: Vec<UnverifiedLimit>,
+    /// For an auth failure: a short hash of the login it was answered for
+    /// (never the login), so a changed login clears it and the same one
+    /// keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_digest: Option<String>,
+    /// Until when the usage endpoint's last 429 asked to wait, whatever
+    /// error the row shows since (a sticky auth failure, a failed renewal).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub usage_retry_until: u64,
+    /// The login changed after an auth failure: the next read is due at
+    /// once, floor or not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_changed: bool,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -314,6 +330,8 @@ impl Cached {
             "refresh-invalid-response" => "refresh-invalid-response",
             "sync-unavailable" => "sync-unavailable",
             "owner-profile-missing" => "owner-profile-missing",
+            "claude-login-expired" => "claude-login-expired",
+            "claude-access-stale" => "claude-access-stale",
             "agy-usage-access-expired" => "agy-usage-access-expired",
             "agy-usage-access-stale" => "agy-usage-access-stale",
             "agy-refresh-unavailable" => "agy-refresh-unavailable",
@@ -957,12 +975,26 @@ pub fn updated(old: Cached, result: std::result::Result<Usage, Failure>, at: u64
                 .saturating_mul(1u64 << failures.saturating_sub(1).min(4))
                 .min(900)
                 .max(e.retry_after);
+            // A usage 429 says nothing about the login: a profile's own auth
+            // failure stays (until its login changes), with the 429's wait.
+            let sticky = e.kind == "http-429" && auth_failure(&old);
+            let until = at.saturating_add(backoff);
             Cached {
-                next_poll_at: at.saturating_add(backoff),
+                usage_retry_until: if e.kind == "http-429" {
+                    until
+                } else {
+                    old.usage_retry_until
+                },
+                login_changed: false,
+                next_poll_at: until,
                 failures,
-                error: Some(e.kind.to_owned()),
+                error: if sticky {
+                    old.error.clone()
+                } else {
+                    Some(e.kind.to_owned())
+                },
                 last_attempt: at,
-                http_status: e.status,
+                http_status: if sticky { old.http_status } else { e.status },
                 retry_after: (e.retry_after > 0).then_some(e.retry_after),
                 ..old
             }
@@ -995,6 +1027,13 @@ fn read_cache(path: &Path, ignore_invalid_json: bool) -> Result<Cached> {
 /// How long an explicit (forced) read waits for another process's fetch of
 /// the same account before returning the cache as it is.
 const FORCED_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// At most one Claude usage request per login (all its profiles, forced
+/// reads included) in this long.
+pub const CLAUDE_USAGE_FLOOR: u64 = 300;
+/// How recent an alias's poll must be for a forced read of the same login
+/// to use its outcome instead of polling again: one `usage --refresh` pass
+/// over every row asks each login once.
+pub const ALIAS_FORCED_WINDOW: u64 = 30;
 
 pub fn cached_mode_with<F>(
     store: &Store,
@@ -1032,7 +1071,9 @@ where
         Decision::Cached(cached) => return Ok(cached),
         Decision::Fetch { path, .. } => (read_cache(&path, force)?, path),
     };
+    let digest = credential_digest(store, account);
     let result = fetcher(&profile);
+    let auth_failed = result.as_ref().err().is_some_and(failure_is_auth);
     let _lock = store.lock()?;
     // The account may have been removed or renamed during the fetch; writing
     // would recreate its old profile directory and block that label.
@@ -1049,7 +1090,10 @@ where
     if latest.fetched_at > snapshot.fetched_at {
         return Ok(latest);
     }
-    let entry = merged(&snapshot, latest, result, at);
+    let mut entry = merged(&snapshot, latest, result, at);
+    if auth_failed {
+        entry.auth_digest = digest;
+    }
     store::json_write(&path, &entry)?;
     Ok(entry)
 }
@@ -1095,6 +1139,175 @@ enum Decision {
         profile: PathBuf,
     },
 }
+/// The usage endpoint itself answered 429 (not the token endpoint, and not
+/// a provider limit seen in a session).
+pub(crate) fn usage_rate_limited(c: &Cached) -> bool {
+    c.error.as_deref() == Some("http-429") && c.http_status == Some(429)
+}
+/// The usage endpoint's 429 still asks this row to wait, whatever error it
+/// shows now.
+fn usage_wait(c: &Cached, at: u64) -> bool {
+    at < c.usage_retry_until || (usage_rate_limited(c) && at < c.next_poll_at)
+}
+/// For a row whose usage check is rate-limited (the usage endpoint's 429):
+/// its last known use, if that reading is from the weekly window still
+/// running (none of its windows has reset since, bar the session window,
+/// which only lowers it). None for any other row.
+pub fn rate_limited_last_known(c: &Cached, at: u64) -> Option<f64> {
+    if !usage_rate_limited(c)
+        || c.fetched_at == 0
+        || !c.unverified_limits.is_empty()
+        || c.usage.ordinary_usage == OrdinaryUsage::Denied
+    {
+        return None;
+    }
+    c.usage.weekly(at)?;
+    c.usage
+        .windows
+        .iter()
+        .filter(|w| w.resets_at.is_none_or(|r| r > at))
+        .map(|w| w.used_percent)
+        .reduce(f64::max)
+}
+/// What this profile's own login file says about its access token, from
+/// metadata only (its expiry, whether a refresh token is present).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Login {
+    /// Not expired, or nothing known locally (not Claude, no file).
+    Valid,
+    /// Expired, with a refresh token to renew it from.
+    Renewable,
+    /// Expired with nothing to renew it from.
+    Expired,
+}
+pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
+    if account.provider != Provider::Claude {
+        return Login::Valid;
+    }
+    let Some(auth) = store
+        .profile(account.provider, &account.label)
+        .ok()
+        .and_then(|p| store::json_read::<Value>(&p.join(account.provider.auth_file())).ok())
+    else {
+        return Login::Valid;
+    };
+    if crate::refresh::expires_at(account.provider, &auth).is_none_or(|expiry| expiry > at) {
+        return Login::Valid;
+    }
+    let refreshable = auth
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    if refreshable {
+        Login::Renewable
+    } else {
+        Login::Expired
+    }
+}
+/// The row as selection (and, with `display`, status) should judge it: a
+/// locally expired login wins over any usage error but an auth one, which
+/// already says the login is the trouble. Selection skips an expired login
+/// with nothing to renew it from; status also says when a renewable one
+/// is stale rather than showing the usage error it hides. Never stored.
+pub fn judged(mut c: Cached, login: Login, display: bool) -> Cached {
+    let class = match login {
+        Login::Valid => return c,
+        Login::Expired => "claude-login-expired",
+        Login::Renewable if display && c.error.is_some() => "claude-access-stale",
+        Login::Renewable => return c,
+    };
+    if !auth_failure(&c) {
+        c.error = Some(class.into());
+        c.http_status = None;
+        c.retry_after = None;
+    }
+    c
+}
+/// A renewal attempted outside a usage fetch failed: the row says so (an
+/// auth-class failure) and keeps its usage backoff.
+fn record_refresh_failure(store: &Store, account: &Account, failure: &Failure) -> Result<()> {
+    let _lock = store.lock()?;
+    let state = store.load()?;
+    if store
+        .account(&state, account.provider, Some(&account.label))
+        .is_err()
+    {
+        return Ok(());
+    }
+    let path = store
+        .profile(account.provider, &account.label)?
+        .join("usage-cache.json");
+    let mut c = read_cache(&path, true)?;
+    c.error = Some(failure.kind.to_owned());
+    c.http_status = failure.status;
+    c.auth_digest = credential_digest(store, account);
+    store::json_write(&path, &c)
+}
+/// A short hash of this profile's login (its access and refresh tokens),
+/// to tell whether it changed; never the login itself.
+pub(crate) fn credential_digest(store: &Store, account: &Account) -> Option<String> {
+    let auth: Value = store::json_read(
+        &store
+            .profile(account.provider, &account.label)
+            .ok()?
+            .join(account.provider.auth_file()),
+    )
+    .ok()?;
+    let (access, refresh) = match account.provider {
+        Provider::Claude => ("/claudeAiOauth/accessToken", "/claudeAiOauth/refreshToken"),
+        Provider::Codex => ("/tokens/access_token", "/tokens/refresh_token"),
+        Provider::Agy => ("/token/access_token", "/token/refresh_token"),
+    };
+    let token = |p: &str| auth.pointer(p).and_then(Value::as_str).unwrap_or_default();
+    let bytes = serde_json::to_vec(&(token(access), token(refresh))).ok()?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    Some(
+        digest.as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+fn failure_is_auth(f: &Failure) -> bool {
+    matches!(f.status, Some(401 | 403))
+        || matches!(f.kind, "http-401" | "http-403")
+        || f.kind.starts_with("refresh-")
+        || f.kind.ends_with("invalid-grant")
+}
+/// An auth failure answered for a login that has since changed no longer
+/// applies: clear it (a usage Retry-After still running stays a 429).
+/// True if it changed `c`.
+fn clear_if_login_changed(store: &Store, account: &Account, c: &mut Cached, at: u64) -> bool {
+    // Compared only when both are known: an unreadable login is no change.
+    let Some(now_digest) = credential_digest(store, account) else {
+        return false;
+    };
+    if !auth_failure(c) || c.auth_digest.as_ref().is_none_or(|d| *d == now_digest) {
+        return false;
+    }
+    c.auth_digest = None;
+    c.failures = 0;
+    c.login_changed = true;
+    if usage_wait(c, at) {
+        c.error = Some("http-429".into());
+        c.http_status = Some(429);
+    } else {
+        c.error = None;
+        c.http_status = None;
+        c.retry_after = None;
+        c.next_poll_at = 0;
+    }
+    true
+}
+/// A failure only this profile's own sign-in can fix.
+fn auth_failure(c: &Cached) -> bool {
+    matches!(c.http_status, Some(401 | 403))
+        || c.error.as_deref().is_some_and(|e| {
+            matches!(e, "http-401" | "http-403")
+                || e.starts_with("refresh-")
+                || e.ends_with("invalid-grant")
+        })
+}
 /// Under the store lock: the cache if it is still good (or a fresh alias's
 /// reading, which it adopts), else what a fetch needs.
 fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Result<Decision> {
@@ -1104,6 +1317,9 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     let profile = store.profile(account.provider, &account.label)?;
     let path = profile.join("usage-cache.json");
     let mut old = read_cache(&path, force)?;
+    if clear_if_login_changed(store, account, &mut old, at) {
+        store::json_write(&path, &old)?;
+    }
     if account.provider == Provider::Agy && old.error.as_deref() == Some("provider-limit") {
         // Older builds could mark Agy from screen text alone. Read native
         // quota now instead of waiting for that mark's backoff to lapse.
@@ -1117,33 +1333,89 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     let reset_due = old
         .reset_times()
         .any(|r| r <= at && old.last_attempt.max(old.fetched_at) < r);
-    if !force && !reset_due && at < old.next_poll_at {
+    let shared = account.provider == Provider::Claude && !auth_failure(&old);
+    let mut siblings = Vec::new();
+    for alias in crate::identity::duplicates(store, account, &state.accounts) {
+        let sibling = store
+            .profile(account.provider, &alias)?
+            .join("usage-cache.json");
+        if sibling.exists() {
+            siblings.push(store::json_read::<Cached>(&sibling)?);
+        }
+    }
+    // Claude's usage endpoint rate-limits a login hard (Retry-After of most
+    // of an hour): whichever profile asks, forced or not, a login is asked
+    // at most once per CLAUDE_USAGE_FLOOR, and never during its 429's
+    // Retry-After, not even for a passed reset. Meanwhile a read is served
+    // from cache (or a sibling's newer reading).
+    // An auth failure earns no usage 429, and a changed login should be
+    // read: neither waits for the floor (a running Retry-After still holds).
+    let floor_free = auth_failure(&old) || old.login_changed;
+    let held = account.provider == Provider::Claude && {
+        let polled = |c: &Cached| c.last_attempt.max(c.fetched_at);
+        let last = siblings.iter().map(polled).fold(polled(&old), u64::max);
+        (!floor_free && last > 0 && at < last.saturating_add(CLAUDE_USAGE_FLOOR))
+            || std::iter::once(&old)
+                .chain(&siblings)
+                .any(|c| usage_wait(c, at))
+    };
+    // A Claude alias waiting (its own 429, or the floor) still takes a
+    // sibling's newer reading (no request): the login may be spent since.
+    let own_wait = !force && !reset_due && at < old.next_poll_at;
+    let waiting = own_wait || held;
+    if waiting && !(shared && (held || usage_rate_limited(&old))) {
         return Ok(Decision::Cached(old));
     }
-    // Aliases of one login share one quota: reuse a fresh sibling observation
-    // instead of fetching again, which would double the provider's rate limit.
-    if !force {
-        for alias in crate::identity::duplicates(store, account, &state.accounts) {
-            let sibling = store
-                .profile(account.provider, &alias)?
-                .join("usage-cache.json");
-            if !sibling.exists() {
+    // Aliases of one login share one quota: an unforced read reuses a
+    // sibling's fresh reading instead of fetching again. Claude aliases
+    // (one account in one organization) also share the usage endpoint's
+    // rate limit, and a forced read reuses a sibling's poll from the last
+    // ALIAS_FORCED_WINDOW seconds (or the floor), so one pass over every
+    // row asks each login once. Codex identity is the workspace, which
+    // members share, so it gets neither. An alias's own auth failure is
+    // never replaced.
+    if force && !shared {
+        return Ok(Decision::Fetch { old, path, profile });
+    }
+    let recent = |polled: u64| !force || held || at < polled.saturating_add(ALIAS_FORCED_WINDOW);
+    for mut other in siblings {
+        if other.error.is_none()
+            && other.fetched_at > old.fetched_at
+            && recent(other.fetched_at)
+            && at < other.fetched_at.saturating_add(TTL)
+            && other.used(at).is_some()
+        {
+            other.preserve_limits(&old);
+            if other.used(at).is_none() {
                 continue;
             }
-            let mut other: Cached = store::json_read(&sibling)?;
-            if other.error.is_none()
-                && other.fetched_at > old.fetched_at
-                && at < other.fetched_at.saturating_add(TTL)
-                && other.used(at).is_some()
-            {
-                other.preserve_limits(&old);
-                if other.used(at).is_none() {
-                    continue;
-                }
-                store::json_write(&path, &other)?;
-                return Ok(Decision::Cached(other));
-            }
+            store::json_write(&path, &other)?;
+            return Ok(Decision::Cached(other));
         }
+        // The provider rate-limits the login, not the profile: every alias
+        // waits out the usage endpoint's 429 and its Retry-After.
+        if shared
+            && !own_wait
+            && usage_rate_limited(&other)
+            && other.last_attempt > old.last_attempt
+            && recent(other.last_attempt)
+            && at < other.next_poll_at
+        {
+            let entry = Cached {
+                error: other.error,
+                http_status: other.http_status,
+                retry_after: other.retry_after,
+                next_poll_at: other.next_poll_at,
+                last_attempt: other.last_attempt,
+                usage_retry_until: other.usage_retry_until.max(old.usage_retry_until),
+                ..old
+            };
+            store::json_write(&path, &entry)?;
+            return Ok(Decision::Cached(entry));
+        }
+    }
+    if waiting {
+        return Ok(Decision::Cached(old));
     }
     Ok(Decision::Fetch { old, path, profile })
 }
@@ -1176,7 +1448,23 @@ where
     let path = profile.join("usage-cache.json");
     let snapshot = {
         let _lock = store.lock().ok()?;
-        read_cache(&path, true).ok()?
+        let snapshot = read_cache(&path, true).ok()?;
+        // A Claude login under a usage 429 (any of its profiles) would only
+        // earn another: no answer until its Retry-After has passed.
+        if account.provider == Provider::Claude {
+            let state = store.load().ok()?;
+            let limited = |c: &Cached| usage_wait(c, at);
+            let sibling_limited = crate::identity::duplicates(store, account, &state.accounts)
+                .iter()
+                .filter_map(|alias| store.profile(account.provider, alias).ok())
+                .map(|p| p.join("usage-cache.json"))
+                .filter(|p| p.exists())
+                .any(|p| store::json_read::<Cached>(&p).is_ok_and(|c| limited(&c)));
+            if limited(&snapshot) || sibling_limited {
+                return None;
+            }
+        }
+        snapshot
     };
     let result = fetcher(&profile);
     let fresh = result.as_ref().ok().cloned();
@@ -1195,6 +1483,39 @@ where
     }
     store::json_write(&path, &merged(&snapshot, latest, result, at)).ok()?;
     fresh
+}
+/// `cached_mode_with`, renewing a locally expired Claude login with
+/// `refresh` even while the usage check waits out a backoff (tests give
+/// both the refresh and the fetch).
+pub fn cached_mode_refreshing<F>(
+    store: &Store,
+    account: &Account,
+    at: u64,
+    force: bool,
+    refresh: impl Fn(bool) -> std::result::Result<bool, Failure>,
+    fetcher: F,
+) -> Result<Cached>
+where
+    F: FnOnce(&Path) -> std::result::Result<Usage, Failure>,
+{
+    // A fetch renews a due login itself (fetch_refreshing); a backoff
+    // skips the fetch, and with it the only renewal of an idle login, for
+    // as long as a Retry-After lasts. Renew it anyway: the token endpoint
+    // is not the usage endpoint, and refresh keeps its own backoff.
+    if local_login(store, account, at) == Login::Renewable {
+        let waiting = {
+            let _lock = store.lock()?;
+            let path = store
+                .profile(account.provider, &account.label)?
+                .join("usage-cache.json");
+            !force && at < read_cache(&path, true)?.next_poll_at
+        };
+        if waiting && let Err(failure) = refresh(false) {
+            record_refresh_failure(store, account, &failure)?;
+        }
+    }
+    let cached = cached_mode_with(store, account, at, force, fetcher)?;
+    Ok(judged(cached, local_login(store, account, at), false))
 }
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
@@ -1301,7 +1622,7 @@ fn cached_renewing(store: &Store, account: &Account, force: bool, renew: bool) -
         }
         crate::refresh::refresh(store, account, now(), force)
     };
-    cached_mode_with(store, account, now(), force, |p| {
+    cached_mode_refreshing(store, account, now(), force, refresh, |p| {
         fetch_refreshing(account, p, refresh, |p| {
             fetch_with_agy_program(account, p, store.agy_program())
         })
@@ -1401,11 +1722,29 @@ pub fn choose<'a>(
             .min_by(|(_, a), (_, b)| rank(preference, a, b, at))
             .map(|(a, _)| a)
     };
-    eligible(threshold, exhausted, settings.prefer).or_else(|| {
-        exhausted
-            .then(|| eligible(100.0, true, Prefer::Headroom))
-            .flatten()
-    })
+    // Every known account is at or over the threshold: one whose usage
+    // check is only rate-limited, last known under it in this weekly
+    // window, is the better bet (lowest first). If it is spent after all,
+    // its session's limit notice takes the usual path.
+    let rate_limited = || {
+        entries
+            .iter()
+            .filter(|(a, _)| a.label != current && settings.allows(&a.label, pinned))
+            .filter_map(|(a, c)| {
+                rate_limited_last_known(c, at)
+                    .filter(|v| *v < threshold)
+                    .map(|v| (a, v))
+            })
+            .min_by(|(_, x), (_, y)| x.total_cmp(y))
+            .map(|(a, _)| a)
+    };
+    eligible(threshold, exhausted, settings.prefer)
+        .or_else(|| exhausted.then(rate_limited).flatten())
+        .or_else(|| {
+            exhausted
+                .then(|| eligible(100.0, true, Prefer::Headroom))
+                .flatten()
+        })
 }
 /// A switch that is not forced by quota: with `WeeklyReset`, a new launch (or
 /// the selection monitor) moves to an eligible account whose weekly window
@@ -1449,6 +1788,7 @@ pub fn mark_auth_expired(store: &Store, account: &Account) -> Result<()> {
     };
     entry.error = Some("http-401".into());
     entry.http_status = Some(401);
+    entry.auth_digest = credential_digest(store, account);
     entry.last_attempt = now();
     entry.next_poll_at = now().saturating_add(TTL);
     store::json_write(&path, &entry)
@@ -1482,6 +1822,14 @@ pub fn credentials_changed(store: &Store, account: &Account) -> Result<()> {
     // Invalid quota data has no backoff to clear and must not prevent token
     // refresh ahead of the poll that repairs the cache.
     let mut cache = read_cache(&path, true)?;
+    // A failure recorded with its login's hash clears only if the login
+    // really changed (and then entirely).
+    if cache.auth_digest.is_some() {
+        if clear_if_login_changed(store, account, &mut cache, now()) {
+            store::json_write(&path, &cache)?;
+        }
+        return Ok(());
+    }
     if cache.http_status == Some(401)
         || cache
             .error

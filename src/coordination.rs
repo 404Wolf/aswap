@@ -336,6 +336,14 @@ mod packet_cache {
         cache: &Cached,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        // The owner's login hash and re-login mark mean nothing to a
+        // follower (it holds an access-only copy) and stay on the owner.
+        if cache.auth_digest.is_some() || cache.login_changed {
+            let mut local = cache.clone();
+            local.auth_digest = None;
+            local.login_changed = false;
+            return serialize(&local, serializer);
+        }
         let has_named_slots = cache
             .usage
             .windows
@@ -1393,6 +1401,24 @@ fn serve_watch(store: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The owner's local bookkeeping stays on the owner: a follower holds
+    /// another copy of the login, so its hash and re-login mark mean nothing
+    /// there.
+    #[test]
+    fn owner_only_cache_fields_stay_off_the_wire() {
+        #[derive(Serialize)]
+        struct Wire<'a>(#[serde(with = "packet_cache")] &'a Cached);
+        let cache = Cached {
+            auth_digest: Some("0011223344556677".into()),
+            login_changed: true,
+            usage_retry_until: 9000,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(Wire(&cache)).unwrap();
+        assert!(wire.get("auth_digest").is_none(), "{wire}");
+        assert!(wire.get("login_changed").is_none(), "{wire}");
+        assert_eq!(wire["usage_retry_until"], 9000);
+    }
     fn seed() -> (tempfile::TempDir, Store) {
         let t = tempfile::tempdir().unwrap();
         let mut store = Store::open(t.path().join("store")).unwrap();

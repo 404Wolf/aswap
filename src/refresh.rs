@@ -209,7 +209,12 @@ where
         return match crate::agy::renew_held(store, account, at) {
             crate::agy::Renewal::Renewed { .. } => Ok(true),
             crate::agy::Renewal::Skipped(_) => Ok(false),
-            crate::agy::Renewal::Unavailable => Err(Failure::new("agy-refresh-unavailable")),
+            // The next usage check is the renewal's own retry: checking
+            // sooner could only repeat this answer.
+            crate::agy::Renewal::Unavailable => Err(Failure {
+                retry_after: crate::agy::renewal_retry_at(store, account).saturating_sub(at),
+                ..Failure::new("agy-refresh-unavailable")
+            }),
             crate::agy::Renewal::Revoked => Err(Failure::new("agy-refresh-invalid-grant")),
         };
     }

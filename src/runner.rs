@@ -2188,6 +2188,7 @@ fn entries_from_cache(store: &Store, provider: Provider) -> Result<Vec<(Account,
             } else {
                 usage::Cached::default()
             };
+            let cache = usage::judged(cache, usage::local_login(store, &a, now()), false);
             Ok((a, cache))
         })
         .collect()

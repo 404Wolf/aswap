@@ -129,6 +129,13 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         "refresh-invalid-grant" | "expired-or-invalid-token" => {
             (format!("login expired ({detail})"), Some(readd))
         }
+        // The access token expired and nothing here can renew it.
+        "claude-login-expired" => ("Claude login expired".into(), Some(readd)),
+        // Expired, with a refresh token: the next refresh or run renews it.
+        "claude-access-stale" => (
+            "Claude access token expired; renews on the next refresh or run".into(),
+            None,
+        ),
         // No refresh token: running the account cannot renew it.
         "agy-usage-access-expired" => ("Agy access token expired".into(), Some(readd)),
         // The refresh token remains; agy renews the access token itself.
@@ -142,10 +149,19 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         "agy-refresh-invalid-grant" => ("Agy login revoked (invalid_grant)".into(), Some(readd)),
         "agy-usage-auth-unavailable" => ("Agy quota access unavailable".into(), Some(readd)),
         "forbidden" => (format!("usage forbidden ({detail}) · {retry}"), None),
-        "rate-limited" => (
-            format!("usage API rate-limited ({detail}{after}) · {retry}"),
-            None,
-        ),
+        "rate-limited" => match crate::usage::rate_limited_last_known(c, now) {
+            Some(used) => (
+                format!(
+                    "last known {}, usage check rate-limited ({detail}{after}) · {retry}",
+                    percent(used)
+                ),
+                None,
+            ),
+            None => (
+                format!("usage API rate-limited ({detail}{after}) · {retry}"),
+                None,
+            ),
+        },
         "network" => (format!("network error · {retry}"), None),
         "sync-unavailable" => (
             "refresh owner unreachable over SSH; showing the last synced data".into(),

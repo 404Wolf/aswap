@@ -304,6 +304,41 @@ profiles. Stale data remains last-known utilization, dimmed and tagged stale,
 never a question-mark bar or assumed empty quota. A provider token rotation
 invalidates authentication backoff, while a quota endpoint Retry-After survives.
 
+Profiles of one Claude login (same account and organization) share one
+quota and one usage rate limit. An alias adopts a sibling's newer usage-endpoint
+429 (Retry-After and next poll) into its own row until that lapses, and a
+forced read reuses a sibling's poll from the last 30 seconds; neither replaces
+an alias's own auth failure (401/403, refresh-*, invalid grant). Codex identity
+is the workspace, which several members share, so Codex aliases share only an
+unforced fresh reading. A Claude alias in its own 429 backoff still adopts a
+sibling's newer success, without a request.
+
+Claude cadence: a login (all its profiles in one store) is asked at most once
+per CLAUDE_USAGE_FLOOR (300 s; TTL is 180 s), forced reads and passed resets
+included, and never during its usage 429's Retry-After. Every attempt counts,
+a network error too, so a failed read also holds `usage --refresh` for the
+floor. The Retry-After is kept apart from the row's error (`usage_retry_until`),
+so a sticky auth failure or a failed renewal shown since never opens it. An
+auth-failure row, and a login that has just changed, are not held by the
+floor (a 401 earns no 429; the new login is read at once). The per-login usage
+lock (an flock keyed by login identity in the store root) serializes
+fetches across processes of one store; separate stores, and separate OS
+users, do not share it: each polls on its own. One refresh owner with
+followers (aswap sync) is how such a login is polled once.
+
+A profile's auth failure records a short SHA-256 prefix of the login it was
+answered for (`auth_digest`, never sent to followers). A later usage 429 keeps
+the auth failure (taking only its Retry-After); a login whose tokens hash
+differently clears it on the next read or on credentials_changed.
+
+Selection under a forced switch: known accounts under the threshold first; then,
+only if none, an account whose usage check is rate-limited (usage-endpoint 429,
+never auth or token-endpoint errors, never a provider limit mark) whose last
+reading is from the weekly window still running and under the threshold,
+lowest first; then known accounts under 100%. For an agy row whose renewal failed,
+`retry_after_seconds` is the renewal cooldown left (seconds until it may try
+again), not a server's Retry-After.
+
 The refresh-owner role must be explicit; defaults never let three newly upgraded
 monitors all begin rotating copied refresh tokens. Claude's published official
 npm client @anthropic-ai/claude-code 2.1.81 defines JSON POST
