@@ -19,13 +19,19 @@ with log.open('a') as f: f.write(json.dumps(args)+'\n')
 if args[:1]==['-c']: args=args[2:]
 mode=os.environ.get('FAKE_LOGIN','same')
 if mode=='fail': sys.exit(1)
+if mode=='sigint':
+    import signal
+    # Ctrl-C reaches the whole foreground group: aswap too.
+    os.kill(os.getppid(), signal.SIGINT)
+    import time; time.sleep(0.3)
 account={'same':'1','other':'2'}.get(mode,'1')
 if os.path.basename(sys.argv[0])=='claude':
     assert args==['auth','login'], args
     d=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
-    (d/'.credentials.json').write_text(json.dumps({'claudeAiOauth':{
-        'accessToken':'synthetic-reauth-access','refreshToken':'synthetic-reauth-refresh',
-        'expiresAt':4000000000000}}))
+    oauth={'accessToken':'synthetic-reauth-access','refreshToken':'synthetic-reauth-refresh',
+        'expiresAt':4000000000000}
+    if mode=='norefresh': del oauth['refreshToken']
+    (d/'.credentials.json').write_text(json.dumps({'claudeAiOauth':oauth}))
     cfg=json.loads((d/'.claude.json').read_text())
     cfg['oauthAccount']={'accountUuid':'synthetic-account-'+account,'organizationUuid':'synthetic-org'}
     (d/'.claude.json').write_text(json.dumps(cfg))
@@ -297,4 +303,123 @@ fn running_child() {
         "synthetic-reauth-access"
     );
     assert_eq!(auth["claudeAiOauth"]["refreshToken"], "aswap-owner-managed");
+}
+
+#[test]
+fn a_login_without_a_refresh_token_changes_nothing() {
+    let t = Sandbox::new();
+    t.claude_one();
+    let auth = t.profile("claude").join(".credentials.json");
+    let before = fs::read(&auth).unwrap();
+    let out = t.invoke("norefresh", &["reauth", "claude", "one"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no refresh token"));
+    assert_eq!(fs::read(&auth).unwrap(), before);
+}
+
+#[test]
+fn ctrl_c_during_the_login_leaves_it_to_the_login() {
+    let t = Sandbox::new();
+    t.claude_one();
+    t.ok("sigint", &["reauth", "claude", "one"]);
+    assert_eq!(
+        t.read(&t.profile("claude").join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+        "synthetic-reauth-refresh"
+    );
+}
+
+#[test]
+fn reauth_keeps_settings_and_retry_after_and_clears_the_refresh_backoff() {
+    let t = Sandbox::new();
+    t.claude_one();
+    let config = t.profile("claude").join(".claude.json");
+    let mut value = t.read(&config);
+    value["syntheticSetting"] = json!(1);
+    value["oauthStale"] = json!("synthetic-stale");
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let retry = aswap::now() + 3600;
+    fs::write(
+        t.profile("claude").join("usage-cache.json"),
+        serde_json::to_vec(
+            &json!({"error":"http-429","http_status":429,"retry_after":retry,
+            "next_poll_at":retry,"fetched_at":1,"last_attempt":1}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    t.ok("same", &["reauth", "claude", "one"]);
+    let value = t.read(&config);
+    assert_eq!(value["syntheticSetting"], 1, "its other settings stay");
+    assert!(
+        value.get("oauthStale").is_none(),
+        "the old login's account fields go"
+    );
+    assert_eq!(value["oauthAccount"]["accountUuid"], "synthetic-account-1");
+    let cache = t.read(&t.profile("claude").join("usage-cache.json"));
+    assert_eq!(
+        cache["retry_after"], retry,
+        "a provider's Retry-After holds"
+    );
+    assert!(cache["next_poll_at"].as_u64().unwrap() >= retry);
+    // A token-refresh backoff of the account goes.
+    let root = t.root().join("data/aswap");
+    let lock = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.starts_with("claude-") && n.ends_with(".refresh.lock"))
+        .expect("the account's refresh lock");
+    let backoff = root.join(lock.replace(".refresh.lock", ".refresh-backoff.json"));
+    fs::write(&backoff, br#"{"next":4000000000,"failures":3}"#).unwrap();
+    t.ok("same", &["reauth", "claude", "one"]);
+    assert!(!backoff.exists());
+}
+
+#[test]
+fn reauth_refuses_while_an_alias_has_a_pending_rotation() {
+    let t = Sandbox::new();
+    t.claude_one();
+    // The same account under a second label, mid-rotation.
+    t.ok("same", &["add", "claude", "dup"]);
+    let dup = t.root().join("data/aswap/profiles/claude/dup");
+    fs::write(dup.join(".credentials.json.pending"), b"{}").unwrap();
+    let auth = t.profile("claude").join(".credentials.json");
+    let before = fs::read(&auth).unwrap();
+    let out = t.invoke("same", &["reauth", "claude", "one"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("an alias has an unresolved pending login"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&auth).unwrap(), before);
+}
+
+#[test]
+fn reauth_removes_login_directories_an_interrupted_one_left() {
+    use fs2::FileExt;
+    let t = Sandbox::new();
+    t.claude_one();
+    let parent = t.root().join("data/aswap/reauth");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = |name: &str| {
+        let path = parent.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".credentials.json"), b"{}").unwrap();
+        path
+    };
+    // Left with its lock free, left before it was locked (a minute ago),
+    // and one a running reauth holds.
+    let stale = dir("claude-stale");
+    fs::write(stale.join(".aswap-reauth.lock"), b"").unwrap();
+    let unlocked = dir("claude-unlocked");
+    fs::File::open(&unlocked)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+        .unwrap();
+    let running = dir("claude-running");
+    let held = fs::File::create(running.join(".aswap-reauth.lock")).unwrap();
+    held.lock_exclusive().unwrap();
+    t.ok("same", &["reauth", "claude", "one"]);
+    assert!(!stale.exists() && !unlocked.exists());
+    assert!(running.exists());
 }

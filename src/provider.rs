@@ -788,6 +788,37 @@ pub struct Reauth {
     /// Where the replaced login was backed up.
     pub replaced_login_backup: PathBuf,
 }
+/// The lock a running reauth holds inside its private login directory.
+const REAUTH_LOCK: &str = ".aswap-reauth.lock";
+/// Removes private login directories an interrupted reauth left behind:
+/// each one whose lock no running reauth holds.
+fn sweep_reauth_dirs(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let free = match std::fs::OpenOptions::new()
+            .write(true)
+            .open(path.join(REAUTH_LOCK))
+        {
+            Ok(lock) => fs2::FileExt::try_lock_exclusive(&lock).is_ok(),
+            // No lock yet: just being created, unless it is a minute old.
+            Err(_) => entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 60),
+        };
+        if free && path.starts_with(parent) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
 /// An account key, shortened for display: never an email or a token.
 fn short(key: &str) -> String {
     key.chars().take(8).collect()
@@ -820,13 +851,22 @@ pub fn reauth(
         ));
     }
     // A fresh private directory for the provider's own login: never the
-    // profile, a view or the live home.
+    // profile, a view or the live home. It holds its own lock while in use;
+    // ones left by an interrupted reauth are removed.
     let parent = store.root.join("reauth");
     store::private_dir(&parent)?;
+    sweep_reauth_dirs(&parent);
     let dir = tempfile::Builder::new()
         .prefix(&format!("{provider}-"))
         .tempdir_in(&parent)
         .safe("cannot create a private login directory")?;
+    let in_use = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.path().join(REAUTH_LOCK))
+        .safe("cannot lock the private login directory")?;
+    fs2::FileExt::lock_exclusive(&in_use).safe("cannot lock the private login directory")?;
     if provider == Provider::Claude {
         store::json_write(
             &dir.path().join(".claude.json"),
@@ -843,7 +883,23 @@ pub fn reauth(
         Provider::Claude => &["auth", "login"][..],
         _ => &["login"][..],
     });
-    let status = command.status().safe("cannot start the provider's login")?;
+    // Ctrl-C belongs to the login: aswap ignores it meanwhile, so it
+    // still cleans up; the login itself gets the default.
+    // SAFETY: signal() only changes this process's disposition; the
+    // pre_exec hook runs in the forked child, where signal() is
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let status = command.status();
+    unsafe {
+        libc::signal(libc::SIGINT, previous);
+    }
+    let status = status.safe("cannot start the provider's login")?;
     if !status.success() {
         return Err(Error(
             "the provider's login did not finish; nothing changed",
@@ -919,6 +975,9 @@ pub fn reauth(
         _ => next = login,
     }
     crate::refresh::forget_backoff(store, &account);
+    // The login first: a failure after it leaves the profile's account
+    // fields as they were, never naming an account its login isn't.
+    crate::refresh::install_login(store, &account, &aliases, &next)?;
     if provider == Provider::Claude {
         // The new login's account fields replace the profile's; its other
         // settings stay.
@@ -931,7 +990,7 @@ pub fn reauth(
         }
         store::json_write(&own_config, &merged)?;
     }
-    crate::refresh::install_login(store, &account, &aliases, &next)?;
+    // Keyed by the account the profile names now.
     crate::refresh::forget_backoff(store, &account);
     crate::usage::login_replaced(store, &account, same)?;
     Ok(Reauth {
