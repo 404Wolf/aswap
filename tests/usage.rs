@@ -1862,3 +1862,135 @@ fn a_failed_agy_renewal_is_reported_until_its_retry() {
         "{row}"
     );
 }
+
+/// A reading whose usage check is now rate-limited (the usage endpoint's
+/// 429): last known `p`% with a weekly window resetting at `reset`.
+fn rate_limited(p: f64, reset: u64) -> Cached {
+    let mut c = weekly(p, Some(reset), 1000);
+    c.error = Some("http-429".into());
+    c.http_status = Some(429);
+    c.retry_after = Some(2500);
+    c.last_attempt = 4000;
+    c.next_poll_at = 6500;
+    c
+}
+
+/// Every known account is spent: an exhausted session may move to one whose
+/// usage check is rate-limited, if its last reading (this weekly window)
+/// was under the threshold, the lowest first.
+#[test]
+fn an_exhausted_session_moves_to_a_rate_limited_account_last_known_below_threshold() {
+    let at = 5000;
+    let settings = Auto::default();
+    let pick = |entries: &[(Account, Cached)]| {
+        usage::choose("current", entries, &settings, at, true, None).map(|a| a.label.clone())
+    };
+    let spent = [
+        (account("current"), weekly(100.0, Some(9000), at)),
+        (account("spent"), weekly(100.0, Some(9000), at)),
+        (account("high"), weekly(95.0, Some(9000), at)),
+    ];
+    let with = |extra: Vec<(Account, Cached)>| {
+        let mut entries = spent.to_vec();
+        entries.extend(extra);
+        entries
+    };
+    assert_eq!(
+        pick(&with(vec![
+            (account("limited-ten"), rate_limited(10.0, 9000)),
+            (account("limited-zero"), rate_limited(0.0, 9000)),
+        ]))
+        .as_deref(),
+        Some("limited-zero")
+    );
+    // Never over a known account under the threshold.
+    assert_eq!(
+        pick(&with(vec![
+            (account("limited-zero"), rate_limited(0.0, 9000)),
+            (account("good"), weekly(50.0, Some(9000), at)),
+        ]))
+        .as_deref(),
+        Some("good")
+    );
+    // A reading from a weekly window that has since reset says nothing now.
+    let mut past = rate_limited(0.0, 4500);
+    past.usage.windows.retain(|w| w.name == "seven_day");
+    assert_eq!(
+        pick(&with(vec![(account("past"), past)])).as_deref(),
+        Some("high")
+    );
+    // Last known over the threshold.
+    assert_eq!(
+        pick(&with(vec![(account("over"), rate_limited(92.0, 9000))])).as_deref(),
+        Some("high")
+    );
+    // Auth failures, a token endpoint's 429 and a provider's limit notice
+    // (an inference rejection) are no rate-limited usage check.
+    for (error, status) in [
+        ("http-401", 401),
+        ("refresh-http-429", 429),
+        ("provider-limit", 429),
+    ] {
+        let mut c = rate_limited(0.0, 9000);
+        c.error = Some(error.into());
+        c.http_status = Some(status);
+        assert_eq!(
+            pick(&with(vec![(account("other"), c)])).as_deref(),
+            Some("high"),
+            "{error}"
+        );
+    }
+    // A session with room never moves for it.
+    let calm = [
+        (account("current"), weekly(40.0, Some(9000), at)),
+        (account("limited-zero"), rate_limited(0.0, 9000)),
+    ];
+    assert!(usage::choose("current", &calm, &settings, at, false, None).is_none());
+}
+
+/// A Claude alias waiting out its own 429 still takes its sibling's fresh
+/// reading (no request): an alias of a spent login never looks like a
+/// rate-limited account with room.
+#[test]
+fn a_rate_limited_alias_of_a_spent_login_takes_the_spent_reading() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    // As stored before aliases shared a 429: the alias waits out its own
+    // (last known 0%), while its sibling has read the login spent since.
+    let cache = |label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
+    cache("alias", &rate_limited(0.0, 90_000));
+    cache("first", &weekly(100.0, Some(90_000), 4100));
+    let alias = usage::cached_with(&store, &account("alias"), 4110, |_| panic!("polled")).unwrap();
+    assert_eq!(alias.error, None, "the alias kept its 429");
+    assert_eq!(alias.used(4110), Some(100.0));
+}
+
+#[test]
+fn a_rate_limited_row_says_last_known_and_rate_limited() {
+    let c = rate_limited(12.0, 9000);
+    let rendered = aswap::display::render(
+        &[aswap::display::Row {
+            provider: "claude",
+            label: "synthetic",
+            active: false,
+            reserved: false,
+            identity: &aswap::identity::Identity::default(),
+            duplicates: &[],
+            cached: &c,
+        }],
+        false,
+        120,
+        false,
+        5000,
+    );
+    assert!(
+        rendered.contains("last known 12%, usage check rate-limited"),
+        "{rendered}"
+    );
+}
