@@ -1604,11 +1604,24 @@ pub fn load(store: &Store) -> Result<ResetLog> {
         // the snapshot save, or a lost or older snapshot) are rebuilt from
         // the journal, so their cooldown, skip and "redeemed" signal hold. An
         // ending already recorded (same account, time and outcome) or older
-        // than the snapshot's latest record is left alone.
+        // than the snapshot's latest record is left alone, unless it ends
+        // the redemption the snapshot still shows pending: the snapshot
+        // never saw it, however it is stamped (a reconciled lost reply is
+        // stamped at its attempt, before the records written since).
         let newest = log.history.iter().map(|r| r.at).max();
+        let unseen = log.pending.as_ref().map(|p| p.idempotency_key.clone());
         let mut endings: Vec<(u64, Pending, String)> = closed
-            .values()
-            .map(|(intent, end)| {
+            .iter()
+            .filter(|(key, (_, end))| {
+                let at = match end {
+                    Event::Outcome { at, .. }
+                    | Event::Dropped { at, .. }
+                    | Event::Dismissed { at, .. } => *at,
+                    _ => 0,
+                };
+                newest.is_none_or(|newest| at >= newest) || unseen.as_ref() == Some(*key)
+            })
+            .map(|(_, (intent, end))| {
                 let (at, outcome) = match end {
                     Event::Outcome { at, outcome, .. } => (*at, outcome.clone()),
                     Event::Dropped { at, .. } => (*at, "abandoned".into()),
@@ -1618,11 +1631,9 @@ pub fn load(store: &Store) -> Result<ResetLog> {
                 (at, intent.clone(), outcome)
             })
             .filter(|(at, intent, outcome)| {
-                newest.is_none_or(|newest| *at >= newest)
-                    && !log
-                        .history
-                        .iter()
-                        .any(|r| r.at == *at && r.label == intent.label && r.outcome == *outcome)
+                !log.history
+                    .iter()
+                    .any(|r| r.at == *at && r.label == intent.label && r.outcome == *outcome)
             })
             .collect();
         endings.sort_by_key(|(at, _, _)| *at);
