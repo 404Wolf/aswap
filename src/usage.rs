@@ -1538,7 +1538,8 @@ pub fn cached_for_reset(store: &Store, account: &Account, since: Option<u64>) ->
 }
 /// Whether [`cached_for_reset`] reads `cached` again now.
 fn reset_read_due(cached: &Cached, since: Option<u64>, at: u64) -> bool {
-    if cached.retry_after.is_some_and(|r| r > at) {
+    // A usage 429's Retry-After, as a time (`retry_after` is its seconds).
+    if cached.usage_retry_until > at {
         return false;
     }
     let before = since.is_some_and(|since| {
@@ -1845,7 +1846,9 @@ pub(crate) fn login_replaced(store: &Store, account: &Account, same: bool) -> Re
     cache.error = None;
     cache.http_status = None;
     cache.failures = 0;
-    cache.next_poll_at = cache.retry_after.unwrap_or(0).max(now());
+    // A usage 429's Retry-After still holds (`usage_retry_until` is when
+    // it ends; `retry_after` is only its length).
+    cache.next_poll_at = cache.usage_retry_until.max(now());
     store::json_write(&path, &cache)
 }
 /// Caller holds the store lock. A newly rotated access token invalidates only
