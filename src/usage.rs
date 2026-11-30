@@ -1326,7 +1326,23 @@ where
     let path = profile.join("usage-cache.json");
     let snapshot = {
         let _lock = store.lock().ok()?;
-        read_cache(&path, true).ok()?
+        let snapshot = read_cache(&path, true).ok()?;
+        // A Claude login under a usage 429 (any of its profiles) would only
+        // earn another: no answer until its Retry-After has passed.
+        if account.provider == Provider::Claude {
+            let state = store.load().ok()?;
+            let limited = |c: &Cached| usage_rate_limited(c) && at < c.next_poll_at;
+            let sibling_limited = crate::identity::duplicates(store, account, &state.accounts)
+                .iter()
+                .filter_map(|alias| store.profile(account.provider, alias).ok())
+                .map(|p| p.join("usage-cache.json"))
+                .filter(|p| p.exists())
+                .any(|p| store::json_read::<Cached>(&p).is_ok_and(|c| limited(&c)));
+            if limited(&snapshot) || sibling_limited {
+                return None;
+            }
+        }
+        snapshot
     };
     let result = fetcher(&profile);
     let fresh = result.as_ref().ok().cloned();
