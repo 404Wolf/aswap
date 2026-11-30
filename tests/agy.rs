@@ -31,7 +31,11 @@ fn token_path(home: &Path) -> std::path::PathBuf {
 /// - redraw: account one prints the notice, then keeps working;
 /// - redraw-input: the same, after the outer terminal sent query replies
 ///   and focus events;
-/// - refresh: account one writes a refreshed login (later expiry), exits.
+/// - refresh: account one writes a refreshed login (later expiry), exits;
+/// - print-quota: a one-shot (-p) call with piped stdin: account one reads
+///   the prompt, writes agy's 429 to stderr and fails; account two answers;
+/// - print-partial: account one answers part, then fails on its limit.
+///   Both record what they read and whether a stream was a terminal.
 const FAKE_AGY: &str = r##"import json, os, pathlib, sys, time
 args=sys.argv[1:]
 root=pathlib.Path(next(a.split('=',1)[1] for a in args if a.startswith('--gemini_dir=')))
@@ -87,6 +91,17 @@ who=login['id_token_email'].split('@')[0]
 mode=os.environ['ASWAP_TEST_MODE']
 log=pathlib.Path(os.environ['ASWAP_TEST_LAUNCHES'])
 with log.open('a') as f: f.write(json.dumps({'account':who,'args':args})+'\n')
+if mode.startswith('print-'):
+    prompt=sys.stdin.read()
+    with (control/'print-calls').open('a') as f:
+        f.write(json.dumps({'account':who,'stdin':prompt,
+                            'tty':[os.isatty(0),os.isatty(1),os.isatty(2)]})+'\n')
+    if who=='one':
+        if mode=='print-partial':
+            sys.stdout.write('synthetic partial answer\n'); sys.stdout.flush()
+        sys.stderr.write('Error: 429 RESOURCE_EXHAUSTED\n'); sys.stderr.flush()
+        sys.exit(1)
+    sys.stdout.write('synthetic answer\n'); sys.exit(0)
 # Shared state is linked in, the login and settings are the view's own.
 assert (app/'brain').is_symlink() and (app/'presence').is_symlink() and (root/'config').is_symlink()
 assert not token.is_symlink()
@@ -211,7 +226,14 @@ fn child_with(
     // as a real terminal does (never a submitted prompt).
     let mut stdin = out.stdin.take().unwrap();
     let typing = (mode == "redraw-input").then(|| t.path().join("started"));
+    let piped = mode.starts_with("print-");
     let held = std::thread::spawn(move || {
+        if piped {
+            // A script's prompt, piped in whole.
+            use std::io::Write;
+            let _ = stdin.write_all(b"synthetic piped prompt\n");
+            return;
+        }
         if let Some(started) = typing {
             while !started.exists() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -225,8 +247,17 @@ fn child_with(
         std::thread::sleep(std::time::Duration::from_secs(60));
         drop(stdin);
     });
-    let out = out.wait_with_output().unwrap();
+    let out = if piped {
+        // A one-shot call ends on its own: bounded, so a hang fails.
+        bounded_output(out, std::time::Duration::from_secs(120))
+    } else {
+        out.wait_with_output().unwrap()
+    };
     drop(held);
+    if piped {
+        fs::write(t.path().join("stdout"), &out.stdout).unwrap();
+        fs::write(t.path().join("stderr"), &out.stderr).unwrap();
+    }
     assert!(
         out.status.success(),
         "{}\n{}",
@@ -245,6 +276,45 @@ fn child_with(
         t,
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+/// `wait_with_output`, killing the child (and failing) after `limit`.
+fn bounded_output(
+    mut child: std::process::Child,
+    limit: std::time::Duration,
+) -> std::process::Output {
+    use std::io::Read;
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let err = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err.read_to_end(&mut v);
+        v
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the one-shot call never ended\n{}",
+                String::from_utf8_lossy(&err.join().unwrap())
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    std::process::Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
 }
 fn is_child(name: &str) -> bool {
     std::env::var("ASWAP_AGY_CHILD").as_deref() == Ok(name)
@@ -388,6 +458,65 @@ fn an_agy_quota_notice_fails_over_and_resumes_the_conversation() {
             assert!(two.usage.windows.iter().all(|w| w.used_percent == 0.0));
         }
     }
+}
+
+/// A one-shot call from a script (`-p`, piped stdin, piped stdout): no
+/// terminal in between, so nothing is echoed, added or merged, and a limit
+/// hit before any answer runs the same call, with the same input, on the
+/// next account.
+#[test]
+fn a_piped_one_shot_call_passes_through_and_reruns_on_a_limit() {
+    let (launches, _, temp, _) =
+        child_with("run_child", "print-quota", r#"["-p","synthetic question"]"#);
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    assert_eq!(launches[0]["account"], "one");
+    assert_eq!(launches[1]["account"], "two");
+    // The same call, not a resumed conversation.
+    assert_eq!(launches[0]["args"], launches[1]["args"]);
+    assert_eq!(launches[1]["args"], json!(["-p", "synthetic question"]));
+    let calls: Vec<Value> = fs::read_to_string(temp.path().join("print-calls"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for call in &calls {
+        assert_eq!(call["stdin"], "synthetic piped prompt\n", "{calls:?}");
+        assert_eq!(call["tty"], json!([false, false, false]), "{calls:?}");
+    }
+    let stdout = fs::read(temp.path().join("stdout")).unwrap();
+    let stdout = String::from_utf8_lossy(&stdout);
+    assert!(stdout.contains("synthetic answer\n"), "{stdout:?}");
+    assert!(
+        !stdout.contains('\r') && !stdout.contains('\x1b'),
+        "{stdout:?}"
+    );
+    assert!(
+        !stdout.contains("synthetic piped prompt"),
+        "echoed: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("RESOURCE_EXHAUSTED"),
+        "stderr merged: {stdout:?}"
+    );
+    let stderr = fs::read_to_string(temp.path().join("stderr")).unwrap();
+    assert!(
+        stderr.contains("Error: 429 RESOURCE_EXHAUSTED\n"),
+        "{stderr}"
+    );
+}
+
+/// Once the call wrote part of its answer, a limit ends it with agy's
+/// failure: a caller never gets two answers.
+#[test]
+fn a_one_shot_call_that_already_answered_is_never_rerun() {
+    let (launches, _, temp, _) = child_with(
+        "run_child",
+        "print-partial",
+        r#"["-p","synthetic question"]"#,
+    );
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let stdout = fs::read_to_string(temp.path().join("stdout")).unwrap();
+    assert!(stdout.contains("synthetic partial answer\n"), "{stdout:?}");
 }
 
 #[test]
@@ -544,6 +673,11 @@ fn run_child() {
     let pinned = (!launch || mode == "launch-pinned").then_some("one");
     let auto = mode != "launch-plain";
     let code = aswap::runner::run(&store, Provider::Agy, pinned, &args, auto).unwrap();
+    if mode == "print-partial" {
+        // An answer already began: the call fails as agy did, never twice.
+        assert_eq!(code, 1, "{mode}");
+        return;
+    }
     // Every failover ends with account two's clean exit.
     assert_eq!(code, 0, "{mode}");
 }
