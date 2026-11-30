@@ -102,6 +102,14 @@ fn log_in(view: &View, login: &Value, uuid: &str) {
         c["oauthAccount"] = oauth_account(uuid);
     });
 }
+/// A short settling time, so tests needn't wait the real one.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+/// Two syncs a settling time apart, as a run's ticks are.
+fn synced(view: &mut View, store: &Store, account: &aswap::store::Account) {
+    view.sync(store, account).unwrap();
+    std::thread::sleep(SETTLE + std::time::Duration::from_millis(100));
+    view.sync(store, account).unwrap();
+}
 fn claude_login(value: &str) -> Value {
     json!({"claudeAiOauth":{
         "accessToken": format!("synthetic-{value}-access"),
@@ -134,6 +142,7 @@ fn claude_login_child() {
     let store = Store::from_env().unwrap();
     let one = claude_one(&store);
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     let launch = view_auth(&view);
     assert_eq!(
         launch["claudeAiOauth"]["refreshToken"],
@@ -144,7 +153,7 @@ fn claude_login_child() {
     let mut login = claude_login("new");
     login["mcpOAuth"] = json!({"synthetic|1":{"accessToken":"synthetic-mcp"}});
     log_in(&view, &login, "synthetic-account-1");
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     let path = store
         .profile(Provider::Claude, "one")
         .unwrap()
@@ -234,14 +243,15 @@ fn other_login_child() {
         .join(".credentials.json");
     let before: Value = store::json_read(&path).unwrap();
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
     edit(&view.path.join(".claude.json"), |c| {
         c["oauthAccount"] = oauth_account("synthetic-account-2");
     });
     // Reported and kept aside once, however many syncs see it.
     for _ in 0..2 {
-        view.sync(&store, &one).unwrap();
-        store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
+        synced(&mut view, &store, &one);
+        log_in(&view, &claude_login("other"), "synthetic-account-2");
     }
     assert_eq!(store::json_read::<Value>(&path).unwrap(), before);
     assert_eq!(
@@ -279,10 +289,11 @@ fn busy_login_child() {
         .unwrap()
         .join(".credentials.json");
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     // A first login creates the account's refresh lock file; a refresh then
     // holds it while a second login lands.
     log_in(&view, &claude_login("first"), "synthetic-account-1");
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     let lock = std::fs::read_dir(&store.root)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -292,7 +303,7 @@ fn busy_login_child() {
     refresh.lock_exclusive().unwrap();
     log_in(&view, &claude_login("second"), "synthetic-account-1");
     for _ in 0..2 {
-        view.sync(&store, &one).unwrap();
+        synced(&mut view, &store, &one);
         // Held: the view keeps the login, the profile still has the first.
         assert_eq!(
             view_auth(&view)["claudeAiOauth"],
@@ -308,7 +319,7 @@ fn busy_login_child() {
     let kept = backups(&store, "claude");
     assert_eq!(kept.len(), 1, "{kept:?}");
     FileExt::unlock(&refresh).unwrap();
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     let saved: Value = store::json_read(&path).unwrap();
     assert_eq!(
         saved["claudeAiOauth"],
@@ -412,6 +423,7 @@ fn logout_child() {
         .join(".credentials.json");
     let before: Value = store::json_read(&path).unwrap();
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     // `/logout` drops the view's account fields...
     edit(&view.path.join(".claude.json"), |c| {
         c.as_object_mut().unwrap().remove("oauthAccount");
@@ -423,12 +435,9 @@ fn logout_child() {
         "a logout never removes the profile's account"
     );
     // ...and `/login` as another account writes its own.
-    edit(&view.path.join(".claude.json"), |c| {
-        c["oauthAccount"] = oauth_account("synthetic-account-2");
-    });
-    store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
-    for _ in 0..3 {
-        view.sync(&store, &one).unwrap();
+    log_in(&view, &claude_login("other"), "synthetic-account-2");
+    for _ in 0..2 {
+        synced(&mut view, &store, &one);
     }
     assert_eq!(store::json_read::<Value>(&path).unwrap(), before);
     assert_eq!(
@@ -471,33 +480,44 @@ fn unsettled_child() {
     let one = claude_one(&store);
     let before = claude_auth(&store, "one");
     let mut view = View::prepare(&store, &one).unwrap();
-    // Another account's login lands; its account (still the profile's in
-    // the config) comes a moment later.
+    // Another account's login lands while the config still names the
+    // profile's account: (a) syncs back to back see the same pair again
+    // and again, (b) a config rewrite keeping that account makes the
+    // config newer than the login.
     store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
-    config_older(&view);
+    for _ in 0..3 {
+        view.sync(&store, &one).unwrap();
+    }
+    view.sync_last(&store, &one).unwrap();
+    assert_eq!(claude_auth(&store, "one"), before, "back-to-back syncs");
+    edit(&view.path.join(".claude.json"), |c| {
+        c["syntheticRewrite"] = json!(1);
+    });
     view.sync(&store, &one).unwrap();
-    assert_eq!(
-        claude_auth(&store, "one"),
-        before,
-        "never saved on the old account"
-    );
+    assert_eq!(claude_auth(&store, "one"), before, "a newer config");
     assert_eq!(
         view_auth(&view)["claudeAiOauth"],
         claude_login("other")["claudeAiOauth"]
     );
+    // Its account lands: refused, never saved.
     edit(&view.path.join(".claude.json"), |c| {
         c["oauthAccount"] = oauth_account("synthetic-account-2");
     });
-    view.sync(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    synced(&mut view, &store, &one);
     assert_eq!(claude_auth(&store, "one"), before);
-    // The same account's login, seen the same twice, is saved.
+    // The same account's login is saved once it held still long enough,
+    // and only with its account file no older than the login.
     store::json_write(&view.path.join(".credentials.json"), &claude_login("new")).unwrap();
     edit(&view.path.join(".claude.json"), |c| {
         c["oauthAccount"] = oauth_account("synthetic-account-1");
     });
     config_older(&view);
-    view.sync(&store, &one).unwrap();
-    assert_eq!(claude_auth(&store, "one"), before);
+    synced(&mut view, &store, &one);
+    assert_eq!(claude_auth(&store, "one"), before, "an older account file");
+    edit(&view.path.join(".claude.json"), |c| {
+        c["syntheticRewrite"] = json!(2);
+    });
     view.sync(&store, &one).unwrap();
     assert_eq!(
         claude_auth(&store, "one")["claudeAiOauth"],
@@ -551,12 +571,15 @@ fn install_fails_child() {
         .join(".credentials.json");
     let aside = auth.with_extension("aside");
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     log_in(&view, &claude_login("new"), "synthetic-account-1");
     // The profile's login can't be read or written: the sync fails further
     // on, but the login stays in the view and is backed up.
     std::fs::rename(&auth, &aside).unwrap();
     std::fs::create_dir(&auth).unwrap();
     std::fs::write(auth.join("synthetic"), "").unwrap();
+    assert!(view.sync(&store, &one).is_err());
+    std::thread::sleep(SETTLE * 2);
     assert!(view.sync(&store, &one).is_err());
     std::fs::remove_dir_all(&auth).unwrap();
     std::fs::rename(&aside, &auth).unwrap();
@@ -566,7 +589,7 @@ fn install_fails_child() {
         claude_login("new")["claudeAiOauth"]
     );
     assert_eq!(backups(&store, "claude").len(), 1);
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     assert_eq!(
         claude_auth(&store, "one")["claudeAiOauth"],
         claude_login("new")["claudeAiOauth"]
@@ -630,9 +653,10 @@ fn hand_out_child() {
     let lease = store.lease(&one).unwrap();
     lease.view(&a.path).unwrap();
     let mut b = View::prepare(&store, &one).unwrap();
+    b.set_login_settle(SETTLE);
     store::json_write(&a.path.join(".credentials.json"), &claude_login("first")).unwrap();
     log_in(&b, &claude_login("second"), "synthetic-account-1");
-    b.sync(&store, &one).unwrap();
+    synced(&mut b, &store, &one);
     assert_eq!(
         claude_auth(&store, "one")["claudeAiOauth"],
         claude_login("second")["claudeAiOauth"]
@@ -657,11 +681,12 @@ fn no_account_child() {
     let one = claude_one(&store);
     let before = claude_auth(&store, "one");
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     store::json_write(&view.path.join(".credentials.json"), &claude_login("new")).unwrap();
     edit(&view.path.join(".claude.json"), |c| {
         c.as_object_mut().unwrap().remove("oauthAccount");
     });
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     assert_eq!(claude_auth(&store, "one"), before);
 }
 
@@ -679,13 +704,14 @@ fn follower_child() {
     let one = claude_one(&store);
     let before = claude_auth(&store, "one");
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     store::json_write(
         &store.root.join("coordination.json"),
         &json!({"host": "synthetic-owner"}),
     )
     .unwrap();
     log_in(&view, &claude_login("new"), "synthetic-account-1");
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     assert_eq!(claude_auth(&store, "one"), before);
 }
 
@@ -704,9 +730,10 @@ fn pending_child() {
     let before = claude_auth(&store, "one");
     let profile = store.profile(Provider::Claude, "one").unwrap();
     let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
     store::json_write(&profile.join(".credentials.json.pending"), &json!({})).unwrap();
     log_in(&view, &claude_login("new"), "synthetic-account-1");
-    view.sync(&store, &one).unwrap();
+    synced(&mut view, &store, &one);
     assert_eq!(claude_auth(&store, "one"), before);
     assert_eq!(
         view_auth(&view)["claudeAiOauth"],

@@ -674,10 +674,16 @@ pub struct View {
     /// A login seen once whose credential and account may not have both
     /// landed yet (credential, account): saved only when the next sync sees
     /// the same pair.
-    unsettled_login: Option<(String, Option<String>)>,
+    unsettled_login: Option<(String, Option<String>, std::time::Instant)>,
+    /// How long a login and its account must stay the same before it is
+    /// saved ([`LOGIN_SETTLE`]).
+    login_settle: std::time::Duration,
     _lifetime: File,
 }
 pub(crate) const VIEW_LIFETIME_LOCK: &str = ".aswap-active";
+/// How long a login made in a run, and its account, must stay the same
+/// before it is saved.
+pub const LOGIN_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 impl Drop for View {
     /// An agy view holds a refresh-capable login (agy refreshes it there);
     /// it goes when the run ends, after its last write-back.
@@ -843,6 +849,7 @@ impl View {
             kept_logins: BTreeMap::new(),
             reported_logins: BTreeSet::new(),
             unsettled_login: None,
+            login_settle: LOGIN_SETTLE,
             _lifetime: lifetime,
         };
         for name in names {
@@ -990,15 +997,26 @@ impl View {
         let note = provider::credential_pair(provider, &login).unwrap_or_default();
         let key = crate::identity::account_key(provider, &login, &config);
         // Claude writes the login and its account to two files: until both
-        // landed, the account may still be the previous one. Settled: the
-        // account file is no older than the login, or the same pair was
-        // seen at the previous sync. Codex's login names its own account.
+        // landed, the account may still be the previous one, and Claude
+        // rewrites its config all the time. So a login is settled only once
+        // the same login and account have been seen for LOGIN_SETTLE of
+        // monotonic time, with the account file no older than the login (a
+        // necessary condition, never enough alone). Codex's login names its
+        // own account.
         let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+        let since = match &self.unsettled_login {
+            Some((seen, seen_key, at)) if *seen == note && *seen_key == key => *at,
+            _ => {
+                let now = std::time::Instant::now();
+                self.unsettled_login = Some((note.clone(), key.clone(), now));
+                now
+            }
+        };
         let settled = provider == Provider::Codex
-            || modified(&config_path)
+            || (modified(&config_path)
                 .zip(modified(&auth_path))
                 .is_some_and(|(config, auth)| config >= auth)
-            || self.unsettled_login.as_ref() == Some(&(note.clone(), key.clone()));
+                && since.elapsed() >= self.login_settle);
         let outcome = if settled {
             self.unsettled_login = None;
             match provider::adopt_view_login(store, account, &login, &config) {
@@ -1006,7 +1024,6 @@ impl View {
                 Err(_) => provider::ViewLogin::Held("aswap couldn't check it"),
             }
         } else {
-            self.unsettled_login = Some((note.clone(), key));
             if !last {
                 return Ok(true);
             }
@@ -1023,9 +1040,22 @@ impl View {
         let backup = match self.kept_logins.get(&note) {
             Some(backup) => backup.clone(),
             None => {
-                let backup = provider::back_up_view_login(store, account, &login, &config, held)?;
-                self.kept_logins.insert(note.clone(), backup.clone());
-                backup
+                match provider::back_up_view_login(store, account, &login, &config, held) {
+                    Ok(backup) => {
+                        self.kept_logins.insert(note.clone(), backup.clone());
+                        backup
+                    }
+                    Err(e) => {
+                        // Never silent: the login is still in the view.
+                        if self.reported_logins.insert(format!("{note}:unsaved")) || last {
+                            eprintln!(
+                                "aswap: the {provider} login made in this run couldn't be saved to {provider}:{label} ({why}) or backed up ({e}); it is still in {}",
+                                auth_path.display()
+                            );
+                        }
+                        return Ok(held);
+                    }
+                }
             }
         };
         if self.reported_logins.insert(note) || (held && last) {
@@ -1051,6 +1081,12 @@ impl View {
     /// saved now is backed up and reported rather than left behind.
     pub fn sync_last(&mut self, store: &Store, account: &Account) -> Result<()> {
         self.sync_with(store, account, true)
+    }
+    /// How long a login made in the view must stay unchanged before it is
+    /// saved (tests only shorten it).
+    #[doc(hidden)]
+    pub fn set_login_settle(&mut self, settle: std::time::Duration) {
+        self.login_settle = settle;
     }
     pub fn sync(&mut self, store: &Store, account: &Account) -> Result<()> {
         self.sync_with(store, account, false)
