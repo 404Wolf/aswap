@@ -1913,8 +1913,8 @@ fn an_exhausted_session_moves_to_a_rate_limited_account_last_known_below_thresho
         Some("good")
     );
     // A reading from a weekly window that has since reset says nothing now.
-    let mut past = rate_limited(0.0, 4500);
-    past.usage.windows.retain(|w| w.name == "seven_day");
+    // (its session window, which never reset, does not stand in for it).
+    let past = rate_limited(0.0, 4500);
     assert_eq!(
         pick(&with(vec![(account("past"), past)])).as_deref(),
         Some("high")

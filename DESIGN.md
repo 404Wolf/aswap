@@ -310,7 +310,14 @@ quota and one usage rate limit. An alias adopts a sibling's newer usage-endpoint
 forced read reuses a sibling's poll from the last 30 seconds; neither replaces
 an alias's own auth failure (401/403, refresh-*, invalid grant). Codex identity
 is the workspace, which several members share, so Codex aliases share only an
-unforced fresh reading. For an agy row whose renewal failed,
+unforced fresh reading. A Claude alias in its own 429 backoff still adopts a
+sibling's newer success, without a request.
+
+Selection under a forced switch: known accounts under the threshold first; then,
+only if none, an account whose usage check is rate-limited (usage-endpoint 429,
+never auth or token-endpoint errors, never a provider limit mark) whose last
+reading is from the weekly window still running and under the threshold,
+lowest first; then known accounts under 100%. For an agy row whose renewal failed,
 `retry_after_seconds` is the renewal cooldown left (seconds until it may try
 again), not a server's Retry-After.
 

@@ -334,7 +334,8 @@ impl Gate {
         self.project(&mut entries);
         for (account, cache) in &mut entries {
             if account.label != current
-                && cache.used(now()).is_some()
+                && (cache.used(now()).is_some()
+                    || crate::usage::rate_limited_last_known(cache, now()).is_some())
                 && !self.allows(store, account)
             {
                 cache.error = Some("model-unavailable".into());

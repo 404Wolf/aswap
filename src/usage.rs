@@ -1086,6 +1086,26 @@ enum Decision {
 pub(crate) fn usage_rate_limited(c: &Cached) -> bool {
     c.error.as_deref() == Some("http-429") && c.http_status == Some(429)
 }
+/// For a row whose usage check is rate-limited (the usage endpoint's 429):
+/// its last known use, if that reading is from the weekly window still
+/// running (none of its windows has reset since, bar the session window,
+/// which only lowers it). None for any other row.
+pub fn rate_limited_last_known(c: &Cached, at: u64) -> Option<f64> {
+    if !usage_rate_limited(c)
+        || c.fetched_at == 0
+        || !c.unverified_limits.is_empty()
+        || c.usage.ordinary_usage == OrdinaryUsage::Denied
+    {
+        return None;
+    }
+    c.usage.weekly(at)?;
+    c.usage
+        .windows
+        .iter()
+        .filter(|w| w.resets_at.is_none_or(|r| r > at))
+        .map(|w| w.used_percent)
+        .reduce(f64::max)
+}
 /// A failure only this profile's own sign-in can fix.
 fn auth_failure(c: &Cached) -> bool {
     matches!(c.http_status, Some(401 | 403))
@@ -1117,7 +1137,11 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     let reset_due = old
         .reset_times()
         .any(|r| r <= at && old.last_attempt.max(old.fetched_at) < r);
-    if !force && !reset_due && at < old.next_poll_at {
+    let shared = account.provider == Provider::Claude && !auth_failure(&old);
+    // A Claude alias waiting out its own 429 still takes a sibling's newer
+    // reading (no request): the login it shares may be spent since.
+    let waiting = !force && !reset_due && at < old.next_poll_at;
+    if waiting && !(shared && usage_rate_limited(&old)) {
         return Ok(Decision::Cached(old));
     }
     // Aliases of one login share one quota: an unforced read reuses a
@@ -1127,7 +1151,6 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     // ALIAS_FORCED_WINDOW seconds, so one pass over every row asks each
     // login once. Codex identity is the workspace, which members share,
     // so it gets neither. An alias's own auth failure is never replaced.
-    let shared = account.provider == Provider::Claude && !auth_failure(&old);
     if force && !shared {
         return Ok(Decision::Fetch { old, path, profile });
     }
@@ -1156,6 +1179,7 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
         // The provider rate-limits the login, not the profile: every alias
         // waits out the usage endpoint's 429 and its Retry-After.
         if shared
+            && !waiting
             && usage_rate_limited(&other)
             && other.last_attempt > old.last_attempt
             && recent(other.last_attempt)
@@ -1172,6 +1196,9 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
             store::json_write(&path, &entry)?;
             return Ok(Decision::Cached(entry));
         }
+    }
+    if waiting {
+        return Ok(Decision::Cached(old));
     }
     Ok(Decision::Fetch { old, path, profile })
 }
@@ -1361,11 +1388,29 @@ pub fn choose<'a>(
             .min_by(|(_, a), (_, b)| rank(preference, a, b, at))
             .map(|(a, _)| a)
     };
-    eligible(threshold, exhausted, settings.prefer).or_else(|| {
-        exhausted
-            .then(|| eligible(100.0, true, Prefer::Headroom))
-            .flatten()
-    })
+    // Every known account is at or over the threshold: one whose usage
+    // check is only rate-limited, last known under it in this weekly
+    // window, is the better bet (lowest first). If it is spent after all,
+    // its session's limit notice takes the usual path.
+    let rate_limited = || {
+        entries
+            .iter()
+            .filter(|(a, _)| a.label != current && settings.allows(&a.label, pinned))
+            .filter_map(|(a, c)| {
+                rate_limited_last_known(c, at)
+                    .filter(|v| *v < threshold)
+                    .map(|v| (a, v))
+            })
+            .min_by(|(_, x), (_, y)| x.total_cmp(y))
+            .map(|(a, _)| a)
+    };
+    eligible(threshold, exhausted, settings.prefer)
+        .or_else(|| exhausted.then(rate_limited).flatten())
+        .or_else(|| {
+            exhausted
+                .then(|| eligible(100.0, true, Prefer::Headroom))
+                .flatten()
+        })
 }
 /// A switch that is not forced by quota: with `WeeklyReset`, a new launch (or
 /// the selection monitor) moves to an eligible account whose weekly window

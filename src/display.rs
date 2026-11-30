@@ -142,10 +142,19 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         "agy-refresh-invalid-grant" => ("Agy login revoked (invalid_grant)".into(), Some(readd)),
         "agy-usage-auth-unavailable" => ("Agy quota access unavailable".into(), Some(readd)),
         "forbidden" => (format!("usage forbidden ({detail}) · {retry}"), None),
-        "rate-limited" => (
-            format!("usage API rate-limited ({detail}{after}) · {retry}"),
-            None,
-        ),
+        "rate-limited" => match crate::usage::rate_limited_last_known(c, now) {
+            Some(used) => (
+                format!(
+                    "last known {}, usage check rate-limited ({detail}{after}) · {retry}",
+                    percent(used)
+                ),
+                None,
+            ),
+            None => (
+                format!("usage API rate-limited ({detail}{after}) · {retry}"),
+                None,
+            ),
+        },
         "network" => (format!("network error · {retry}"), None),
         "sync-unavailable" => (
             "refresh owner unreachable over SSH; showing the last synced data".into(),
