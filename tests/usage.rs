@@ -2149,3 +2149,27 @@ fn claude_usage_is_polled_at_most_once_per_floor_per_login() {
     usage::cached_mode_with(&store, &codex, 1010, true, e.fetch()).unwrap();
     assert_eq!(e.calls(), 2);
 }
+
+/// A confirming read (a limit notice's) never asks a Claude login during
+/// its usage Retry-After, by any of its profiles: it has no answer.
+#[test]
+fn a_confirming_read_waits_out_the_logins_retry_after() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let path = store
+        .profile(Provider::Claude, "first")
+        .unwrap()
+        .join("usage-cache.json");
+    aswap::store::json_write(&path, &rate_limited(10.0, 90_000)).unwrap();
+    for who in ["first", "alias"] {
+        let reading = usage::fresh_read_with(&store, &account(who), 5000, |_| {
+            panic!("asked during Retry-After")
+        });
+        assert!(reading.is_none());
+    }
+    // After it, the provider is asked.
+    let reading = usage::fresh_read_with(&store, &account("alias"), 6500, |_| {
+        Ok(observation(10.0, 6500).usage)
+    });
+    assert!(reading.is_some());
+}
