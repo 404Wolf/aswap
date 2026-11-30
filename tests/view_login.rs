@@ -386,3 +386,46 @@ fn codex_login_child() {
     view.sync(&store, &one).unwrap();
     assert!(auth.exists(), "the run gets its launch copy back");
 }
+
+#[test]
+fn a_logout_then_another_accounts_login_in_a_run_changes_nothing() {
+    let stderr = child("logout_child");
+    assert!(stderr.contains("different account"), "{stderr}");
+}
+#[test]
+fn logout_child() {
+    if !is_child("logout_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let path = store
+        .profile(Provider::Claude, "one")
+        .unwrap()
+        .join(".credentials.json");
+    let before: Value = store::json_read(&path).unwrap();
+    let mut view = View::prepare(&store, &one).unwrap();
+    // `/logout` drops the view's account fields...
+    edit(&view.path.join(".claude.json"), |c| {
+        c.as_object_mut().unwrap().remove("oauthAccount");
+    });
+    view.sync(&store, &one).unwrap();
+    assert_eq!(
+        profile_file(&store, ".claude.json")["oauthAccount"]["accountUuid"],
+        "synthetic-account-1",
+        "a logout never removes the profile's account"
+    );
+    // ...and `/login` as another account writes its own.
+    edit(&view.path.join(".claude.json"), |c| {
+        c["oauthAccount"] = oauth_account("synthetic-account-2");
+    });
+    store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
+    for _ in 0..3 {
+        view.sync(&store, &one).unwrap();
+    }
+    assert_eq!(store::json_read::<Value>(&path).unwrap(), before);
+    assert_eq!(
+        profile_file(&store, ".claude.json")["oauthAccount"]["accountUuid"],
+        "synthetic-account-1"
+    );
+}

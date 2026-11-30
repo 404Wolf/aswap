@@ -1054,14 +1054,15 @@ impl View {
                 } else {
                     json!({})
                 };
-                // Another account's identity in the view (a login of a
-                // different account inside the run) never becomes this
-                // profile's: its account config is left as it is.
+                // The account fields merge back only while the view names
+                // the profile's own account: a logout (no account) or a
+                // login of another account inside the run never changes
+                // the account the profile records.
                 let identity =
                     |c: &Value| crate::identity::account_key(Provider::Claude, &json!({}), c);
-                let other = identity(&current)
-                    .is_some_and(|own| identity(&after).is_some_and(|seen| seen != own));
-                if !other {
+                let own_account =
+                    identity(&after).is_some() && identity(&after) == identity(&current);
+                if own_account {
                     merge_changes(&self.account_baseline, &after, &mut current);
                     store::json_write(&own, &current)?;
                     self.account_baseline = after;
