@@ -406,6 +406,62 @@ fn write_codex_cache(t: &Sandbox, label: &str, weekly: f64, reset: u64, credits:
     .unwrap();
 }
 
+/// `reset-session-windows` and the keeper's settings take their values
+/// (Home Manager's ExecStartPre runs them), and a reset setting waits for
+/// a running reset step.
+#[test]
+fn reset_and_keeper_settings_take_values_and_reset_ones_wait_for_a_step() {
+    let t = Sandbox::new();
+    t.seed();
+    t.ok(&["add", "codex", "one", "--json"]);
+    let set = t.ok(&["auto", "codex", "reset-session-windows", "on", "--json"]);
+    assert_eq!(set["auto"]["reset_session_windows"], true, "{set}");
+    let model = t.ok(&[
+        "auto",
+        "agy",
+        "keep-weekly-model",
+        "gemini-3.8-flash-high",
+        "--json",
+    ]);
+    assert_eq!(
+        model["auto"]["keep_weekly_model"], "gemini-3.8-flash-high",
+        "{model}"
+    );
+    for bad in [
+        &["auto", "codex", "reset-session-windows"][..],
+        &["auto", "agy", "keep-weekly-model"],
+    ] {
+        assert!(!t.invoke(bad).status.success(), "{bad:?}");
+    }
+    // A reset step holds the reset lock: a change waits for it.
+    use fs2::FileExt;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.root().join("data/aswap/codex-reset.lock"))
+        .unwrap();
+    for args in [
+        &["auto", "codex", "reset-session-windows", "off", "--json"][..],
+        &["auto", "codex", "reset", "dry-run", "--json"],
+    ] {
+        lock.lock_exclusive().unwrap();
+        let mut change = t
+            .command(args)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(change.try_wait().unwrap().is_none(), "{args:?} didn't wait");
+        FileExt::unlock(&lock).unwrap();
+        let out = change.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+    let state = t.ok(&["list", "--json"]);
+    assert_eq!(state["auto"]["codex"]["reset_session_windows"], false);
+    assert_eq!(state["auto"]["codex"]["auto_reset"], "dry-run");
+}
+
 #[test]
 fn codex_reset_mode_is_opt_in_shown_and_codex_only() {
     let t = Sandbox::new();

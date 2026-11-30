@@ -3441,6 +3441,82 @@ mod tests {
         assert!(!log.history.iter().any(|r| r.outcome == "reconciled"));
     }
 
+    /// The journal's later attempt wins over the snapshot's older stamp.
+    #[test]
+    fn load_takes_the_journals_last_attempt_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        append(
+            &store,
+            &Event::Intent {
+                at: AT,
+                pending: pending(0, AT),
+            },
+        )
+        .unwrap();
+        for (n, at) in [(1, AT), (2, AT + 900)] {
+            append(
+                &store,
+                &Event::Attempt {
+                    at,
+                    key: "synthetic-key-1".into(),
+                    n,
+                },
+            )
+            .unwrap();
+        }
+        let mut saved = pending(1, AT);
+        saved.last_attempt_at = Some(AT);
+        let snapshot = ResetLog {
+            pending: Some(saved),
+            ..Default::default()
+        };
+        store::json_write(&log_path(&store), &snapshot).unwrap();
+        let rebuilt = load(&store).unwrap().pending.unwrap();
+        assert_eq!(
+            (rebuilt.attempts, rebuilt.last_attempt_at),
+            (2, Some(AT + 900))
+        );
+    }
+
+    /// Port's own wait for the clock is capped: a wall clock stepped back
+    /// never holds the reset lock past WAIT_PAST_CAP.
+    #[test]
+    fn the_default_wait_past_a_second_is_capped() {
+        struct Plain;
+        impl Port for Plain {
+            fn refresh(&mut self, _: &Account) -> Result<Cached> {
+                unreachable!()
+            }
+            fn redeem(&mut self, _: &Account, _: &str, _: &str) -> Result<Value> {
+                unreachable!()
+            }
+            fn save(&mut self, _: &ResetLog) -> Result<()> {
+                unreachable!()
+            }
+            fn new_key(&mut self) -> Result<String> {
+                unreachable!()
+            }
+            fn journal(&mut self, _: &Event) -> Result<()> {
+                unreachable!()
+            }
+            fn mode(&mut self) -> Result<AutoReset> {
+                unreachable!()
+            }
+        }
+        assert!(WAIT_PAST_CAP <= Duration::from_secs(5));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            Plain.wait_past(crate::now() + 3600);
+            let _ = tx.send(started.elapsed());
+        });
+        let waited = rx
+            .recv_timeout(WAIT_PAST_CAP + Duration::from_secs(3))
+            .expect("wait_past outlived its cap");
+        assert!(waited >= WAIT_PAST_CAP, "{waited:?}");
+    }
+
     #[test]
     fn an_event_after_a_torn_tail_starts_its_own_line() {
         let temp = tempfile::tempdir().unwrap();
@@ -3832,7 +3908,8 @@ mod tests {
         // `reset retry` ten minutes later finds quota back: reconciled, stamped
         // when that attempt was sent, not when this tick noticed it.
         let later = AT + 600;
-        for (sent, stamp) in [(Some(AT), AT), (None, later)] {
+        // A stamp past the tick (a clock stepped back since) is capped at it.
+        for (sent, stamp) in [(Some(AT), AT), (None, later), (Some(later + 60), later)] {
             let mut reconciling = pending(1, AT);
             reconciling.reconcile = true;
             reconciling.last_attempt_at = sent;

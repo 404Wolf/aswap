@@ -1427,6 +1427,60 @@ mod reset_mode_disk_tests {
         assert!(stored(&Auto::default()).get("auto_reset_mode").is_none());
     }
 
+    /// Every setting the reset and keeper branches added survives a save
+    /// and a load through AutoDisk, under its own name.
+    #[test]
+    fn reset_and_keeper_settings_round_trip() {
+        let auto = Auto {
+            auto_reset: AutoReset::On,
+            reset_session_windows: true,
+            keep_weekly: KeepWeekly::DryRun,
+            keep_weekly_host: Some("synthetic-host".into()),
+            keep_weekly_machine_id: Some("0123456789abcdef0123456789abcdef".into()),
+            keep_weekly_model: Some("gemini-3.8-flash-low".into()),
+            ..Auto::default()
+        };
+        let v = stored(&auto);
+        assert_eq!(v["reset_session_windows"], true);
+        assert_eq!(v["keep_weekly"], "dry-run");
+        assert_eq!(v["keep_weekly_host"], "synthetic-host");
+        assert_eq!(
+            v["keep_weekly_machine_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(v["keep_weekly_model"], "gemini-3.8-flash-low");
+        let back: Auto = serde_json::from_value(v).unwrap();
+        assert!(back.extra.is_empty(), "{:?}", back.extra);
+        assert_eq!(
+            (
+                back.auto_reset,
+                back.reset_session_windows,
+                back.keep_weekly,
+                back.keep_weekly_host.as_deref(),
+                back.keep_weekly_machine_id.as_deref(),
+                back.keep_weekly_model.as_deref(),
+            ),
+            (
+                AutoReset::On,
+                true,
+                KeepWeekly::DryRun,
+                Some("synthetic-host"),
+                Some("0123456789abcdef0123456789abcdef"),
+                Some("gemini-3.8-flash-low"),
+            )
+        );
+        // Off and none are left out, as before the merge.
+        let v = stored(&Auto::default());
+        for key in [
+            "keep_weekly",
+            "keep_weekly_host",
+            "keep_weekly_machine_id",
+            "keep_weekly_model",
+        ] {
+            assert!(v.get(key).is_none(), "{key}");
+        }
+    }
+
     #[test]
     fn an_older_builds_off_wins_and_its_on_is_only_dry_run() {
         // An older build's `reset off` rewrites only auto_reset.
