@@ -336,6 +336,13 @@ mod packet_cache {
         cache: &Cached,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        // The owner's login hash means nothing to a follower (it holds an
+        // access-only copy) and stays on the owner.
+        if cache.auth_digest.is_some() {
+            let mut local = cache.clone();
+            local.auth_digest = None;
+            return serialize(&local, serializer);
+        }
         let has_named_slots = cache
             .usage
             .windows

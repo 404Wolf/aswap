@@ -318,7 +318,13 @@ per CLAUDE_USAGE_FLOOR (300 s; TTL is 180 s), forced reads and passed resets
 included, and never during its usage 429's Retry-After. The per-login usage
 lock (an flock keyed by login identity in the store root) serializes
 fetches across processes of one store; separate stores, and separate OS
-users, do not share it.
+users, do not share it: each polls on its own. One refresh owner with
+followers (aswap sync) is how such a login is polled once.
+
+A profile's auth failure records a short SHA-256 prefix of the login it was
+answered for (`auth_digest`, never sent to followers). A later usage 429 keeps
+the auth failure (taking only its Retry-After); a login whose tokens hash
+differently clears it on the next read or on credentials_changed.
 
 Selection under a forced switch: known accounts under the threshold first; then,
 only if none, an account whose usage check is rate-limited (usage-endpoint 429,

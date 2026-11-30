@@ -256,6 +256,11 @@ pub struct Cached {
     /// Previously exhausted windows missing from the latest usable observation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unverified_limits: Vec<UnverifiedLimit>,
+    /// For an auth failure: a short hash of the login it was answered for
+    /// (never the login), so a changed login clears it and the same one
+    /// keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_digest: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -941,12 +946,19 @@ pub fn updated(old: Cached, result: std::result::Result<Usage, Failure>, at: u64
                 .saturating_mul(1u64 << failures.saturating_sub(1).min(4))
                 .min(900)
                 .max(e.retry_after);
+            // A usage 429 says nothing about the login: a profile's own auth
+            // failure stays (until its login changes), with the 429's wait.
+            let sticky = e.kind == "http-429" && auth_failure(&old);
             Cached {
                 next_poll_at: at.saturating_add(backoff),
                 failures,
-                error: Some(e.kind.to_owned()),
+                error: if sticky {
+                    old.error.clone()
+                } else {
+                    Some(e.kind.to_owned())
+                },
                 last_attempt: at,
-                http_status: e.status,
+                http_status: if sticky { old.http_status } else { e.status },
                 retry_after: (e.retry_after > 0).then_some(e.retry_after),
                 ..old
             }
@@ -1023,7 +1035,9 @@ where
         Decision::Cached(cached) => return Ok(cached),
         Decision::Fetch { path, .. } => (read_cache(&path, force)?, path),
     };
+    let digest = credential_digest(store, account);
     let result = fetcher(&profile);
+    let auth_failed = result.as_ref().err().is_some_and(failure_is_auth);
     let _lock = store.lock()?;
     // The account may have been removed or renamed during the fetch; writing
     // would recreate its old profile directory and block that label.
@@ -1040,7 +1054,10 @@ where
     if latest.fetched_at > snapshot.fetched_at {
         return Ok(latest);
     }
-    let entry = merged(&snapshot, latest, result, at);
+    let mut entry = merged(&snapshot, latest, result, at);
+    if auth_failed {
+        entry.auth_digest = digest;
+    }
     store::json_write(&path, &entry)?;
     Ok(entry)
 }
@@ -1182,7 +1199,62 @@ fn record_refresh_failure(store: &Store, account: &Account, failure: &Failure) -
     let mut c = read_cache(&path, true)?;
     c.error = Some(failure.kind.to_owned());
     c.http_status = failure.status;
+    c.auth_digest = credential_digest(store, account);
     store::json_write(&path, &c)
+}
+/// A short hash of this profile's login (its access and refresh tokens),
+/// to tell whether it changed; never the login itself.
+pub(crate) fn credential_digest(store: &Store, account: &Account) -> Option<String> {
+    let auth: Value = store::json_read(
+        &store
+            .profile(account.provider, &account.label)
+            .ok()?
+            .join(account.provider.auth_file()),
+    )
+    .ok()?;
+    let (access, refresh) = match account.provider {
+        Provider::Claude => ("/claudeAiOauth/accessToken", "/claudeAiOauth/refreshToken"),
+        Provider::Codex => ("/tokens/access_token", "/tokens/refresh_token"),
+        Provider::Agy => ("/token/access_token", "/token/refresh_token"),
+    };
+    let token = |p: &str| auth.pointer(p).and_then(Value::as_str).unwrap_or_default();
+    let bytes = serde_json::to_vec(&(token(access), token(refresh))).ok()?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    Some(
+        digest.as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+fn failure_is_auth(f: &Failure) -> bool {
+    matches!(f.status, Some(401 | 403))
+        || matches!(f.kind, "http-401" | "http-403")
+        || f.kind.starts_with("refresh-")
+        || f.kind.ends_with("invalid-grant")
+}
+/// An auth failure answered for a login that has since changed no longer
+/// applies: clear it (a usage Retry-After still running stays a 429).
+/// True if it changed `c`.
+fn clear_if_login_changed(store: &Store, account: &Account, c: &mut Cached, at: u64) -> bool {
+    if !auth_failure(c)
+        || c.auth_digest.is_none()
+        || credential_digest(store, account) == c.auth_digest
+    {
+        return false;
+    }
+    c.auth_digest = None;
+    c.failures = 0;
+    if c.retry_after.is_some() && at < c.next_poll_at {
+        c.error = Some("http-429".into());
+        c.http_status = Some(429);
+    } else {
+        c.error = None;
+        c.http_status = None;
+        c.retry_after = None;
+        c.next_poll_at = at;
+    }
+    true
 }
 /// A failure only this profile's own sign-in can fix.
 fn auth_failure(c: &Cached) -> bool {
@@ -1202,6 +1274,9 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     let profile = store.profile(account.provider, &account.label)?;
     let path = profile.join("usage-cache.json");
     let mut old = read_cache(&path, force)?;
+    if clear_if_login_changed(store, account, &mut old, at) {
+        store::json_write(&path, &old)?;
+    }
     if account.provider == Provider::Agy && old.error.as_deref() == Some("provider-limit") {
         // Older builds could mark Agy from screen text alone. Read native
         // quota now instead of waiting for that mark's backoff to lapse.
@@ -1598,6 +1673,7 @@ pub fn mark_auth_expired(store: &Store, account: &Account) -> Result<()> {
     };
     entry.error = Some("http-401".into());
     entry.http_status = Some(401);
+    entry.auth_digest = credential_digest(store, account);
     entry.last_attempt = now();
     entry.next_poll_at = now().saturating_add(TTL);
     store::json_write(&path, &entry)
@@ -1631,6 +1707,14 @@ pub fn credentials_changed(store: &Store, account: &Account) -> Result<()> {
     // Invalid quota data has no backoff to clear and must not prevent token
     // refresh ahead of the poll that repairs the cache.
     let mut cache = read_cache(&path, true)?;
+    // A failure recorded with its login's hash clears only if the login
+    // really changed (and then entirely).
+    if cache.auth_digest.is_some() {
+        if clear_if_login_changed(store, account, &mut cache, now()) {
+            store::json_write(&path, &cache)?;
+        }
+        return Ok(());
+    }
     if cache.http_status == Some(401)
         || cache
             .error

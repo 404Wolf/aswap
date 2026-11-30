@@ -2237,4 +2237,11 @@ fn a_401_is_sticky_until_the_credential_changes() {
     let stored: Cached = aswap::store::json_read(&path).unwrap();
     assert_eq!(stored.error, None);
     assert!(stored.next_poll_at <= aswap::now());
+    // The hash of the login a 401 was answered for is stored only as that.
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 9000, true, e.fetch()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("synthetic-a3") && !text.contains("synthetic-r"));
+    let stored: Cached = aswap::store::json_read(&path).unwrap();
+    assert_eq!(stored.auth_digest.as_deref().map(str::len), Some(16));
 }
