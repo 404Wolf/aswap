@@ -1400,6 +1400,24 @@ fn serve_watch(store: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The owner's local bookkeeping stays on the owner: a follower holds
+    /// another copy of the login, so its hash and re-login mark mean nothing
+    /// there.
+    #[test]
+    fn owner_only_cache_fields_stay_off_the_wire() {
+        #[derive(Serialize)]
+        struct Wire<'a>(#[serde(with = "packet_cache")] &'a Cached);
+        let cache = Cached {
+            auth_digest: Some("0011223344556677".into()),
+            login_changed: true,
+            usage_retry_until: 9000,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(Wire(&cache)).unwrap();
+        assert!(wire.get("auth_digest").is_none(), "{wire}");
+        assert!(wire.get("login_changed").is_none(), "{wire}");
+        assert_eq!(wire["usage_retry_until"], 9000);
+    }
     fn seed() -> (tempfile::TempDir, Store) {
         let t = tempfile::tempdir().unwrap();
         let mut store = Store::open(t.path().join("store")).unwrap();

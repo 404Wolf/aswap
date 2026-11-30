@@ -2442,3 +2442,51 @@ fn an_unreadable_login_never_clears_a_401() {
     let row = usage::cached_with(&store, &a, 1001, |_| panic!("backoff")).unwrap();
     assert_eq!(row.http_status, Some(401));
 }
+
+/// Pins of the re-login and Retry-After bookkeeping.
+#[test]
+fn relogin_and_retry_after_bookkeeping() {
+    // N7: any later failure ends a re-login's floor exemption.
+    let changed = Cached {
+        login_changed: true,
+        ..Default::default()
+    };
+    let failed = usage::updated(changed, Err(usage::Failure::new("network")), 1000);
+    assert!(!failed.login_changed);
+
+    // N9: an adopted 429 keeps the longer of the two usage waits.
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let write = |label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
+    let mut own = weekly(10.0, Some(90_000), 1000);
+    own.last_attempt = 1000;
+    own.next_poll_at = 1180;
+    own.usage_retry_until = 9000;
+    write("alias", &own);
+    let mut sibling = rate_limited(10.0, 90_000);
+    sibling.last_attempt = 1500;
+    sibling.next_poll_at = 5000;
+    sibling.usage_retry_until = 5000;
+    write("first", &sibling);
+    let row = usage::cached_with(&store, &account("alias"), 1600, |_| panic!("polled")).unwrap();
+    assert_eq!(row.usage_retry_until, 9000);
+
+    // N12: a changed login cleared during a usage wait shows the 429.
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)))
+        .answer(Err(usage::Failure::http(429, 3000)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    usage::cached_with(&store, &a, 1400, e.fetch()).unwrap();
+    claude_login(&store, "one", "synthetic-a2");
+    let row = usage::cached_with(&store, &a, 1500, |_| panic!("Retry-After")).unwrap();
+    assert_eq!(row.error.as_deref(), Some("http-429"));
+    assert_eq!(row.http_status, Some(429));
+}
