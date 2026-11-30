@@ -3329,6 +3329,81 @@ mod tests {
         }
     }
 
+    /// A lost reply reconciled later is stamped when it was sent, earlier
+    /// than the records written since (its failed attempt, its pause). A
+    /// crash between the journal and the snapshot must still leave that
+    /// ending in the rebuilt history: the snapshot's own pending shows it
+    /// never saw it.
+    #[test]
+    fn a_reconciled_ending_stamped_before_later_records_survives_a_lost_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let mut paused = pending(1, AT);
+        paused.last_attempt_at = Some(AT);
+        paused.paused = Some("no answer".into());
+        append(
+            &store,
+            &Event::Intent {
+                at: AT,
+                pending: pending(0, AT),
+            },
+        )
+        .unwrap();
+        append(
+            &store,
+            &Event::Attempt {
+                at: AT,
+                key: "synthetic-key-1".into(),
+                n: 1,
+            },
+        )
+        .unwrap();
+        let record = |at: u64, outcome: &str| Record {
+            at,
+            label: "six".into(),
+            outcome: outcome.into(),
+            weekly_resets_at: None,
+            reason: "synthetic".into(),
+            pre: None,
+            post: None,
+        };
+        let snapshot = ResetLog {
+            pending: Some(paused),
+            history: vec![record(AT + 30, "failed"), record(AT + 600, "paused")],
+            ..Default::default()
+        };
+        store::json_write(&log_path(&store), &snapshot).unwrap();
+        // `reset retry` reconciles it (stamped at its attempt), and the
+        // process dies before the snapshot is saved.
+        append(
+            &store,
+            &Event::Outcome {
+                at: AT,
+                key: "synthetic-key-1".into(),
+                outcome: "reconciled".into(),
+            },
+        )
+        .unwrap();
+        let log = load(&store).unwrap();
+        assert!(log.pending.is_none());
+        assert!(
+            log.history
+                .iter()
+                .any(|r| r.outcome == "reconciled" && r.at == AT),
+            "{:?}",
+            log.history
+        );
+        assert_eq!(log.cooldown_until(), Some(AT + COOLDOWN));
+        // An old ending the snapshot already moved past stays out.
+        let older = ResetLog {
+            history: vec![record(AT + 600, "paused")],
+            ..Default::default()
+        };
+        store::json_write(&log_path(&store), &older).unwrap();
+        let log = load(&store).unwrap();
+        assert!(!log.history.iter().any(|r| r.outcome == "reconciled"));
+    }
+
     #[test]
     fn an_event_after_a_torn_tail_starts_its_own_line() {
         let temp = tempfile::tempdir().unwrap();
