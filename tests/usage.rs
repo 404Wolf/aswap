@@ -1586,6 +1586,14 @@ fn only_a_current_newer_usage_429_is_shared() {
     let e = Endpoint::new();
     e.answer(Err(usage::Failure::http(429, 5)));
     usage::cached_mode_with(&store, &first, 1000, true, e.fetch()).unwrap();
+    // Its next check is due (as after a sign-in or a newer write).
+    let path = store
+        .profile(Provider::Claude, "first")
+        .unwrap()
+        .join("usage-cache.json");
+    let mut c: Cached = aswap::store::json_read(&path).unwrap();
+    c.next_poll_at = 1005;
+    aswap::store::json_write(&path, &c).unwrap();
     e.answer(Ok(observation(10.0, 1010).usage));
     let row = usage::cached_mode_with(&store, &alias, 1010, true, e.fetch()).unwrap();
     assert_eq!(e.calls(), 2);

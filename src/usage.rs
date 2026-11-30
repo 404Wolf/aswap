@@ -1081,6 +1081,20 @@ enum Decision {
         profile: PathBuf,
     },
 }
+/// The usage endpoint itself answered 429 (not the token endpoint, and not
+/// a provider limit seen in a session).
+pub(crate) fn usage_rate_limited(c: &Cached) -> bool {
+    c.error.as_deref() == Some("http-429") && c.http_status == Some(429)
+}
+/// A failure only this profile's own sign-in can fix.
+fn auth_failure(c: &Cached) -> bool {
+    matches!(c.http_status, Some(401 | 403))
+        || c.error.as_deref().is_some_and(|e| {
+            matches!(e, "http-401" | "http-403")
+                || e.starts_with("refresh-")
+                || e.ends_with("invalid-grant")
+        })
+}
 /// Under the store lock: the cache if it is still good (or a fresh alias's
 /// reading, which it adopts), else what a fetch needs.
 fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Result<Decision> {
@@ -1106,11 +1120,17 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
     if !force && !reset_due && at < old.next_poll_at {
         return Ok(Decision::Cached(old));
     }
-    // Aliases of one login share one quota and one rate limit: use a
-    // sibling's newer outcome instead of polling again, which would double
-    // the requests (and, after a 429, earn another). A forced read uses only
-    // a poll from the last ALIAS_FORCED_WINDOW seconds, so one pass over
-    // every row asks each login once.
+    // Aliases of one login share one quota: an unforced read reuses a
+    // sibling's fresh reading instead of fetching again. Claude aliases
+    // (one account in one organization) also share the usage endpoint's
+    // rate limit, and a forced read reuses a sibling's poll from the last
+    // ALIAS_FORCED_WINDOW seconds, so one pass over every row asks each
+    // login once. Codex identity is the workspace, which members share,
+    // so it gets neither. An alias's own auth failure is never replaced.
+    let shared = account.provider == Provider::Claude && !auth_failure(&old);
+    if force && !shared {
+        return Ok(Decision::Fetch { old, path, profile });
+    }
     let recent = |polled: u64| !force || at < polled.saturating_add(ALIAS_FORCED_WINDOW);
     for alias in crate::identity::duplicates(store, account, &state.accounts) {
         let sibling = store
@@ -1134,12 +1154,12 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
             return Ok(Decision::Cached(other));
         }
         // The provider rate-limits the login, not the profile: every alias
-        // waits out its Retry-After. Auth failures stay per profile (each
-        // may hold its own grant).
-        if other.http_status == Some(429)
+        // waits out the usage endpoint's 429 and its Retry-After.
+        if shared
+            && usage_rate_limited(&other)
             && other.last_attempt > old.last_attempt
             && recent(other.last_attempt)
-            && (force || at < other.next_poll_at)
+            && at < other.next_poll_at
         {
             let entry = Cached {
                 error: other.error,

@@ -304,6 +304,16 @@ profiles. Stale data remains last-known utilization, dimmed and tagged stale,
 never a question-mark bar or assumed empty quota. A provider token rotation
 invalidates authentication backoff, while a quota endpoint Retry-After survives.
 
+Profiles of one Claude login (same account and organization) share one
+quota and one usage rate limit. An alias adopts a sibling's newer usage-endpoint
+429 (Retry-After and next poll) into its own row until that lapses, and a
+forced read reuses a sibling's poll from the last 30 seconds; neither replaces
+an alias's own auth failure (401/403, refresh-*, invalid grant). Codex identity
+is the workspace, which several members share, so Codex aliases share only an
+unforced fresh reading. For an agy row whose renewal failed,
+`retry_after_seconds` is the renewal cooldown left (seconds until it may try
+again), not a server's Retry-After.
+
 The refresh-owner role must be explicit; defaults never let three newly upgraded
 monitors all begin rotating copied refresh tokens. Claude's published official
 npm client @anthropic-ai/claude-code 2.1.81 defines JSON POST
