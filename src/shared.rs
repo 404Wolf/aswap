@@ -413,6 +413,26 @@ pub(crate) fn view_lock_path(view: &Path) -> PathBuf {
     name.push(".lock");
     PathBuf::from(name)
 }
+/// In a view (private: never shared or kept): touched each time aswap
+/// writes the view's login, so a config the provider wrote after it can be
+/// told from one left from before. Another run's aswap may write a view (a
+/// hand-out), so this is a file, not process state.
+fn auth_written_path(view: &Path) -> PathBuf {
+    view.join(".auth-written")
+}
+fn mark_auth_written(view: &Path) -> Result<()> {
+    let path = auth_written_path(view);
+    store::no_links(&path)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+        .safe("cannot mark the launch view's login")
+}
 fn view_lock(view: &Path, create: bool) -> Result<File> {
     let path = view_lock_path(view);
     store::no_links(&path)?;
@@ -507,6 +527,7 @@ fn hand_to(view: &Path, account: &Account, fresh: &Value) -> Result<bool> {
         &path,
         &serde_json::to_vec(&next).safe("cannot encode launch auth")?,
     )?;
+    mark_auth_written(view)?;
     Ok(true)
 }
 fn global_config(provider: Provider, home: &Path) -> Result<PathBuf> {
@@ -894,6 +915,7 @@ impl View {
         }
         let auth = serde_json::to_vec(&auth).safe("cannot encode launch auth")?;
         store::atomic(&auth_path, &auth)?;
+        mark_auth_written(&self.path)?;
         carry(&lock, account)?;
         drop(lock);
         self.auth_stamp = observed;
@@ -996,13 +1018,12 @@ impl View {
         };
         let note = provider::credential_pair(provider, &login).unwrap_or_default();
         let key = crate::identity::account_key(provider, &login, &config);
-        // Claude writes the login and its account to two files: until both
-        // landed, the account may still be the previous one, and Claude
-        // rewrites its config all the time. So a login is settled only once
-        // the same login and account have been seen for LOGIN_SETTLE of
-        // monotonic time, with the account file no older than the login (a
-        // necessary condition, never enough alone). Codex's login names its
-        // own account.
+        // Claude writes the account, then the login (at a sign-in and at
+        // its own refreshes), and rewrites its config all the time. So a
+        // login is settled only once the same login and account have been
+        // seen for LOGIN_SETTLE of monotonic time, with the config written
+        // after aswap last wrote this view's login (a config from before
+        // never vouches for a login). Codex's login names its own account.
         let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
         let since = match &self.unsettled_login {
             Some((seen, seen_key, at)) if *seen == note && *seen_key == key => *at,
@@ -1014,8 +1035,8 @@ impl View {
         };
         let settled = provider == Provider::Codex
             || (modified(&config_path)
-                .zip(modified(&auth_path))
-                .is_some_and(|(config, auth)| config >= auth)
+                .zip(modified(&auth_written_path(&self.path)))
+                .is_some_and(|(config, written)| config > written)
                 && since.elapsed() >= self.login_settle);
         let outcome = if settled {
             self.unsettled_login = None;
@@ -1146,6 +1167,7 @@ impl View {
         if !mid_write && seen.as_ref() != Some(&auth) {
             if store::json_read::<Value>(&auth_path).ok() == seen {
                 store::json_write(&auth_path, &auth)?;
+                mark_auth_written(&self.path)?;
                 self.auth_stamp = observed;
             } else if let Some(native) = seen.as_ref().and_then(|s| s.get(MCP_OAUTH)) {
                 // Leave the stamp: the next tick retries the canonical copy.

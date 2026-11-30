@@ -812,3 +812,58 @@ fn held_last_child() {
     assert_eq!(claude_auth(&store, "one"), before);
     assert_eq!(backups(&store, "claude").len(), 1);
 }
+
+#[test]
+fn a_login_whose_account_lands_first_is_saved() {
+    child("config_first_child");
+}
+#[test]
+fn config_first_child() {
+    if !is_child("config_first_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    // Claude writes the account, then the login, at a sign-in and at its
+    // own refreshes.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    edit(&view.path.join(".claude.json"), |c| {
+        c["oauthAccount"] = oauth_account("synthetic-account-1");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    store::json_write(&view.path.join(".credentials.json"), &claude_login("new")).unwrap();
+    synced(&mut view, &store, &one);
+    assert_eq!(
+        claude_auth(&store, "one")["claudeAiOauth"],
+        claude_login("new")["claudeAiOauth"]
+    );
+}
+
+#[test]
+fn a_config_untouched_since_the_launch_never_vouches_for_a_login() {
+    child("stale_config_child");
+}
+#[test]
+fn stale_config_child() {
+    if !is_child("stale_config_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let before = claude_auth(&store, "one");
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    // Another account's login lands; the config still holds what it held
+    // before aswap wrote this view's login.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    store::json_write(&view.path.join(".credentials.json"), &claude_login("other")).unwrap();
+    synced(&mut view, &store, &one);
+    synced(&mut view, &store, &one);
+    assert_eq!(claude_auth(&store, "one"), before);
+    assert_eq!(
+        view_auth(&view)["claudeAiOauth"],
+        claude_login("other")["claudeAiOauth"]
+    );
+}
