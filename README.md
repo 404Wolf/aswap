@@ -56,6 +56,29 @@ aswap list               # saved accounts
 aswap status             # accounts with quota
 ```
 
+### Sign a saved account in again
+
+When a saved login stops working (signed out, revoked, expired), sign that
+profile in again with:
+
+```sh
+aswap reauth claude work        # or: aswap reauth codex personal
+```
+
+It runs the provider's own login (`claude auth login`, `codex login`) in a
+fresh private directory and saves the new login to that profile only. The
+label, its settings and its history stay, its usage errors clear, and running
+sessions on it pick the new login up. The replaced login is backed up first,
+in `live-backups/`. The new login must be the same account; aswap shows both
+accounts as short hashes and refuses another unless `--allow-different`.
+agy accounts sign in again inside `aswap run agy`.
+
+A `claude auth login` or `codex login` done inside an `aswap run` is saved
+the same way, when it is the same account as the run's profile. A login of
+another account is not saved: aswap backs it up and prints where. Codex can
+keep a login only in its file store for this; a login it puts in the keyring
+can't be saved, and aswap says so.
+
 ### Switch and run
 
 ```sh
