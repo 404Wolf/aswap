@@ -1820,7 +1820,7 @@ pub fn append(store: &Store, event: &Event) -> Result<()> {
 /// The reset lock, for a mode change: waits (up to 60 s) for a running tick
 /// to finish, so a change never interleaves with a decision or a send. Take
 /// it before the store lock.
-pub fn change_lock(store: &Store) -> Result<std::fs::File> {
+pub fn change_lock(store: &Store) -> Result<ResetLock> {
     let end = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(lock) = exclusive(store)? {
@@ -2024,7 +2024,10 @@ pub fn tick(store: &Store, provider: Provider) -> Result<Option<Step>> {
     )
     .map(Some)
 }
-fn exclusive(store: &Store) -> Result<Option<std::fs::File>> {
+/// The held reset lock (`codex-reset.lock`).
+pub struct ResetLock(std::fs::File);
+
+fn exclusive(store: &Store) -> Result<Option<ResetLock>> {
     use fs2::FileExt;
     use std::os::unix::fs::OpenOptionsExt;
     let path = store.root.join("codex-reset.lock");
@@ -2038,7 +2041,7 @@ fn exclusive(store: &Store) -> Result<Option<std::fs::File>> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
         .safe("cannot open reset lock")?;
-    Ok(file.try_lock_exclusive().is_ok().then_some(file))
+    Ok(file.try_lock_exclusive().is_ok().then_some(ResetLock(file)))
 }
 
 #[cfg(test)]
@@ -3282,6 +3285,21 @@ mod tests {
         assert!(!log_path(&store).exists());
         drop(held);
         assert!(exclusive(&store).unwrap().is_some());
+    }
+
+    /// The flake behind this test's sibling above: a process forked while
+    /// the lock is held (any test spawning a command) shares its open file
+    /// until it execs, so a lock released only by closing stays held. A
+    /// copy of the descriptor stands in for that child here.
+    #[test]
+    fn the_reset_lock_is_released_though_a_forked_child_shares_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let held = exclusive(&store).unwrap().expect("first holder");
+        let inherited = held.0.try_clone().unwrap();
+        drop(held);
+        assert!(exclusive(&store).unwrap().is_some());
+        drop(inherited);
     }
 
     #[test]
