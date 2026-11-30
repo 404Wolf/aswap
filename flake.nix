@@ -100,6 +100,7 @@
                 syncProfiles = { allow = [ "claude:personal" "codex:personal" ]; deny = [ "codex:personal" ]; };
                 retention = { enable = true; minAge = 3600; archiveDir = "/home/synthetic/retained"; ioPressureLimit = 24.5; };
                 agyKeepWeekly = { mode = "dry-run"; host = "synthetic-host"; machineId = "0123456789abcdef0123456789abcdef"; };
+                agyRenewIdle.enable = true;
               };
             } ];
           };
@@ -172,6 +173,11 @@
               "${package}/bin/aswap auto agy keep-weekly dry-run"
             ];
             assert pkgs.lib.hasSuffix " auto agy keep-weekly-run" (toString hmPeer.config.systemd.user.services.aswap-agy-keep-weekly.Service.ExecStart);
+            # The idle agy renewal timer is opt-in too.
+            assert !(hm.config.systemd.user.timers ? aswap-agy-renew-idle);
+            assert !(hm.config.systemd.user.services ? aswap-agy-renew-idle);
+            assert hmPeer.config.systemd.user.timers.aswap-agy-renew-idle.Timer.OnCalendar == "*:0/15";
+            assert pkgs.lib.hasSuffix " auto agy renew-idle" (toString hmPeer.config.systemd.user.services.aswap-agy-renew-idle.Service.ExecStart);
             assert hm.config.programs.waybar.settings.mainBar."custom/aswap".return-type == "json";
             pkgs.runCommand "aswap-home-manager" { nativeBuildInputs = [ pkgs.python3 ]; } ''
               python3 - ${hmPeer.config.xdg.configFile."aswap/config.toml".source} <<'PY'

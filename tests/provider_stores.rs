@@ -577,6 +577,15 @@ esac
     assert!(t.read("data/aswap/state.json")["auto"]["agy"].is_null());
     assert!(!t.path("data/aswap/agy-keeper.json").exists());
 
+    // The idle renewal pass opens the same store: a login good for long
+    // is not renewed, only read.
+    let pass = cli(&["auto", "agy", "renew-idle"]);
+    assert_eq!(
+        pass["accounts"],
+        json!([{"label": "work", "outcome": "fresh", "read": true}]),
+        "{pass}"
+    );
+
     let status = cli(&["status", "agy"]);
     assert_eq!(status["agy_weekly_keeper"]["mode"], "dry-run");
     assert_eq!(

@@ -244,6 +244,22 @@ in {
         description = "When the daily check runs (systemd OnCalendar); a random delay of up to an hour is added.";
       };
     };
+    agyRenewIdle = {
+      enable = mkEnableOption ''
+        the idle agy renewal timer. agy renews a login only while it runs, so
+        an account no session ran for an hour has an aged-out access token
+        and its quota is unknown. Every `onCalendar`, `aswap auto agy
+        renew-idle` renews each agy login that expires within 20 minutes and
+        that no session runs (agy's own prompt-free refresh, `agy models`;
+        one at a time, at most one attempt per account per 10 minutes), then
+        reads its usage. A login received from a refresh owner is never
+        renewed here. Off by default'';
+      onCalendar = mkOption {
+        type = types.str;
+        default = "*:0/15";
+        description = "When the renewal pass runs (systemd OnCalendar). Keep it under 20 minutes apart so every idle login stays live.";
+      };
+    };
   };
   config = mkIf cfg.enable {
     assertions = [
@@ -283,6 +299,23 @@ in {
         ExecStart = "${shareScript user share}";
       };
     }) cfg.shareClaudeAccess
+    // lib.optionalAttrs cfg.agyRenewIdle.enable {
+      aswap-agy-renew-idle = {
+        Unit = {
+          Description = "aswap agy idle login renewal (no model prompt)";
+          After = [ "network-online.target" ];
+        };
+        Service = {
+          Type = "oneshot";
+          UMask = "0077";
+          # Like every agy command, this opens the agy store that
+          # [stores.agy] in aswap's config.toml names.
+          ExecStart = "${cfg.package}/bin/aswap auto agy renew-idle";
+          # Each renewal is bounded (agy::RENEW_DEADLINE), one at a time.
+          TimeoutStartSec = "10min";
+        };
+      };
+    }
     // lib.optionalAttrs keepWeekly {
       aswap-agy-keep-weekly = {
         Unit = {
@@ -307,7 +340,16 @@ in {
         };
       };
     };
-    systemd.user.timers = lib.optionalAttrs keepWeekly {
+    systemd.user.timers = lib.optionalAttrs cfg.agyRenewIdle.enable {
+      aswap-agy-renew-idle = {
+        Unit.Description = "Renew idle aswap agy logins";
+        Timer = {
+          OnCalendar = cfg.agyRenewIdle.onCalendar;
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+    } // lib.optionalAttrs keepWeekly {
       aswap-agy-keep-weekly = {
         Unit.Description = "Daily aswap agy weekly-window check";
         Timer = {

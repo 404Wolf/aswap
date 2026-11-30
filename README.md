@@ -202,6 +202,15 @@ configuration keep the standalone behavior.
   A launch never renews: it chooses from the readings already
   cached. A login Google refused (`invalid_grant`) shows as revoked, with
   remove/add; any other failure shows as "renewal failed" and is retried.
+- **Idle logins on a machine nobody watches (opt-in).** Nothing above runs
+  by itself on a headless server, so its idle agy logins stay stale until
+  someone runs `status`. `aswap auto agy renew-idle` renews every agy login
+  that expires within 20 minutes and that no session runs, one at a time
+  under the same limits, then reads its usage. Home Manager runs it every
+  15 minutes with `programs.aswap.agyRenewIdle.enable = true` (off by
+  default). A login received from a refresh owner is renewed only by that
+  owner, never here; a machine's own agy logins renew wherever they are,
+  on a sync follower too.
 - **Isolated per account: the login only.** Each run gets its own
   `--gemini_dir` and no D-Bus session bus, so the login is that
   directory's file, never the shared keyring.

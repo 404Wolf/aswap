@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- **An opt-in idle renewal pass for agy logins** (`aswap auto agy renew-idle`; Home Manager `programs.aswap.agyRenewIdle.enable`, every 15 minutes, off by default). On a machine with no Waybar and no one running `status`, an idle agy login went stale after an hour and its quota stayed unknown. The pass renews every agy login that expires within 20 minutes and that no session runs, with agy's prompt-free refresh, one at a time under the usual locks and the 10-minute per-account cooldown, then reads its usage. A login received from a refresh owner is never renewed by a usage check or the pass (only its owner renews it, so one login never renews on two hosts); nothing is received yet, since agy logins aren't shared. A follower's own agy logins keep renewing.
+
 ### Fixed
 - **An agy `--auto` launch no longer starts on a default known to be out.** A launch kept its default whenever the default's reading couldn't be used: older than 10 minutes, or unreadable because its access token aged out, which is an idle machine's usual state. So a default whose last reading showed its weekly bucket spent, with the reset still ahead, was launched on and waited for agy's own notice to move. Such a default, and one whose login can't be renewed (revoked, or no refresh token), now counts as out: the launch moves to an account with known room, or, with none left, to the account of unknown quota with the lowest last-known use (never a revoked or spent one), as a running session already does. Still from cached readings only; a default with room left, or whose spent window has since reset, is kept.
 

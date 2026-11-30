@@ -198,6 +198,9 @@ enum AutoAction {
     KeepWeeklyModel,
     /// Agy: run the keeper's daily check now (the systemd timer runs this).
     KeepWeeklyRun,
+    /// Agy: renew every idle login expiring within 20 minutes, then read
+    /// its usage (the opt-in `aswap-agy-renew-idle` timer runs this).
+    RenewIdle,
     Once,
     Watch,
 }
@@ -981,6 +984,28 @@ fn execute(cli: Cli) -> Result<i32> {
                     let run = aswap::agy_keeper::tick(&store)?;
                     let v = serde_json::to_value(&run).safe("cannot encode keeper run")?;
                     output(&v, cli.json, run.text())?;
+                }
+                AutoAction::RenewIdle => {
+                    if provider != Provider::Agy {
+                        return Err(Error("renew-idle is only for agy accounts"));
+                    }
+                    let pass = aswap::agy::renew_idle(&store, now())?;
+                    let accounts: Vec<_> = pass
+                        .iter()
+                        .map(
+                            |r| json!({"label":r.label,"outcome":r.outcome.as_str(),"read":r.read}),
+                        )
+                        .collect();
+                    let mut lines = vec![format!("agy renew-idle: {} accounts", pass.len())];
+                    lines.extend(
+                        pass.iter()
+                            .map(|r| format!("  {}: {}", r.label, r.outcome.as_str())),
+                    );
+                    output(
+                        &json!({"provider":provider,"accounts":accounts}),
+                        cli.json,
+                        lines.join("\n"),
+                    )?;
                 }
                 AutoAction::Once | AutoAction::Watch => {
                     if matches!(action, AutoAction::Watch) {

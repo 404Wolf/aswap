@@ -494,6 +494,9 @@ pub(crate) fn renewal_may_ask(store: &store::Store, account: &store::Account, at
     let Ok(profile) = store.profile(account.provider, &account.label) else {
         return false;
     };
+    if from_owner(&profile) {
+        return false;
+    }
     let login_path = profile.join(AUTH_FILE);
     let Ok(login) = store::json_read::<Value>(&login_path) else {
         return false;
@@ -538,6 +541,16 @@ pub(crate) fn renew_with(
     at: u64,
     make_command: impl Fn(&Path) -> Command,
 ) -> Renewal {
+    renew_within(store, account, at, RENEW_MARGIN, make_command)
+}
+/// `renew_with`, renewing a login that expires within `margin` seconds.
+fn renew_within(
+    store: &store::Store,
+    account: &store::Account,
+    at: u64,
+    margin: u64,
+    make_command: impl Fn(&Path) -> Command,
+) -> Renewal {
     if account.provider != crate::provider::Provider::Agy {
         return Renewal::Skipped(Skip::NotRefreshable);
     }
@@ -548,13 +561,16 @@ pub(crate) fn renew_with(
     let state_path = profile.join(RENEW_STATE);
     // Everything that says no request is due, from what is on disk now.
     let due = || -> std::result::Result<(Value, RenewState), Renewal> {
+        if from_owner(&profile) {
+            return Err(Renewal::Skipped(Skip::FromOwner));
+        }
         let Ok(login) = store::json_read::<Value>(&login_path) else {
             return Err(Renewal::Skipped(Skip::NotRefreshable));
         };
         if !auth_valid(&login) || email(&login).is_none() {
             return Err(Renewal::Skipped(Skip::NotRefreshable));
         }
-        if expires_at(&login).is_some_and(|expiry| expiry > at.saturating_add(RENEW_MARGIN)) {
+        if expires_at(&login).is_some_and(|expiry| expiry > at.saturating_add(margin)) {
             return Err(Renewal::Skipped(Skip::Fresh));
         }
         let state: RenewState = store::json_read(&state_path).unwrap_or_default();
@@ -630,9 +646,30 @@ pub(crate) fn renew_with(
 /// Nothing writes it yet: agy logins are never shared today.
 pub(crate) const FROM_OWNER: &str = "agy-from-owner";
 
+fn from_owner(profile: &Path) -> bool {
+    std::fs::symlink_metadata(profile.join(FROM_OWNER)).is_ok()
+}
+
 /// How close to its expiry an idle pass ([`renew_idle`]) renews a login, so
 /// a pass every 15 minutes keeps every idle login live.
 pub const IDLE_MARGIN: u64 = 1200;
+
+impl Renewal {
+    /// A short name for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Renewed { .. } => "renewed",
+            Self::Skipped(Skip::Fresh) => "fresh",
+            Self::Skipped(Skip::NotRefreshable) => "not-refreshable",
+            Self::Skipped(Skip::LiveSession) => "in-use",
+            Self::Skipped(Skip::Cooldown) => "cooling-down",
+            Self::Skipped(Skip::Busy) => "busy",
+            Self::Skipped(Skip::FromOwner) => "from-owner",
+            Self::Unavailable => "renewal-failed",
+            Self::Revoked => "revoked",
+        }
+    }
+}
 
 /// One account in an idle renewal pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -660,12 +697,39 @@ pub fn renew_idle(store: &store::Store, at: u64) -> crate::Result<Vec<IdleRenewa
     )
 }
 pub(crate) fn renew_idle_with(
-    _store: &store::Store,
-    _at: u64,
-    _make_command: impl Fn(&Path) -> Command,
-    _read: impl FnMut(&store::Account),
+    store: &store::Store,
+    at: u64,
+    make_command: impl Fn(&Path) -> Command,
+    mut read: impl FnMut(&store::Account),
 ) -> crate::Result<Vec<IdleRenewal>> {
-    Ok(Vec::new())
+    let accounts = {
+        let _lock = store.lock()?;
+        store.load()?.accounts
+    };
+    let mut pass = Vec::new();
+    for account in accounts
+        .into_iter()
+        .filter(|a| a.provider == crate::provider::Provider::Agy)
+    {
+        // Sequential: each renewal also takes the store-wide renewal lock.
+        let outcome = match store.usage_lock(&account, Duration::ZERO) {
+            Ok(Some(_fetching)) => renew_within(store, &account, at, IDLE_MARGIN, &make_command),
+            _ => Renewal::Skipped(Skip::Busy),
+        };
+        let live = matches!(
+            outcome,
+            Renewal::Renewed { .. } | Renewal::Skipped(Skip::Fresh)
+        );
+        if live {
+            read(&account);
+        }
+        pass.push(IdleRenewal {
+            label: account.label,
+            outcome,
+            read: live,
+        });
+    }
+    Ok(pass)
 }
 
 /// Remove renewal sandboxes a killed aswap left behind (older than
