@@ -401,25 +401,77 @@ fn reauth_removes_login_directories_an_interrupted_one_left() {
     t.claude_one();
     let parent = t.root().join("data/aswap/reauth");
     fs::create_dir_all(&parent).unwrap();
-    let dir = |name: &str| {
+    let dir = |name: &str, old: bool| {
         let path = parent.join(name);
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join(".credentials.json"), b"{}").unwrap();
+        if name != "claude-unlocked" && name != "claude-young" {
+            fs::write(path.join(".aswap-reauth.lock"), b"").unwrap();
+        }
+        if old {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+                .unwrap();
+        }
         path
     };
-    // Left with its lock free, left before it was locked (a minute ago),
-    // and one a running reauth holds.
-    let stale = dir("claude-stale");
-    fs::write(stale.join(".aswap-reauth.lock"), b"").unwrap();
-    let unlocked = dir("claude-unlocked");
-    fs::File::open(&unlocked)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+    // Left with its lock free, and left before it was locked: both two
+    // minutes old. One a running reauth holds, and one just created (it may
+    // be a reauth starting) stay.
+    let stale = dir("claude-stale", true);
+    let unlocked = dir("claude-unlocked", true);
+    let running = dir("claude-running", true);
+    let held = fs::File::options()
+        .write(true)
+        .open(running.join(".aswap-reauth.lock"))
         .unwrap();
-    let running = dir("claude-running");
-    let held = fs::File::create(running.join(".aswap-reauth.lock")).unwrap();
     held.lock_exclusive().unwrap();
+    let young = dir("claude-young", false);
     t.ok("same", &["reauth", "claude", "one"]);
     assert!(!stale.exists() && !unlocked.exists());
-    assert!(running.exists());
+    assert!(running.exists() && young.exists());
+}
+
+#[test]
+fn another_accounts_login_goes_back_out_if_its_account_fields_cant_be_written() {
+    let t = Sandbox::new();
+    t.claude_one();
+    let auth = t.profile("claude").join(".credentials.json");
+    let before = t.read(&auth);
+    // The profile's config can't be replaced.
+    let config = t.profile("claude").join(".claude.json");
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("synthetic"), "").unwrap();
+    let out = t.invoke("other", &["reauth", "claude", "one", "--allow-different"]);
+    assert!(!out.status.success());
+    assert_eq!(t.read(&auth)["claudeAiOauth"], before["claudeAiOauth"]);
+}
+
+#[test]
+fn replaced_logins_are_pruned_to_the_newest_twenty() {
+    let t = Sandbox::new();
+    t.claude_one();
+    let backups = t.root().join("data/aswap/live-backups/claude");
+    for n in 0..21 {
+        let old = backups.join(format!("before-reauth-old{n:02}"));
+        fs::create_dir_all(&old).unwrap();
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600 - n))
+            .unwrap();
+    }
+    t.ok("same", &["reauth", "claude", "one"]);
+    let left: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("before-reauth-"))
+        .collect();
+    assert_eq!(left.len(), 20, "{left:?}");
+    assert!(
+        !left
+            .iter()
+            .any(|n| n == "before-reauth-old00" || n == "before-reauth-old01")
+    );
 }

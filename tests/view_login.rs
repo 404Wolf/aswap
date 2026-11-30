@@ -740,3 +740,75 @@ fn pending_child() {
         claude_login("new")["claudeAiOauth"]
     );
 }
+
+#[test]
+fn refused_logins_never_prune_a_held_one() {
+    child("budget_child");
+}
+#[test]
+fn budget_child() {
+    if !is_child("budget_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let backups = store.root.join("live-backups/claude");
+    let aged = |name: String, secs: u64| {
+        let path = backups.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+        path
+    };
+    // The oldest backup is a held login; twenty never-saved ones follow.
+    let held = aged("view-login-held-synthetic".into(), 7200);
+    for n in 0..20 {
+        aged(format!("view-login-kept-synthetic{n:02}"), 3600 - n);
+    }
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    log_in(&view, &claude_login("other"), "synthetic-account-2");
+    synced(&mut view, &store, &one);
+    let kept = std::fs::read_dir(&backups)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("view-login-kept-")
+        })
+        .count();
+    assert_eq!(kept, 20);
+    assert!(held.exists(), "a held login has its own budget");
+}
+
+#[test]
+fn a_login_held_when_the_run_ends_says_how_to_save_it() {
+    let stderr = child("held_last_child");
+    assert!(stderr.contains("The next sync tries again"), "{stderr}");
+    assert!(
+        stderr.contains("Save it with: aswap restore claude one --from"),
+        "{stderr}"
+    );
+}
+#[test]
+fn held_last_child() {
+    if !is_child("held_last_child") {
+        return;
+    }
+    let store = Store::from_env().unwrap();
+    let one = claude_one(&store);
+    let before = claude_auth(&store, "one");
+    let profile = store.profile(Provider::Claude, "one").unwrap();
+    store::json_write(&profile.join(".credentials.json.pending"), &json!({})).unwrap();
+    let mut view = View::prepare(&store, &one).unwrap();
+    view.set_login_settle(SETTLE);
+    log_in(&view, &claude_login("new"), "synthetic-account-1");
+    synced(&mut view, &store, &one);
+    view.sync_last(&store, &one).unwrap();
+    assert_eq!(claude_auth(&store, "one"), before);
+    assert_eq!(backups(&store, "claude").len(), 1);
+}

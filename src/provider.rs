@@ -801,18 +801,23 @@ fn sweep_reauth_dirs(parent: &Path) {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
+        // A directory under a minute old may be a reauth just starting.
+        let young = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_none_or(|age| age.as_secs() < 60);
+        if young {
+            continue;
+        }
         let free = match std::fs::OpenOptions::new()
             .write(true)
             .open(path.join(REAUTH_LOCK))
         {
             Ok(lock) => fs2::FileExt::try_lock_exclusive(&lock).is_ok(),
-            // No lock yet: just being created, unless it is a minute old.
-            Err(_) => entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 60),
+            // Never locked: left before its lock was taken.
+            Err(_) => true,
         };
         if free && path.starts_with(parent) {
             let _ = std::fs::remove_dir_all(&path);
@@ -975,10 +980,14 @@ pub fn reauth(
         _ => next = login,
     }
     crate::refresh::forget_backoff(store, &account);
-    // The login first: a failure after it leaves the profile's account
-    // fields as they were, never naming an account its login isn't.
+    // The login first, then its account fields. If those can't be written,
+    // the replaced login goes back, so the profile never holds one
+    // account's login under another's fields.
     crate::refresh::install_login(store, &account, &aliases, &next)?;
-    if provider == Provider::Claude {
+    let fields = (|| -> Result<()> {
+        if provider != Provider::Claude {
+            return Ok(());
+        }
         // The new login's account fields replace the profile's; its other
         // settings stay.
         let mut merged = current_config.unwrap_or_else(|| serde_json::json!({}));
@@ -988,7 +997,11 @@ pub fn reauth(
                 object.extend(fresh.clone());
             }
         }
-        store::json_write(&own_config, &merged)?;
+        store::json_write(&own_config, &merged)
+    })();
+    if let Err(error) = fields {
+        let _ = crate::refresh::install_login(store, &account, &aliases, &saved);
+        return Err(error);
     }
     // Keyed by the account the profile names now.
     crate::refresh::forget_backoff(store, &account);
