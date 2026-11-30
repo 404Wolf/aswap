@@ -142,14 +142,7 @@ pub fn run(
                     .filter(|label| pinned.is_none() && !settings.allows(label, None))
                     .map_or(account.label.as_str(), String::as_str);
                 let at = now();
-                // agy moves only off a default over the threshold or
-                // exhausted, never for a sooner weekly reset alone.
-                let best =
-                    usage::choose(current, &entries, &settings, at, false, pinned).or_else(|| {
-                        (pinned.is_none() && provider != Provider::Agy)
-                            .then(|| usage::prefer_at_launch(current, &entries, &settings, at))
-                            .flatten()
-                    });
+                let best = launch_choice(provider, current, &entries, &settings, at, pinned);
                 if let Some(best) = best {
                     account = best.clone();
                     fallback = quota_fallback(&account, &entries, &settings, at, pinned);
@@ -1635,6 +1628,26 @@ fn recovery_target<'a>(
         .or_else(|| untested_agy(current, entries, settings, at, pinned))
 }
 
+/// The account an `--auto` launch starts on, from cached readings only (no
+/// quota read at launch). None keeps `current`.
+///
+/// agy moves only off a default over the threshold or exhausted, never for
+/// a sooner weekly reset alone.
+fn launch_choice<'a>(
+    provider: Provider,
+    current: &str,
+    entries: &'a [(Account, usage::Cached)],
+    settings: &store::Auto,
+    at: u64,
+    pinned: Option<&str>,
+) -> Option<&'a Account> {
+    usage::choose(current, entries, settings, at, false, pinned).or_else(|| {
+        (pinned.is_none() && provider != Provider::Agy)
+            .then(|| usage::prefer_at_launch(current, entries, settings, at))
+            .flatten()
+    })
+}
+
 /// agy renews its own login only while it runs, so an account no session
 /// ran for an hour holds an expired access token and its quota can't be read
 /// (`agy-usage-access-stale`), or its reading has simply aged. Rather than
@@ -2506,6 +2519,59 @@ mod wake_tests {
         // Nothing renewable: none.
         let none = renewal_candidate("current", &entries[..4], &settings, AT, None, may_renew);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn an_agy_launch_moves_off_a_default_known_to_be_out() {
+        let settings = store::Auto::default();
+        let unread = |label: &str, used: f64, reset: u64, error: Option<&str>| {
+            let (account, mut cache) =
+                entry(Provider::Agy, label, used, Some(reset), AT - 2 * usage::TTL);
+            cache.fetched_at = AT - usage::STALE_AFTER - 1;
+            cache.error = error.map(str::to_owned);
+            (account, cache)
+        };
+        let fresh =
+            |label: &str, used: f64| entry(Provider::Agy, label, used, Some(AT + 3 * 86_400), AT);
+        let ahead = AT + 2 * 86_400;
+        let pick = |entries: &[(Account, usage::Cached)]| {
+            launch_choice(Provider::Agy, "default", entries, &settings, AT, None)
+                .map(|a| a.label.clone())
+        };
+        // A default whose last reading showed its weekly bucket spent, with
+        // the reset still ahead, is out even once that reading aged or its
+        // access token did (an idle server's usual state).
+        for error in [
+            None,
+            Some("agy-usage-access-stale"),
+            Some("agy-refresh-unavailable"),
+        ] {
+            let entries = [unread("default", 100.0, ahead, error), fresh("room", 10.0)];
+            assert_eq!(pick(&entries), Some("room".into()), "{error:?}");
+        }
+        // A revoked default is never launched on while another can be.
+        let entries = [
+            unread("default", 10.0, ahead, Some("agy-refresh-invalid-grant")),
+            fresh("room", 10.0),
+        ];
+        assert_eq!(pick(&entries), Some("room".into()));
+        // Out, and no account with a known reading has room: the best
+        // untested one (lowest last-known use), never a revoked or spent one.
+        let entries = [
+            fresh("default", 100.0),
+            unread("spent", 100.0, ahead, Some("agy-usage-access-stale")),
+            unread("revoked", 0.0, ahead, Some("agy-refresh-invalid-grant")),
+            unread("busy", 60.0, ahead, Some("agy-usage-access-stale")),
+            unread("untested", 20.0, ahead, None),
+        ];
+        assert_eq!(pick(&entries), Some("untested".into()));
+        assert_eq!(pick(&entries[..3]), None, "only spent or revoked ones");
+        // Not known to be out: an unread default with room left, or one
+        // whose spent window has since reset, is kept (no read at launch).
+        for (used, reset) in [(40.0, ahead), (100.0, AT - 1)] {
+            let entries = [unread("default", used, reset, None), fresh("room", 10.0)];
+            assert_eq!(pick(&entries), None, "{used} {reset}");
+        }
     }
 
     #[test]
