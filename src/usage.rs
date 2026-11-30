@@ -1216,31 +1216,48 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
         .reset_times()
         .any(|r| r <= at && old.last_attempt.max(old.fetched_at) < r);
     let shared = account.provider == Provider::Claude && !auth_failure(&old);
-    // A Claude alias waiting out its own 429 still takes a sibling's newer
-    // reading (no request): the login it shares may be spent since.
-    let waiting = !force && !reset_due && at < old.next_poll_at;
-    if waiting && !(shared && usage_rate_limited(&old)) {
+    let mut siblings = Vec::new();
+    for alias in crate::identity::duplicates(store, account, &state.accounts) {
+        let sibling = store
+            .profile(account.provider, &alias)?
+            .join("usage-cache.json");
+        if sibling.exists() {
+            siblings.push(store::json_read::<Cached>(&sibling)?);
+        }
+    }
+    // Claude's usage endpoint rate-limits a login hard (Retry-After of most
+    // of an hour): whichever profile asks, forced or not, a login is asked
+    // at most once per CLAUDE_USAGE_FLOOR, and never during its 429's
+    // Retry-After, not even for a passed reset. Meanwhile a read is served
+    // from cache (or a sibling's newer reading).
+    let held = account.provider == Provider::Claude && {
+        let polled = |c: &Cached| c.last_attempt.max(c.fetched_at);
+        let last = siblings.iter().map(polled).fold(polled(&old), u64::max);
+        (last > 0 && at < last.saturating_add(CLAUDE_USAGE_FLOOR))
+            || std::iter::once(&old)
+                .chain(&siblings)
+                .any(|c| usage_rate_limited(c) && at < c.next_poll_at)
+    };
+    // A Claude alias waiting (its own 429, or the floor) still takes a
+    // sibling's newer reading (no request): the login may be spent since.
+    let own_wait = !force && !reset_due && at < old.next_poll_at;
+    let waiting = own_wait || held;
+    if waiting && !(shared && (held || usage_rate_limited(&old))) {
         return Ok(Decision::Cached(old));
     }
     // Aliases of one login share one quota: an unforced read reuses a
     // sibling's fresh reading instead of fetching again. Claude aliases
     // (one account in one organization) also share the usage endpoint's
     // rate limit, and a forced read reuses a sibling's poll from the last
-    // ALIAS_FORCED_WINDOW seconds, so one pass over every row asks each
-    // login once. Codex identity is the workspace, which members share,
-    // so it gets neither. An alias's own auth failure is never replaced.
+    // ALIAS_FORCED_WINDOW seconds (or the floor), so one pass over every
+    // row asks each login once. Codex identity is the workspace, which
+    // members share, so it gets neither. An alias's own auth failure is
+    // never replaced.
     if force && !shared {
         return Ok(Decision::Fetch { old, path, profile });
     }
-    let recent = |polled: u64| !force || at < polled.saturating_add(ALIAS_FORCED_WINDOW);
-    for alias in crate::identity::duplicates(store, account, &state.accounts) {
-        let sibling = store
-            .profile(account.provider, &alias)?
-            .join("usage-cache.json");
-        if !sibling.exists() {
-            continue;
-        }
-        let mut other: Cached = store::json_read(&sibling)?;
+    let recent = |polled: u64| !force || held || at < polled.saturating_add(ALIAS_FORCED_WINDOW);
+    for mut other in siblings {
         if other.error.is_none()
             && other.fetched_at > old.fetched_at
             && recent(other.fetched_at)
@@ -1257,7 +1274,7 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
         // The provider rate-limits the login, not the profile: every alias
         // waits out the usage endpoint's 429 and its Retry-After.
         if shared
-            && !waiting
+            && !own_wait
             && usage_rate_limited(&other)
             && other.last_attempt > old.last_attempt
             && recent(other.last_attempt)

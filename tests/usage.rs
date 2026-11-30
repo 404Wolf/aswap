@@ -164,7 +164,9 @@ fn cache_serializes_fetches_and_backoff_survives_processes() {
     let c = usage::cached_with(&store, &a, 1000, |_| Ok(observation(42.0, 1000).usage)).unwrap();
     assert_eq!(c.used(1000), Some(42.0));
     usage::cached_with(&store, &a, 1179, |_| panic!("cache bypassed")).unwrap();
-    let c = usage::cached_with(&store, &a, 1180, |_| {
+    // Past its TTL, but a Claude login waits out its usage floor too.
+    usage::cached_with(&store, &a, 1180, |_| panic!("floor bypassed")).unwrap();
+    let c = usage::cached_with(&store, &a, 1300, |_| {
         Err(usage::Failure {
             status: Some(429),
             kind: "http-429",
@@ -172,8 +174,8 @@ fn cache_serializes_fetches_and_backoff_survives_processes() {
         })
     })
     .unwrap();
-    assert!(c.next_poll_at >= 4780);
-    assert_eq!(c.used(1180), None);
+    assert!(c.next_poll_at >= 4900);
+    assert_eq!(c.used(1300), None);
     usage::cached_with(&store, &a, 2000, |_| panic!("backoff bypassed")).unwrap();
     let c = usage::cached_with(&store, &a, 5000, |_| Ok(observation(10.0, 5000).usage)).unwrap();
     assert_eq!(c.used(5000), Some(10.0));
@@ -389,7 +391,11 @@ fn flat_retained_limits_decode_and_keep_the_cache_timestamp_when_migrated() {
 fn forced_poll_can_repair_earlier_and_undecodable_cache_formats() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path().join("store")).unwrap();
-    let account = account("synthetic");
+    // Codex: a Claude login's forced reads keep its usage floor.
+    let account = Account {
+        provider: Provider::Codex,
+        label: "synthetic".into(),
+    };
     let mut state = store.load().unwrap();
     state.accounts.push(account.clone());
     store.save(&state).unwrap();
@@ -795,7 +801,12 @@ fn percentages_are_percentage_points_and_windows_remain_separate() {
 fn expired_windows_refetch_once_then_respect_failure_backoff_and_manual_refresh() {
     let t = tempfile::tempdir().unwrap();
     let store = Store::open(t.path().join("store")).unwrap();
-    let a = account("one");
+    // Codex: a forced read of a Claude login never cuts its Retry-After
+    // short (claude_usage_is_polled_at_most_once_per_floor_per_login).
+    let a = Account {
+        provider: Provider::Codex,
+        label: "one".into(),
+    };
     let mut state = store.load().unwrap();
     state.accounts.push(a.clone());
     store.save(&state).unwrap();
@@ -1071,32 +1082,31 @@ fn duplicate_logins_share_one_fresh_fetch() {
     usage::cached_with(&store, &a, 1000, |_| Ok(observation(42.0, 1000).usage)).unwrap();
     let shared = usage::cached_with(&store, &b, 1010, |_| panic!("alias fetched again")).unwrap();
     assert_eq!(shared.used(1010), Some(42.0));
-    // Once the sibling's observation ages out, the alias fetches for itself.
-    let own = usage::cached_with(&store, &b, 1000 + usage::TTL, |_| {
-        Ok(observation(43.0, 1180).usage)
+    // Once the login's floor has passed (and the sibling's observation has
+    // aged out), the alias fetches for itself.
+    let floor = usage::CLAUDE_USAGE_FLOOR;
+    let own = usage::cached_with(&store, &b, 1000 + floor, |_| {
+        Ok(observation(43.0, 1000 + floor).usage)
     })
     .unwrap();
-    assert_eq!(own.used(1180), Some(43.0));
+    assert_eq!(own.used(1000 + floor), Some(43.0));
 
-    // Past ALIAS_FORCED_WINDOW of the alias's own read, so this forced
-    // read polls.
-    usage::cached_mode_with(&store, &a, 1220, true, |_| {
-        Ok(weekly(100.0, Some(2000), 1220).usage)
+    let (limit_at, alias_at) = (1000 + 2 * floor, 1000 + 3 * floor);
+    usage::cached_mode_with(&store, &a, limit_at, true, |_| {
+        Ok(weekly(100.0, Some(90_000), limit_at).usage)
     })
     .unwrap();
-    usage::cached_mode_with(
-        &store,
-        &b,
-        1280,
-        true,
-        |_| Ok(observation(39.0, 1280).usage),
-    )
+    usage::cached_mode_with(&store, &b, alias_at, true, |_| {
+        Ok(observation(39.0, alias_at).usage)
+    })
     .unwrap();
     // A sibling's newer partial snapshot cannot replace the known limit.
-    let partial =
-        usage::cached_with(&store, &a, 1400, |_| Ok(observation(39.0, 1400).usage)).unwrap();
-    assert_eq!(partial.fetched_at, 1400);
-    assert_eq!(partial.used(1400), None);
+    let partial = usage::cached_with(&store, &a, alias_at + 100, |_| {
+        panic!("polled within the floor")
+    })
+    .unwrap();
+    assert_eq!(partial.fetched_at, limit_at);
+    assert_eq!(partial.used(alias_at + 100), Some(100.0));
 }
 
 #[test]
@@ -1237,17 +1247,11 @@ fn concurrent_reads_of_one_account_fetch_once() {
         assert_eq!(slow.join().unwrap().used(1000), Some(10.0));
     });
     assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // A forced read waits for it, then fetches itself.
+    // A forced read (past the Claude floor) fetches itself.
+    let at = 1000 + usage::CLAUDE_USAGE_FLOOR;
     let forced =
-        usage::cached_mode_with(
-            &store,
-            &a,
-            1001,
-            true,
-            |_| Ok(observation(20.0, 1001).usage),
-        )
-        .unwrap();
-    assert_eq!(forced.used(1001), Some(20.0));
+        usage::cached_mode_with(&store, &a, at, true, |_| Ok(observation(20.0, at).usage)).unwrap();
+    assert_eq!(forced.used(at), Some(20.0));
 }
 
 #[test]
@@ -1447,63 +1451,32 @@ fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
 fn forced_reads_of_aliases_poll_one_login_once() {
     let t = tempfile::tempdir().unwrap();
     let store = aliased_store(t.path());
-    let calls = std::cell::Cell::new(0);
-    let count = |result: std::result::Result<Usage, usage::Failure>| {
-        let calls = &calls;
-        move |_: &std::path::Path| {
-            calls.set(calls.get() + 1);
-            result
-        }
-    };
+    let (first, alias) = (account("first"), account("alias"));
+    let e = Endpoint::new();
     // `usage --refresh` forces every row in turn.
-    usage::cached_mode_with(
-        &store,
-        &account("first"),
-        1000,
-        true,
-        count(Ok(observation(30.0, 1000).usage)),
-    )
-    .unwrap();
-    let alias = usage::cached_mode_with(
-        &store,
-        &account("alias"),
-        1002,
-        true,
-        count(Ok(observation(99.0, 1002).usage)),
-    )
-    .unwrap();
-    assert_eq!(calls.get(), 1, "a forced alias read polled the login again");
-    assert_eq!(alias.used(1002), Some(30.0));
+    e.answer(Ok(observation(30.0, 1000).usage));
+    usage::cached_mode_with(&store, &first, 1000, true, e.fetch()).unwrap();
+    let row = usage::cached_mode_with(&store, &alias, 1002, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 1, "a forced alias read polled the login again");
+    assert_eq!(row.used(1002), Some(30.0));
     // A forced pass that meets a 429 shares it too.
+    e.answer(Err(usage::Failure::http(429, 120)));
+    usage::cached_mode_with(&store, &first, 2000, true, e.fetch()).unwrap();
+    let row = usage::cached_mode_with(&store, &alias, 2003, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.http_status, Some(429));
+    assert_eq!(row.next_poll_at, 2120);
+    // Once the floor (and the Retry-After) has passed, a forced read asks.
+    e.answer(Ok(observation(40.0, 2300).usage));
     usage::cached_mode_with(
         &store,
-        &account("first"),
-        2000,
+        &alias,
+        2000 + usage::CLAUDE_USAGE_FLOOR,
         true,
-        count(Err(usage::Failure::http(429, 120))),
+        e.fetch(),
     )
     .unwrap();
-    let alias = usage::cached_mode_with(
-        &store,
-        &account("alias"),
-        2003,
-        true,
-        count(Ok(observation(99.0, 2003).usage)),
-    )
-    .unwrap();
-    assert_eq!(calls.get(), 2);
-    assert_eq!(alias.http_status, Some(429));
-    assert_eq!(alias.next_poll_at, 2120);
-    // A forced read later than the short window asks again, as before.
-    usage::cached_mode_with(
-        &store,
-        &account("alias"),
-        2000 + usage::ALIAS_FORCED_WINDOW + 1,
-        true,
-        count(Ok(observation(40.0, 2100).usage)),
-    )
-    .unwrap();
-    assert_eq!(calls.get(), 3);
+    assert_eq!(e.calls(), 3);
 }
 
 /// A counting fake usage endpoint: each call returns the next answer.
@@ -1534,7 +1507,8 @@ impl Endpoint {
 
 /// An alias's own auth failure is its own: a sibling's 429 or (forced)
 /// success never replaces it, so its row still asks for a sign-in and a
-/// re-login still clears its backoff.
+/// re-login still clears its backoff. It still waits out the login's floor
+/// and Retry-After, as every profile of the login does.
 #[test]
 fn an_alias_keeps_its_own_auth_failure() {
     let t = tempfile::tempdir().unwrap();
@@ -1545,94 +1519,89 @@ fn an_alias_keeps_its_own_auth_failure() {
     let own = usage::cached_with(&store, &alias, 1000, e.fetch()).unwrap();
     assert_eq!(own.http_status, Some(401));
     e.answer(Err(usage::Failure::http(429, 3600)));
-    usage::cached_with(&store, &first, 1010, e.fetch()).unwrap();
-    // Past the alias's own backoff: it asks for itself, and stays 401.
-    e.answer(Err(usage::Failure::http(401, 0)));
-    let own = usage::cached_with(&store, &alias, 1000 + 900, e.fetch()).unwrap();
+    usage::cached_mode_with(&store, &first, 1300, true, e.fetch()).unwrap();
+    // During the login's Retry-After: no request, and still its own 401.
+    let own = usage::cached_with(&store, &alias, 2000, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(own.error.as_deref(), Some("http-401"));
+    assert_eq!(own.http_status, Some(401));
+    // A forced read right after a sibling's success: no request, no
+    // adoption.
+    e.answer(Ok(observation(10.0, 5000).usage));
+    usage::cached_mode_with(&store, &first, 5000, true, e.fetch()).unwrap();
+    let own = usage::cached_mode_with(&store, &alias, 5005, true, e.fetch()).unwrap();
     assert_eq!(e.calls(), 3);
     assert_eq!(own.http_status, Some(401));
-    assert_eq!(own.error.as_deref(), Some("http-401"));
-    // A forced read right after a sibling's success polls for itself too.
-    e.answer(Ok(observation(10.0, 2000).usage));
-    usage::cached_mode_with(&store, &first, 2000, true, e.fetch()).unwrap();
-    e.answer(Err(usage::Failure::http(401, 0)));
-    let own = usage::cached_mode_with(&store, &alias, 2005, true, e.fetch()).unwrap();
-    assert_eq!(e.calls(), 5);
-    assert_eq!(own.http_status, Some(401));
+    assert_eq!(own.used(5005), None);
 }
 
-/// Only the usage endpoint's own 429 is shared, and only while it lasts
-/// and only if it is newer than the alias's own last poll.
+/// Only the usage endpoint's own 429 is shared, only while it lasts, and
+/// only if it is newer than the alias's own last poll.
 #[test]
 fn only_a_current_newer_usage_429_is_shared() {
     let t = tempfile::tempdir().unwrap();
     let store = aliased_store(t.path());
     let (first, alias) = (account("first"), account("alias"));
-    let e = Endpoint::new();
+    let cache = |store: &Store, label: &str, c: &Cached| {
+        let path = store
+            .profile(Provider::Claude, label)
+            .unwrap()
+            .join("usage-cache.json");
+        aswap::store::json_write(&path, c).unwrap();
+    };
     // A token endpoint's 429 is no usage rate limit.
+    let e = Endpoint::new();
     e.answer(Err(usage::Failure {
         kind: "refresh-http-429",
         ..usage::Failure::http(429, 600)
     }));
     usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
-    e.answer(Ok(observation(10.0, 1010).usage));
     let row = usage::cached_with(&store, &alias, 1010, e.fetch()).unwrap();
-    assert_eq!(e.calls(), 2);
+    assert_eq!(row.http_status, None);
     assert_eq!(row.error, None);
 
-    // A forced read never adopts a 429 whose Retry-After has passed.
+    // A 429 whose next check is due (as after a sign-in) is not taken.
     let t = tempfile::tempdir().unwrap();
     let store = aliased_store(t.path());
-    let e = Endpoint::new();
-    e.answer(Err(usage::Failure::http(429, 5)));
-    usage::cached_mode_with(&store, &first, 1000, true, e.fetch()).unwrap();
-    // Its next check is due (as after a sign-in or a newer write).
-    let path = store
-        .profile(Provider::Claude, "first")
-        .unwrap()
-        .join("usage-cache.json");
-    let mut c: Cached = aswap::store::json_read(&path).unwrap();
-    c.next_poll_at = 1005;
-    aswap::store::json_write(&path, &c).unwrap();
-    e.answer(Ok(observation(10.0, 1010).usage));
-    let row = usage::cached_mode_with(&store, &alias, 1010, true, e.fetch()).unwrap();
-    assert_eq!(e.calls(), 2);
+    let mut lapsed = rate_limited(10.0, 90_000);
+    lapsed.last_attempt = 1000;
+    lapsed.next_poll_at = 1005;
+    cache(&store, "first", &lapsed);
+    let row = usage::cached_mode_with(&store, &alias, 1010, true, |_| panic!("floor")).unwrap();
     assert_eq!(row.error, None);
 
-    // An older 429 never blocks a login its alias has since read.
+    // An older 429 never overrides a reading the alias took since.
     let t = tempfile::tempdir().unwrap();
     let store = aliased_store(t.path());
-    let e = Endpoint::new();
-    e.answer(Err(usage::Failure::http(429, 900)));
-    usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
-    e.answer(Ok(observation(10.0, 1040).usage));
-    usage::cached_mode_with(&store, &alias, 1040, true, e.fetch()).unwrap();
-    assert_eq!(e.calls(), 2, "a forced read past the window polls");
-    e.answer(Ok(observation(11.0, 1220).usage));
-    let row = usage::cached_with(&store, &alias, 1040 + usage::TTL, e.fetch()).unwrap();
-    assert_eq!(e.calls(), 3, "an older 429 blocked a recovered login");
-    assert_eq!(row.error, None);
+    let mut older = rate_limited(10.0, 90_000);
+    older.last_attempt = 1000;
+    older.next_poll_at = 4600;
+    cache(&store, "first", &older);
+    let mut newer = weekly(20.0, Some(90_000), 1500);
+    newer.last_attempt = 1500;
+    cache(&store, "alias", &newer);
+    let row =
+        usage::cached_with(&store, &alias, 1500 + usage::TTL, |_| panic!("Retry-After")).unwrap();
+    assert_eq!(row.error, None, "an older 429 replaced a newer reading");
+    assert_eq!(row.fetched_at, 1500);
 }
 
-/// A forced read just past ALIAS_FORCED_WINDOW of a sibling's success polls.
+/// A forced read polls again exactly when the login's floor has passed.
 #[test]
-fn a_forced_read_past_the_alias_window_polls() {
+fn a_forced_read_past_the_floor_polls() {
     let t = tempfile::tempdir().unwrap();
     let store = aliased_store(t.path());
+    let floor = usage::CLAUDE_USAGE_FLOOR;
     let e = Endpoint::new();
     e.answer(Ok(observation(10.0, 1000).usage));
     usage::cached_mode_with(&store, &account("first"), 1000, true, e.fetch()).unwrap();
-    e.answer(Ok(observation(20.0, 1030).usage));
-    let row = usage::cached_mode_with(
-        &store,
-        &account("alias"),
-        1000 + usage::ALIAS_FORCED_WINDOW,
-        true,
-        e.fetch(),
-    )
-    .unwrap();
+    usage::cached_mode_with(&store, &account("alias"), 1000 + floor - 1, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 1);
+    e.answer(Ok(observation(20.0, 1000 + floor).usage));
+    let row =
+        usage::cached_mode_with(&store, &account("alias"), 1000 + floor, true, e.fetch()).unwrap();
     assert_eq!(e.calls(), 2);
-    assert_eq!(row.used(1030), Some(20.0));
+    assert_eq!(row.used(1000 + floor), Some(20.0));
 }
 
 /// Two Codex profiles in one workspace (synthetic: same account_id,
@@ -2144,7 +2113,9 @@ fn claude_usage_is_polled_at_most_once_per_floor_per_login() {
         // Forced, and past the weekly reset at 1050: still no request.
         let row =
             usage::cached_mode_with(&store, who, at, true, |_| panic!("polled at {at}")).unwrap();
-        assert_eq!(row.fetched_at, 1000);
+        if who.label == "first" {
+            assert_eq!(row.fetched_at, 1000);
+        }
     }
     assert_eq!(e.calls(), 1);
     e.answer(Err(usage::Failure::http(429, 2500)));

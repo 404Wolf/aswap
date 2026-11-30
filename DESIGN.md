@@ -313,6 +313,13 @@ is the workspace, which several members share, so Codex aliases share only an
 unforced fresh reading. A Claude alias in its own 429 backoff still adopts a
 sibling's newer success, without a request.
 
+Claude cadence: a login (all its profiles in one store) is asked at most once
+per CLAUDE_USAGE_FLOOR (300 s; TTL is 180 s), forced reads and passed resets
+included, and never during its usage 429's Retry-After. The per-login usage
+lock (an flock keyed by login identity in the store root) serializes
+fetches across processes of one store; separate stores, and separate OS
+users, do not share it.
+
 Selection under a forced switch: known accounts under the threshold first; then,
 only if none, an account whose usage check is rate-limited (usage-endpoint 429,
 never auth or token-endpoint errors, never a provider limit mark) whose last
