@@ -341,8 +341,10 @@ fn reauth_keeps_settings_and_retry_after_and_clears_the_refresh_backoff() {
     fs::write(
         t.profile("claude").join("usage-cache.json"),
         serde_json::to_vec(
-            &json!({"error":"http-429","http_status":429,"retry_after":retry,
-            "next_poll_at":retry,"fetched_at":1,"last_attempt":1}),
+            // As aswap records a usage 429: Retry-After in seconds, held
+            // until usage_retry_until.
+            &json!({"error":"http-429","http_status":429,"retry_after":3600,
+            "usage_retry_until":retry,"next_poll_at":retry,"fetched_at":1,"last_attempt":1}),
         )
         .unwrap(),
     )
@@ -357,10 +359,13 @@ fn reauth_keeps_settings_and_retry_after_and_clears_the_refresh_backoff() {
     assert_eq!(value["oauthAccount"]["accountUuid"], "synthetic-account-1");
     let cache = t.read(&t.profile("claude").join("usage-cache.json"));
     assert_eq!(
-        cache["retry_after"], retry,
+        cache["usage_retry_until"], retry,
         "a provider's Retry-After holds"
     );
-    assert!(cache["next_poll_at"].as_u64().unwrap() >= retry);
+    assert!(
+        cache["next_poll_at"].as_u64().unwrap() >= retry,
+        "no read before the Retry-After ends: {cache}"
+    );
     // A token-refresh backoff of the account goes.
     let root = t.root().join("data/aswap");
     let lock = fs::read_dir(&root)

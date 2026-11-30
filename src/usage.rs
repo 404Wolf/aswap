@@ -1578,14 +1578,29 @@ mod reset_read_tests {
         };
         assert!(!reset_read_due(&failed, None, AT));
         assert!(!reset_read_due(&failed, Some(AT), AT));
-        // And a provider's Retry-After holds over everything.
-        for c in [&fresh, &marked] {
-            let throttled = Cached {
-                retry_after: Some(AT + 60),
-                ..c.clone()
-            };
-            assert!(!reset_read_due(&throttled, Some(AT), AT));
+        // And a provider's Retry-After holds over everything: a usage 429
+        // as `updated` records it (Retry-After in seconds, held until
+        // `usage_retry_until`), then aswap's own limit mark on top.
+        let mut failure = Failure::new("http-429");
+        failure.status = Some(429);
+        failure.retry_after = 600;
+        let throttled = updated(fresh.clone(), Err(failure), AT - 5);
+        for c in [
+            throttled.clone(),
+            Cached {
+                error: Some("provider-limit".into()),
+                ..throttled.clone()
+            },
+        ] {
+            assert!(!reset_read_due(&c, Some(AT), AT), "{c:?}");
+            assert!(!reset_read_due(&c, None, AT + 590), "{c:?}");
         }
+        // Once it has passed, aswap's mark is read again.
+        let marked_after = Cached {
+            error: Some("provider-limit".into()),
+            ..throttled
+        };
+        assert!(reset_read_due(&marked_after, None, AT + 600));
     }
 }
 pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cached> {
