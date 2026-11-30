@@ -27,8 +27,9 @@ the keeper's, which were squashed.
   `keep_weekly_machine_id`, `keep_weekly_model`) are now plain fields on
   `Auto`, next to `reset_session_windows`. On `AutoDisk` they keep their
   serde attributes (`default`, and skipped when off or none) and pass
-  through both `From` impls. Without this they would be lost on every
-  save.
+  through both `From` impls. Without this they would have landed in
+  `extra` (kept on disk, never read), so the keeper would always be off
+  (corrected after t57j's review).
 - `src/main.rs`:
   - The `auto` value's help text and the missing-value error keep both
     sides' wording.
@@ -97,3 +98,18 @@ From the final review of 0212912 (two LOW test gaps and two INFO items):
 - `cargo test --locked`: 615 passed, 0 failed (37 suites)
 - `gitleaks git` over f804500..HEAD (53 commits), and the pre-commit hook on every
   commit: no leaks
+
+## After t57j's review of 2c2b8ec (PASS, with fixes)
+
+Each fix landed red first, then green.
+
+| Finding | Red | Fix |
+|---------|-----|-----|
+| 1, 2: a usage Retry-After compared as a time (`reset_read_due`, `login_replaced`) | 97e9104 | bd81d7a (`usage_retry_until`) |
+| 3: a reconciled ending, stamped early, was dropped by `load()` after a lost save | 71e2177 | dac15cf (the snapshot's own pending is always rebuilt) |
+| 4: flaky `a_second_tick_skips_while_another_holds_the_reset_lock` (a forked child shares the lock's open file) | 841e5a6 | e380007 (`ResetLock` and `KeeperLock` unlock explicitly) |
+
+Finding 5 (surviving mutants) is covered by tests in beee9a9. The 13 mutants
+below were re-run, and every one is now killed:
+- M1, M4b, M4c, M5, M6, M6b, M10, M11 and M14 (from the review);
+- the reverts of fixes 1–4.
