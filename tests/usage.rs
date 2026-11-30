@@ -2127,3 +2127,54 @@ fn render(c: &Cached, at: u64) -> String {
         at,
     )
 }
+
+/// A Claude login is asked at most once per CLAUDE_USAGE_FLOOR, by any of
+/// its profiles, forced reads and passed resets included, and never during
+/// its usage Retry-After; a forced read meanwhile is served from cache.
+#[test]
+fn claude_usage_is_polled_at_most_once_per_floor_per_login() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let (first, alias) = (account("first"), account("alias"));
+    let floor = usage::CLAUDE_USAGE_FLOOR;
+    let e = Endpoint::new();
+    e.answer(Ok(weekly(10.0, Some(1050), 1000).usage));
+    usage::cached_with(&store, &first, 1000, e.fetch()).unwrap();
+    for (who, at) in [(&first, 1100), (&alias, 1200), (&first, 1000 + floor - 1)] {
+        // Forced, and past the weekly reset at 1050: still no request.
+        let row =
+            usage::cached_mode_with(&store, who, at, true, |_| panic!("polled at {at}")).unwrap();
+        assert_eq!(row.fetched_at, 1000);
+    }
+    assert_eq!(e.calls(), 1);
+    e.answer(Err(usage::Failure::http(429, 2500)));
+    usage::cached_mode_with(&store, &alias, 1000 + floor, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    // A forced read never cuts a Retry-After short.
+    for who in [&first, &alias] {
+        let row = usage::cached_mode_with(&store, who, 1000 + floor + 1000, true, |_| {
+            panic!("polled during Retry-After")
+        })
+        .unwrap();
+        assert_eq!(row.http_status, Some(429));
+    }
+    // Other providers keep their own cadence.
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::open(t.path().join("store")).unwrap();
+    let codex = Account {
+        provider: Provider::Codex,
+        label: "solo".into(),
+    };
+    {
+        let _guard = store.lock().unwrap();
+        let mut s = store.load().unwrap();
+        s.accounts.push(codex.clone());
+        store.save(&s).unwrap();
+    }
+    let e = Endpoint::new();
+    e.answer(Ok(observation(10.0, 1000).usage))
+        .answer(Ok(observation(20.0, 1010).usage));
+    usage::cached_mode_with(&store, &codex, 1000, true, e.fetch()).unwrap();
+    usage::cached_mode_with(&store, &codex, 1010, true, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+}

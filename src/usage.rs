@@ -979,6 +979,9 @@ fn read_cache(path: &Path, ignore_invalid_json: bool) -> Result<Cached> {
 /// How long an explicit (forced) read waits for another process's fetch of
 /// the same account before returning the cache as it is.
 const FORCED_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// At most one Claude usage request per login (all its profiles, forced
+/// reads included) in this long.
+pub const CLAUDE_USAGE_FLOOR: u64 = 300;
 /// How recent an alias's poll must be for a forced read of the same login
 /// to use its outcome instead of polling again: one `usage --refresh` pass
 /// over every row asks each login once.
