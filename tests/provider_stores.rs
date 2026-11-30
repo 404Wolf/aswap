@@ -504,3 +504,83 @@ fn v021_supervisor_and_writers_share_the_legacy_state() {
         serde_json::from_str::<Value>(AGY).unwrap()
     );
 }
+
+/// The agy keeper opens the agy store `[stores.agy]` configures, as every
+/// other agy command does, with no ASWAP_AGY_* variable or XDG_DATA_HOME
+/// pointing at it, and writes its settings and ledger there only.
+#[test]
+fn the_agy_keeper_uses_the_configured_agy_store() {
+    let t = Sandbox::new();
+    let agy_store = t.path("agy-data/aswap");
+    t.write(
+        "config/aswap/config.toml",
+        &format!(
+            "[stores.agy]\nroot = {:?}\nprivate_root = {:?}\nprogram = {:?}\n",
+            agy_store.display().to_string(),
+            t.path(".local/state/agy-private").display().to_string(),
+            t.path("fake-agy").display().to_string()
+        ),
+    );
+    fs::set_permissions(t.path("agy-data"), fs::Permissions::from_mode(0o700)).unwrap();
+    let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("sh"))
+        .find(|path| path.is_file())
+        .unwrap();
+    // A zero-turn /usage with an unstarted weekly window; anything else
+    // (a prompt above all) fails the test.
+    t.write(
+        "fake-agy",
+        &format!(
+            r#"#!{}
+set -eu
+shift
+case "$*" in
+--version) echo 1.5.13 ;;
+"-p /usage --output-format json")
+    printf '%s' '{{"status":"SUCCESS","conversation_id":"","num_turns":0,"command":{{"name":"usage","data":{{"groups":[{{"buckets":[{{"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}}]}}]}}}}}}'
+    ;;
+*) exit 9 ;;
+esac
+"#,
+            shell.display()
+        ),
+    );
+    fs::set_permissions(t.path("fake-agy"), fs::Permissions::from_mode(0o700)).unwrap();
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let cli = |args: &[&str]| {
+        checked(
+            t.command(Path::new(env!("CARGO_BIN_EXE_aswap")), args)
+                .env("ASWAP_MACHINE_ID", "0123456789abcdef0123456789abcdef")
+                .arg("--json")
+                .output()
+                .unwrap(),
+        )
+    };
+    cli(&["auto", "agy", "keep-weekly-host", host.trim()]);
+    cli(&["auto", "agy", "keep-weekly", "dry-run"]);
+    let run = cli(&["auto", "agy", "keep-weekly-run"]);
+    assert_eq!(run["run"], "checked", "{run}");
+    assert_eq!(run["results"][0]["label"], "work");
+    assert_eq!(run["results"][0]["outcome"], "would-send");
+
+    let separate = t.read("agy-data/aswap/state.json");
+    assert_eq!(separate["auto"]["agy"]["keep_weekly"], "dry-run");
+    assert_eq!(separate["auto"]["agy"]["keep_weekly_host"], host.trim());
+    // Set on the host itself, the designation pins this machine too.
+    let machine = separate["auto"]["agy"]["keep_weekly_machine_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(machine.len(), 32);
+    let ledger = t.read("agy-data/aswap/agy-keeper.json");
+    assert_eq!(ledger["history"][0]["outcome"], "would-send");
+    assert!(t.read("data/aswap/state.json")["auto"]["agy"].is_null());
+    assert!(!t.path("data/aswap/agy-keeper.json").exists());
+
+    let status = cli(&["status", "agy"]);
+    assert_eq!(status["agy_weekly_keeper"]["mode"], "dry-run");
+    assert_eq!(
+        status["agy_weekly_keeper"]["accounts"][0]["last"]["outcome"],
+        "would-send"
+    );
+}

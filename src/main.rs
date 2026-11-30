@@ -100,7 +100,7 @@ enum Action {
         #[arg(value_enum, required = true)]
         action: Option<AutoAction>,
         #[arg(
-            help = "Percentage for threshold; text or off for resume-prompt; headroom or weekly-reset for prefer; off, dry-run or on for reset (Codex only); account label for reserve or unreserve"
+            help = "Percentage for threshold; text or off for resume-prompt; headroom or weekly-reset for prefer; off, dry-run or on for reset (Codex only); account label for reserve or unreserve; off, dry-run or on for keep-weekly, a host name or none for keep-weekly-host, a machine id or none for keep-weekly-machine-id, a Gemini Flash model for keep-weekly-model (agy only)"
         )]
         value: Option<String>,
         #[arg(
@@ -169,6 +169,19 @@ enum AutoAction {
     Reserve,
     /// Make this account available to automatic selection again.
     Unreserve,
+    /// Agy: send one minimal Flash prompt, once a day, to an account with no
+    /// running weekly window (off, dry-run or on; default off).
+    KeepWeekly,
+    /// Agy: the one host whose keeper may send (a host name, or none). Set
+    /// on that host, it also records its /etc/machine-id.
+    KeepWeeklyHost,
+    /// Agy: the designated host's /etc/machine-id (or none), when it is
+    /// given explicitly.
+    KeepWeeklyMachineId,
+    /// Agy: the Gemini Flash model the keeper uses.
+    KeepWeeklyModel,
+    /// Agy: run the keeper's daily check now (the systemd timer runs this).
+    KeepWeeklyRun,
     Once,
     Watch,
 }
@@ -234,6 +247,23 @@ struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// The agy keeper's settings and last results; none without agy accounts.
+    fn keeper(&self) -> Option<Value> {
+        let store = self
+            .rows
+            .iter()
+            .find(|r| r.account.provider == Provider::Agy)?
+            .store;
+        let accounts: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| r.account.provider == Provider::Agy)
+            .map(|r| r.account.clone())
+            .collect();
+        let default = store::Auto::default();
+        let auto = self.auto.get(&Provider::Agy).unwrap_or(&default);
+        Some(aswap::agy_keeper::summary(store, auto, &accounts, self.at))
+    }
     fn json(&self) -> Result<Value> {
         let metadata = self.metadata;
         let coordination = aswap::coordination::settings(metadata)?;
@@ -250,12 +280,17 @@ impl Snapshot<'_> {
             .map(|(p, a)| (p.as_str().to_owned(), a.public_json()))
             .collect();
         let accounts: Vec<_> = self.rows.iter().map(|row| row.json(self.at)).collect();
-        Ok(json!({
+        let mut value = json!({
             "schema_version":1,"accounts":accounts,"auto":auto,
             "codex_usage_resets":usage_resets,"switch_interval_seconds":self.switch_interval,
             "credential_mode":if coordination.owner {"refresh-owner"}else if coordination.host.is_some(){"access-only-follower"}else{"refresh-disabled"},
             "last_sync":coordination.last_sync,"sync":aswap::coordination::status(metadata)?
-        }))
+        });
+        // Only with agy accounts, so other stores keep their pinned schema.
+        if let Some(keeper) = self.keeper() {
+            value["agy_weekly_keeper"] = keeper;
+        }
+        Ok(value)
     }
 }
 
@@ -420,6 +455,14 @@ fn terminal_text(snapshot: &Snapshot<'_>, compact: bool) -> Result<String> {
             &aswap::display::switch_interval_lines(snapshot.switch_interval, width, color)
                 .join("\n"),
         );
+    }
+    let keeper = snapshot
+        .keeper()
+        .map(|summary| aswap::agy_keeper::status_lines(&summary, snapshot.at))
+        .unwrap_or_default();
+    if !keeper.is_empty() {
+        text.push_str(if compact { "\n" } else { "\n\n" });
+        text.push_str(&keeper.join("\n"));
     }
     Ok(text)
 }
@@ -683,10 +726,14 @@ fn execute(cli: Cli) -> Result<i32> {
                     | AutoAction::Reset
                     | AutoAction::Reserve
                     | AutoAction::Unreserve
+                    | AutoAction::KeepWeekly
+                    | AutoAction::KeepWeeklyHost
+                    | AutoAction::KeepWeeklyMachineId
+                    | AutoAction::KeepWeeklyModel
             ) != value.is_some()
             {
                 return Err(Error(
-                    "threshold requires a percentage; resume-prompt requires text or off; prefer requires headroom or weekly-reset; reset requires off, dry-run or on; reserve and unreserve require an account label; other actions take no value",
+                    "threshold requires a percentage; resume-prompt requires text or off; prefer requires headroom or weekly-reset; reset requires off, dry-run or on; reserve and unreserve require an account label; keep-weekly requires off, dry-run or on; keep-weekly-host requires a host name or none; keep-weekly-machine-id requires a machine id or none; keep-weekly-model requires a Gemini Flash model; other actions take no value",
                 ));
             }
             match action {
@@ -714,7 +761,21 @@ fn execute(cli: Cli) -> Result<i32> {
                 | AutoAction::Threshold
                 | AutoAction::Prefer
                 | AutoAction::Reset
+                | AutoAction::KeepWeekly
+                | AutoAction::KeepWeeklyHost
+                | AutoAction::KeepWeeklyMachineId
+                | AutoAction::KeepWeeklyModel
                 | AutoAction::ResumePrompt => {
+                    if matches!(
+                        action,
+                        AutoAction::KeepWeekly
+                            | AutoAction::KeepWeeklyHost
+                            | AutoAction::KeepWeeklyMachineId
+                            | AutoAction::KeepWeeklyModel
+                    ) && provider != Provider::Agy
+                    {
+                        return Err(Error("keep-weekly is only for agy accounts"));
+                    }
                     let _lock = store.lock()?;
                     let mut state = store.load()?;
                     let settings = state.auto.entry(provider).or_default();
@@ -741,6 +802,51 @@ fn execute(cli: Cli) -> Result<i32> {
                                 .map_err(|_| Error("reset must be off, dry-run or on"))?;
                             aswap::reset::set_mode(&store, provider, settings, mode)?;
                         }
+                        AutoAction::KeepWeekly => {
+                            let mode =
+                                store::KeepWeekly::from_str(value.as_deref().unwrap(), false)
+                                    .map_err(|_| Error("keep-weekly must be off, dry-run or on"))?;
+                            aswap::agy_keeper::set_mode(&store, provider, settings, mode)?;
+                        }
+                        AutoAction::KeepWeeklyHost => {
+                            let host = value.unwrap();
+                            if host.is_empty()
+                                || host.len() > 253
+                                || !host
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                            {
+                                return Err(Error("keep-weekly-host must be a host name or none"));
+                            }
+                            // Named on the host itself, the designation also
+                            // pins this machine, so another one with the same
+                            // name never sends.
+                            let here = aswap::agy_keeper::Machine::here();
+                            settings.keep_weekly_machine_id = (host == here.hostname
+                                && !here.machine_id.is_empty())
+                            .then_some(here.machine_id);
+                            settings.keep_weekly_host = (host != "none").then_some(host);
+                        }
+                        AutoAction::KeepWeeklyMachineId => {
+                            let id = value.unwrap();
+                            if id != "none" && !aswap::agy_keeper::valid_machine_id(&id) {
+                                return Err(Error(
+                                    "keep-weekly-machine-id must be a 32-digit /etc/machine-id or none",
+                                ));
+                            }
+                            settings.keep_weekly_machine_id =
+                                (id != "none").then(|| id.to_ascii_lowercase());
+                        }
+                        AutoAction::KeepWeeklyModel => {
+                            let model = value.unwrap();
+                            if !aswap::agy_keeper::valid_model(&model) {
+                                return Err(Error(
+                                    "keep-weekly-model must be a Gemini Flash model, such as gemini-3.8-flash-low",
+                                ));
+                            }
+                            settings.keep_weekly_model =
+                                (model != aswap::agy_keeper::MODEL).then_some(model);
+                        }
                         AutoAction::ResumePrompt => {
                             let prompt = value.unwrap();
                             if prompt.is_empty() || prompt.len() > 16384 || prompt.contains('\0') {
@@ -753,8 +859,17 @@ fn execute(cli: Cli) -> Result<i32> {
                         _ => unreachable!(),
                     }
                     let v = json!({"provider":provider,"auto":settings.public_json()});
+                    let keeper = if provider == Provider::Agy && !settings.keep_weekly.is_off() {
+                        format!(
+                            " · keep-weekly {} on host {}",
+                            settings.keep_weekly.as_str(),
+                            settings.keep_weekly_host.as_deref().unwrap_or("none")
+                        )
+                    } else {
+                        String::new()
+                    };
                     let pretty = format!(
-                        "{provider}  {}",
+                        "{provider}  {}{keeper}",
                         aswap::display::policy_text(&aswap::display::Policy {
                             provider: provider.as_str(),
                             enabled: settings.enabled,
@@ -765,6 +880,14 @@ fn execute(cli: Cli) -> Result<i32> {
                     );
                     store.save(&state)?;
                     output(&v, cli.json, pretty)?;
+                }
+                AutoAction::KeepWeeklyRun => {
+                    if provider != Provider::Agy {
+                        return Err(Error("keep-weekly is only for agy accounts"));
+                    }
+                    let run = aswap::agy_keeper::tick(&store)?;
+                    let v = serde_json::to_value(&run).safe("cannot encode keeper run")?;
+                    output(&v, cli.json, run.text())?;
                 }
                 AutoAction::Once | AutoAction::Watch => {
                     if matches!(action, AutoAction::Watch) {

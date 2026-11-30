@@ -30,6 +30,19 @@ pub struct Auto {
     /// Opt-in redemption of Codex usage-limit reset credits; see `crate::reset`.
     #[serde(default)]
     pub auto_reset: AutoReset,
+    /// Agy only: the opt-in weekly-window keeper; see `crate::agy_keeper`.
+    #[serde(default, skip_serializing_if = "KeepWeekly::is_off")]
+    pub keep_weekly: KeepWeekly,
+    /// The one host whose keeper may send; none means no host may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_weekly_host: Option<String>,
+    /// That host's /etc/machine-id, so a second machine with the same host
+    /// name never sends; none means no machine may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_weekly_machine_id: Option<String>,
+    /// The Flash model the keeper asks; none means `agy_keeper::MODEL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_weekly_model: Option<String>,
     /// Settings a newer aswap wrote, kept as they are so this one doesn't
     /// drop them when it saves (docs/COMPATIBILITY.md: data directory).
     #[serde(flatten)]
@@ -54,6 +67,30 @@ impl AutoReset {
             Self::DryRun => "dry-run",
             Self::On => "on",
         }
+    }
+}
+/// Whether the agy keeper may start an idle account's weekly window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeepWeekly {
+    /// Never send.
+    #[default]
+    Off,
+    /// Check and log what would be sent, without sending.
+    DryRun,
+    /// Send one minimal Flash prompt to an account with no weekly window.
+    On,
+}
+impl KeepWeekly {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DryRun => "dry-run",
+            Self::On => "on",
+        }
+    }
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
     }
 }
 /// How auto selection ranks eligible accounts.
@@ -82,6 +119,10 @@ impl Default for Auto {
             prefer: Prefer::WeeklyReset,
             reserved: Vec::new(),
             auto_reset: AutoReset::Off,
+            keep_weekly: KeepWeekly::Off,
+            keep_weekly_host: None,
+            keep_weekly_machine_id: None,
+            keep_weekly_model: None,
             extra: Default::default(),
         }
     }
