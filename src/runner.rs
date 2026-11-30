@@ -621,7 +621,10 @@ pub fn run(
             }
             quiet.apply(terminal, tracker.as_ref());
         }
-        hiccups.note("saving the provider's view", view.sync(store, &account));
+        hiccups.note(
+            "saving the provider's view",
+            view.sync_last(store, &account),
+        );
         if !auto {
             return Ok(status.code().unwrap_or(1));
         }

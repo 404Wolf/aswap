@@ -366,7 +366,8 @@ mod hand_out_tests {
             provider: crate::provider::Provider::Claude,
             label: "one".into(),
         };
-        let old = json!({"claudeAiOauth":{"accessToken":"synthetic-old","refreshToken":"synthetic-old-sentinel"}});
+        // A launch copy, as View::prepare writes it.
+        let old = json!({"claudeAiOauth":{"accessToken":"synthetic-old","refreshToken":crate::refresh::OWNER_MANAGED}});
         let view = |name: &str, lock: bool| {
             let path = store.root.join("runtimes/claude/one").join(name);
             store::json_write(&path.join(".credentials.json"), &old).unwrap();
