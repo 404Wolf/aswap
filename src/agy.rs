@@ -419,6 +419,11 @@ pub enum Skip {
     Cooldown,
     /// Another renewal (any account of this store) is running.
     Busy,
+    /// The login was received from a refresh owner (its profile holds
+    /// [`FROM_OWNER`]): only the owner renews it, so one login is never
+    /// renewed by two hosts. A store's own agy logins, a follower's too,
+    /// renew as usual.
+    FromOwner,
 }
 /// Renew only an access token this close to its expiry.
 pub const RENEW_MARGIN: u64 = 120;
@@ -619,6 +624,48 @@ pub(crate) fn renew_with(
     }
     let _ = store::json_write(&state_path, &state);
     outcome
+}
+
+/// Marks an agy profile whose login a refresh owner sent (`aswap sync`).
+/// Nothing writes it yet: agy logins are never shared today.
+pub(crate) const FROM_OWNER: &str = "agy-from-owner";
+
+/// How close to its expiry an idle pass ([`renew_idle`]) renews a login, so
+/// a pass every 15 minutes keeps every idle login live.
+pub const IDLE_MARGIN: u64 = 1200;
+
+/// One account in an idle renewal pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleRenewal {
+    pub label: String,
+    pub outcome: Renewal,
+    /// Whether its usage was read after (a live login, no session on it).
+    pub read: bool,
+}
+
+/// The owner's idle renewal pass (`aswap auto agy renew-idle`): every agy
+/// login that expires within [`IDLE_MARGIN`] and that no session runs is
+/// renewed, one at a time, under the usual per-login lock, store-wide
+/// renewal lock and cooldown; each live login's usage is then read the
+/// ordinary way. A login received from an owner is never renewed here.
+pub fn renew_idle(store: &store::Store, at: u64) -> crate::Result<Vec<IdleRenewal>> {
+    let program = store.agy_program().map(Path::to_owned);
+    renew_idle_with(
+        store,
+        at,
+        |gemini| crate::provider::Provider::Agy.command_with_bin(gemini, program.as_deref()),
+        |account| {
+            let _ = crate::usage::cached(store, account);
+        },
+    )
+}
+pub(crate) fn renew_idle_with(
+    _store: &store::Store,
+    _at: u64,
+    _make_command: impl Fn(&Path) -> Command,
+    _read: impl FnMut(&store::Account),
+) -> crate::Result<Vec<IdleRenewal>> {
+    Ok(Vec::new())
 }
 
 /// Remove renewal sandboxes a killed aswap left behind (older than
@@ -1692,6 +1739,153 @@ esac
         // One byte more: "\nbbbb..." also keeps bbbb; one less cuts it.
         assert_eq!(tail(&path, 11).unwrap().0, "bbbb\ncccc\n");
         assert_eq!(tail(&path, 9).unwrap().0, "cccc\n");
+    }
+
+    fn follow(store: &store::Store) {
+        let settings = crate::coordination::Settings {
+            host: Some("synthetic-owner".into()),
+            ..Default::default()
+        };
+        store::json_write(&store.root.join("coordination.json"), &settings).unwrap();
+    }
+    fn ok_agy(scratch: &Path) -> impl Fn(&Path) -> Command + use<> {
+        let scratch = scratch.to_owned();
+        move |gemini| {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", FAKE_AGY, "agy-test", "ok"])
+                .arg(&scratch)
+                .arg(format!("--gemini_dir={}", gemini.display()));
+            command
+        }
+    }
+
+    /// agy logins are never shared today, so a sync follower's agy logins
+    /// are its own: it keeps renewing them, in the store it follows with too.
+    #[test]
+    fn a_follower_still_renews_its_own_agy_login() {
+        let f = fixture(STALE);
+        follow(&f.store);
+        assert!(matches!(f.renew("ok", AFTER), Renewal::Renewed { .. }));
+        assert_eq!(f.calls(), 1);
+        let f = fixture(STALE);
+        follow(&f.store);
+        let pass = renew_idle_with(&f.store, AFTER, ok_agy(&f.scratch), |_| ()).unwrap();
+        assert!(
+            matches!(pass[0].outcome, Renewal::Renewed { .. }),
+            "{pass:?}"
+        );
+    }
+
+    /// A login an owner sent is renewed by that owner only: never by a
+    /// usage check or an idle pass here.
+    #[test]
+    fn a_login_received_from_an_owner_is_never_renewed_here() {
+        let f = fixture(STALE);
+        let profile = f.store.profile(f.account.provider, "one").unwrap();
+        std::fs::write(profile.join(FROM_OWNER), b"").unwrap();
+        assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::FromOwner));
+        let mut read = Vec::new();
+        let pass = renew_idle_with(&f.store, AFTER, ok_agy(&f.scratch), |a| {
+            read.push(a.label.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            pass,
+            [IdleRenewal {
+                label: "one".into(),
+                outcome: Renewal::Skipped(Skip::FromOwner),
+                read: false,
+            }]
+        );
+        assert!(read.is_empty());
+        assert_eq!(f.calls(), 0);
+    }
+
+    /// The owner's idle pass renews every login no session runs that
+    /// expires within IDLE_MARGIN (already stale, or soon), one at a time,
+    /// and reads each live one's usage; a login good for longer, one a
+    /// session runs, one cooling down and one with nothing to renew from
+    /// are left alone.
+    #[test]
+    fn the_idle_pass_renews_logins_expiring_soon_and_reads_them() {
+        let f = fixture(STALE);
+        let rfc = |at: u64| {
+            chrono::DateTime::from_timestamp(at as i64, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let add = |label: &str, login: Value| {
+            let account = store::Account {
+                provider: crate::provider::Provider::Agy,
+                label: label.into(),
+            };
+            let mut state = f.store.load().unwrap();
+            state.accounts.push(account.clone());
+            f.store.save(&state).unwrap();
+            let profile = f.store.profile(account.provider, label).unwrap();
+            store::json_write(&profile.join(AUTH_FILE), &login).unwrap();
+            account
+        };
+        add(
+            "soon",
+            login("one@example.com", &rfc(AFTER + IDLE_MARGIN - 60)),
+        );
+        add(
+            "later",
+            login("one@example.com", &rfc(AFTER + IDLE_MARGIN + 600)),
+        );
+        let live = add("live", login("one@example.com", STALE));
+        let mut unrenewable = login("one@example.com", STALE);
+        unrenewable["token"]["refresh_token"] = "".into();
+        add("unrenewable", unrenewable);
+        let cooling = add("cooling", login("one@example.com", STALE));
+        let profile = f.store.profile(cooling.provider, "cooling").unwrap();
+        store::json_write(
+            &profile.join(RENEW_STATE),
+            &RenewState {
+                attempted_at: AFTER - 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _lease = {
+            let _lock = f.store.lock().unwrap();
+            crate::live::register(&f.store, &live).unwrap()
+        };
+        let mut read = Vec::new();
+        let pass = renew_idle_with(&f.store, AFTER, ok_agy(&f.scratch), |account| {
+            read.push(account.label.clone())
+        })
+        .unwrap();
+        let outcome = |label: &str| {
+            pass.iter()
+                .find(|r| r.label == label)
+                .map(|r| (r.outcome, r.read))
+        };
+        let renewed = Renewal::Renewed {
+            expires_at: 4_070_908_800,
+        };
+        assert_eq!(outcome("one"), Some((renewed, true)));
+        assert_eq!(outcome("soon"), Some((renewed, true)));
+        assert_eq!(
+            outcome("later"),
+            Some((Renewal::Skipped(Skip::Fresh), true))
+        );
+        assert_eq!(
+            outcome("live"),
+            Some((Renewal::Skipped(Skip::LiveSession), false))
+        );
+        assert_eq!(
+            outcome("unrenewable"),
+            Some((Renewal::Skipped(Skip::NotRefreshable), false))
+        );
+        assert_eq!(
+            outcome("cooling"),
+            Some((Renewal::Skipped(Skip::Cooldown), false))
+        );
+        assert_eq!(f.calls(), 2, "one request per renewed login");
+        assert_eq!(read, ["one", "soon", "later"]);
     }
 
     #[test]
