@@ -1365,3 +1365,133 @@ fn an_account_denied_ordinary_usage_is_never_a_recovery_candidate() {
     denied.ordinary_usage = aswap::usage::OrdinaryUsage::Denied;
     assert_eq!(denied.used(at), Some(100.0));
 }
+
+/// Two profiles of one login (and one other login) in a store, with a
+/// counting fake standing in for the usage endpoint.
+fn aliased_store(t: &std::path::Path) -> Store {
+    let store = Store::open(t.join("store")).unwrap();
+    let _guard = store.lock().unwrap();
+    let mut s = store.load().unwrap();
+    for (label, login) in [
+        ("first", "synthetic-same"),
+        ("alias", "synthetic-same"),
+        ("other", "synthetic-other"),
+    ] {
+        s.accounts.push(account(label));
+        let profile = store.profile(Provider::Claude, label).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join(Provider::Claude.auth_file()), b"{}").unwrap();
+        std::fs::write(
+            profile.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"accountUuid":"{login}"}}}}"#),
+        )
+        .unwrap();
+    }
+    store.save(&s).unwrap();
+    store
+}
+
+#[test]
+fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let calls = std::cell::Cell::new(0);
+    let limited = |_: &std::path::Path| {
+        calls.set(calls.get() + 1);
+        Err(usage::Failure::http(429, 300))
+    };
+    let first = usage::cached_with(&store, &account("first"), 1000, limited).unwrap();
+    assert_eq!(first.next_poll_at, 1300);
+    // The alias honours the login's Retry-After: no second request, and its
+    // own row says why, with the same retry time.
+    let alias = usage::cached_with(&store, &account("alias"), 1010, limited).unwrap();
+    assert_eq!(calls.get(), 1, "the alias polled a rate-limited login again");
+    assert_eq!(alias.http_status, Some(429));
+    assert_eq!(alias.retry_after, Some(300));
+    assert_eq!(alias.next_poll_at, 1300);
+    assert_eq!(alias.diagnostic().unwrap()["class"], "rate-limited");
+    // Stored per profile: a later read of the alias keeps waiting.
+    usage::cached_with(&store, &account("alias"), 1200, limited).unwrap();
+    assert_eq!(calls.get(), 1);
+    // Another login is not held back by it.
+    usage::cached_with(&store, &account("other"), 1010, |_| {
+        calls.set(calls.get() + 1);
+        Ok(observation(10.0, 1010).usage)
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 2);
+    // Once Retry-After has passed, the login is polled once more.
+    let ok = |_: &std::path::Path| {
+        calls.set(calls.get() + 1);
+        Ok(observation(20.0, 1300).usage)
+    };
+    usage::cached_with(&store, &account("alias"), 1300, ok).unwrap();
+    assert_eq!(calls.get(), 3);
+    let first = usage::cached_with(&store, &account("first"), 1305, ok).unwrap();
+    assert_eq!(calls.get(), 3, "the first profile adopts its alias's reading");
+    assert_eq!(first.used(1305), Some(20.0));
+    assert_eq!(first.error, None);
+}
+
+#[test]
+fn forced_reads_of_aliases_poll_one_login_once() {
+    let t = tempfile::tempdir().unwrap();
+    let store = aliased_store(t.path());
+    let calls = std::cell::Cell::new(0);
+    let count = |result: std::result::Result<Usage, usage::Failure>| {
+        let calls = &calls;
+        move |_: &std::path::Path| {
+            calls.set(calls.get() + 1);
+            result
+        }
+    };
+    // `usage --refresh` forces every row in turn.
+    usage::cached_mode_with(
+        &store,
+        &account("first"),
+        1000,
+        true,
+        count(Ok(observation(30.0, 1000).usage)),
+    )
+    .unwrap();
+    let alias = usage::cached_mode_with(
+        &store,
+        &account("alias"),
+        1002,
+        true,
+        count(Ok(observation(99.0, 1002).usage)),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1, "a forced alias read polled the login again");
+    assert_eq!(alias.used(1002), Some(30.0));
+    // A forced pass that meets a 429 shares it too.
+    usage::cached_mode_with(
+        &store,
+        &account("first"),
+        2000,
+        true,
+        count(Err(usage::Failure::http(429, 120))),
+    )
+    .unwrap();
+    let alias = usage::cached_mode_with(
+        &store,
+        &account("alias"),
+        2003,
+        true,
+        count(Ok(observation(99.0, 2003).usage)),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 2);
+    assert_eq!(alias.http_status, Some(429));
+    assert_eq!(alias.next_poll_at, 2120);
+    // A forced read later than the short window asks again, as before.
+    usage::cached_mode_with(
+        &store,
+        &account("alias"),
+        2000 + usage::ALIAS_FORCED_WINDOW + 1,
+        true,
+        count(Ok(observation(40.0, 2100).usage)),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 3);
+}
