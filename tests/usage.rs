@@ -2173,3 +2173,68 @@ fn a_confirming_read_waits_out_the_logins_retry_after() {
     });
     assert!(reading.is_some());
 }
+
+/// A synthetic Claude login file with the given tokens.
+fn claude_login(store: &Store, label: &str, access: &str) {
+    let path = store
+        .profile(Provider::Claude, label)
+        .unwrap()
+        .join(Provider::Claude.auth_file());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    aswap::store::json_write(
+        &path,
+        &serde_json::json!({"claudeAiOauth":{"accessToken":access,
+            "refreshToken":"synthetic-r","expiresAt":99_999_999_000u64}}),
+    )
+    .unwrap();
+}
+
+/// A profile's own 401 stays until its credential changes: a later usage
+/// 429 adds its Retry-After but never replaces the 401, and a changed
+/// login (by any path) clears it, the login's Retry-After still honoured.
+#[test]
+fn a_401_is_sticky_until_the_credential_changes() {
+    let (_t, store, a) = store_with_one();
+    claude_login(&store, "one", "synthetic-a1");
+    let e = Endpoint::new();
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_with(&store, &a, 1000, e.fetch()).unwrap();
+    e.answer(Err(usage::Failure::http(429, 600)));
+    let row = usage::cached_with(&store, &a, 2000, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 2);
+    assert_eq!(row.error.as_deref(), Some("http-401"), "a 429 hid the 401");
+    assert_eq!(row.http_status, Some(401));
+    assert!(row.next_poll_at >= 2600);
+    // The same credential: the 401 stays.
+    {
+        let _lock = store.lock().unwrap();
+        usage::credentials_changed(&store, &a).unwrap();
+    }
+    let row = usage::cached_with(&store, &a, 2100, |_| panic!("Retry-After")).unwrap();
+    assert_eq!(row.http_status, Some(401));
+    // A re-login (new access token, written by any path): no longer 401;
+    // the login's Retry-After still holds, then it is asked again.
+    claude_login(&store, "one", "synthetic-a2");
+    let row = usage::cached_with(&store, &a, 2200, |_| panic!("Retry-After")).unwrap();
+    assert_ne!(row.http_status, Some(401), "a changed login kept its 401");
+    assert_ne!(row.error.as_deref(), Some("http-401"));
+    e.answer(Ok(observation(10.0, 2600).usage));
+    let row = usage::cached_with(&store, &a, 2600, e.fetch()).unwrap();
+    assert_eq!(e.calls(), 3);
+    assert_eq!(row.used(2600), Some(10.0));
+    // credentials_changed on a changed login clears a 401 at once.
+    e.answer(Err(usage::Failure::http(401, 0)));
+    usage::cached_mode_with(&store, &a, 5000, true, e.fetch()).unwrap();
+    claude_login(&store, "one", "synthetic-a3");
+    {
+        let _lock = store.lock().unwrap();
+        usage::credentials_changed(&store, &a).unwrap();
+    }
+    let path = store
+        .profile(Provider::Claude, "one")
+        .unwrap()
+        .join("usage-cache.json");
+    let stored: Cached = aswap::store::json_read(&path).unwrap();
+    assert_eq!(stored.error, None);
+    assert!(stored.next_poll_at <= aswap::now());
+}
