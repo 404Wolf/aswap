@@ -185,6 +185,10 @@ pub struct Pending {
     /// key that already succeeded only answers `alreadyRedeemed`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconcile: bool,
+    /// When the last attempt was sent. A lost reply reconciled later is
+    /// stamped with it: the credit was spent then, not when it was noticed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<u64>,
 }
 
 /// One append-only journal event (`codex-resets.journal`, fsynced per line).
@@ -281,7 +285,10 @@ fn replay(journal: &str) -> (Option<Pending>, Closed) {
                     continue;
                 };
                 match other {
-                    Event::Attempt { n, .. } => pending.attempts = pending.attempts.max(*n),
+                    Event::Attempt { n, at, .. } => {
+                        pending.attempts = pending.attempts.max(*n);
+                        pending.last_attempt_at = pending.last_attempt_at.max(Some(*at));
+                    }
                     Event::Paused { why, .. } => pending.paused = Some(why.clone()),
                     Event::Resumed { .. } => {
                         pending.paused = None;
@@ -760,10 +767,23 @@ pub trait Port {
     }
     /// Waits until the clock is past `second`, so a reading taken next is
     /// stamped later than it.
+    ///
+    /// Bounded by [`WAIT_PAST_CAP`]: a wall clock stepped back during the
+    /// request can't hold the reset lock for long. A reading taken too soon
+    /// then just doesn't count as after the redemption; later ticks re-read.
     fn wait_past(&mut self, second: u64) {
-        while crate::now() <= second {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        wait_until_past(crate::now, second, WAIT_PAST_CAP);
+    }
+}
+
+/// The longest [`Port::wait_past`] waits for the wall clock.
+const WAIT_PAST_CAP: Duration = Duration::from_secs(3);
+
+/// Polls `now` until it is past `second`, or `cap` (monotonic) has passed.
+fn wait_until_past(mut now: impl FnMut() -> u64, second: u64, cap: Duration) {
+    let deadline = std::time::Instant::now() + cap;
+    while now() <= second && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1080,6 +1100,7 @@ pub fn step(
         pre: Some(Snapshot::of(&pre)),
         paused: None,
         reconcile: false,
+        last_attempt_at: None,
     });
     // The intent is journaled (fsynced) before anything is sent.
     port.journal(&Event::Intent {
@@ -1135,14 +1156,17 @@ fn resume(
             _ => return repause(port, log, pending, "its usage is unknown", at),
         };
         if fresh.used(at).is_some_and(|used| used < 100.0) {
+            // Stamped when the last attempt was sent, which is when the
+            // credit was spent at the latest; this tick only noticed it.
+            let spent = pending.last_attempt_at.map_or(at, |sent| sent.min(at));
             port.journal(&Event::Outcome {
-                at,
+                at: spent,
                 key: pending.idempotency_key.clone(),
                 outcome: "reconciled".into(),
             })?;
             log.pending = None;
             log.push(Record {
-                at,
+                at: spent,
                 label: pending.label.clone(),
                 outcome: "reconciled".into(),
                 weekly_resets_at: Some(pending.weekly_resets_at),
@@ -1344,6 +1368,7 @@ fn attempt(
         });
     }
     pending.attempts += 1;
+    pending.last_attempt_at = Some(at);
     port.journal(&Event::Attempt {
         at,
         key: pending.idempotency_key.clone(),
@@ -1721,6 +1746,7 @@ pub fn load(store: &Store) -> Result<ResetLog> {
                 // The journal is the authority: a durable Resumed undoes a
                 // pause the snapshot still shows, and vice versa.
                 pending.attempts = pending.attempts.max(open.attempts);
+                pending.last_attempt_at = pending.last_attempt_at.max(open.last_attempt_at);
                 pending.paused = open.paused;
                 pending.reconcile = open.reconcile;
             }
@@ -2541,6 +2567,8 @@ mod tests {
         redeem_secs: u64,
         /// Each wait for the clock to pass a second.
         waited_past: Vec<u64>,
+        /// Each `refresh_since`: the time a reading must be newer than.
+        sinces: Vec<u64>,
     }
     impl Port for Fake {
         /// `before` until a redeem call, then `after` if given.
@@ -2592,6 +2620,10 @@ mod tests {
         }
         fn pause(&mut self, secs: u64) {
             self.pauses.push(secs);
+        }
+        fn refresh_since(&mut self, account: &Account, since: u64) -> Result<Cached> {
+            self.sinces.push(since);
+            self.refresh(account)
         }
         fn reread(&mut self, account: &Account, _since: u64, after: u64) -> Result<Cached> {
             self.rereads.push((account.label.clone(), after));
@@ -2808,6 +2840,7 @@ mod tests {
                 pre: None,
                 paused: None,
                 reconcile: false,
+                last_attempt_at: None,
             }),
             ..Default::default()
         };
@@ -2984,6 +3017,7 @@ mod tests {
             pre: None,
             paused: None,
             reconcile: false,
+            last_attempt_at: None,
         }
     }
     fn resume_with(
@@ -3270,6 +3304,7 @@ mod tests {
             (rebuilt.idempotency_key.as_str(), rebuilt.attempts),
             ("synthetic-key-1", 1)
         );
+        assert_eq!(rebuilt.last_attempt_at, Some(AT));
         // Mode off pauses it (sent once), and the pause survives a reload.
         let mut codex = settings(AutoReset::On);
         set_mode(&store, Provider::Codex, &mut codex, AutoReset::Off).unwrap();
@@ -3649,6 +3684,77 @@ mod tests {
         assert_eq!(outcome_at, Some(AT + 3));
         assert_eq!(log.history.last().unwrap().at, AT + 3);
         assert_eq!(fake.waited_past, [AT + 3]);
+        // The confirming read takes a reading up to 10 s old as it is (a
+        // fresh one is reused, not fetched again); the first read after the
+        // spend needs one newer than the request's return, not the tick.
+        assert_eq!(fake.sinces, [AT - PRE_SPEND_MAX_AGE, AT + 3]);
+    }
+
+    #[test]
+    fn the_wait_past_a_redemption_is_capped() {
+        // The clock passes the second: the wait ends there.
+        let mut ticks = [AT, AT, AT + 1].into_iter();
+        let start = std::time::Instant::now();
+        wait_until_past(|| ticks.next().unwrap(), AT, Duration::from_secs(60));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // A wall clock stepped back never passes it: the cap ends the wait.
+        let start = std::time::Instant::now();
+        wait_until_past(|| AT - 3600, AT, Duration::from_millis(200));
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn a_lost_reply_is_stamped_when_its_last_attempt_was_sent() {
+        // The request goes out at AT and its reply is lost: the pending
+        // redemption keeps when it was sent.
+        let mut fake = Fake {
+            before: Some(cache(100.0, Some(6), vec![credit("c6", None)])),
+            ..Default::default()
+        };
+        let mut log = ResetLog::default();
+        run(&mut fake, AutoReset::On, &mut log, AT);
+        assert_eq!(fake.redeemed.len(), 1);
+        assert_eq!(log.pending.as_ref().unwrap().last_attempt_at, Some(AT));
+        // `reset retry` ten minutes later finds quota back: reconciled, stamped
+        // when that attempt was sent, not when this tick noticed it.
+        let later = AT + 600;
+        for (sent, stamp) in [(Some(AT), AT), (None, later)] {
+            let mut reconciling = pending(1, AT);
+            reconciling.reconcile = true;
+            reconciling.last_attempt_at = sent;
+            let mut log = ResetLog {
+                pending: Some(reconciling),
+                ..Default::default()
+            };
+            let mut fake = Fake {
+                before: Some(cache(0.0, Some(6), vec![])),
+                clock: Some(later),
+                ..Default::default()
+            };
+            let settled = step(
+                &mut fake,
+                Provider::Codex,
+                &settings(AutoReset::On),
+                exhausted_at(later),
+                &mut log,
+                false,
+                later,
+            )
+            .unwrap();
+            assert!(
+                matches!(&settled, Step::Reset { outcome, .. } if outcome == "reconciled"),
+                "{settled:?}"
+            );
+            assert!(fake.redeemed.is_empty());
+            assert!(
+                matches!(fake.journal.as_slice(), [Event::Outcome { at, .. }] if *at == stamp),
+                "{sent:?}: {:?}",
+                fake.journal
+            );
+            assert_eq!(log.history.last().unwrap().at, stamp, "{sent:?}");
+        }
     }
 
     #[test]

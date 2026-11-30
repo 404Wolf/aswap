@@ -23,6 +23,7 @@
   - Builds before the journal never redeem: `state.json` keeps the real mode in `auto_reset_mode`, and `auto_reset` (all an older build reads) says `dry-run` instead of `on`. An older build's `reset off` still wins.
   - A reset that doesn't bring the account's quota back is never followed by another: no other redemption while its account is re-read, the account is skipped until its weekly window ends, and two such resets in a row halt resets until `reset off`. All of it is rebuilt from the journal.
   - The reset step reads usage the ordinary way (cache, failure backoff, Retry-After); only a reading from before a redemption, an account aswap marked limited, or (in the re-reads right after a redemption) a reading older than the pause before it is read again early. The read that confirms a spend is always fresh (at most seconds old), and a redemption is timed from when its request returned, so a reading taken before it never counts as taken after it.
+  - The wait for the clock to pass a redemption's second is capped at 3 seconds, so a wall clock stepped back during the request can't hold the reset lock. A lost reply reconciled by `reset retry` is stamped when its last attempt was sent, not when it was noticed.
   - End-to-end tests against a fake app-server; no real reset is ever used.
 
 ## 0.2.2-preview.agy.10 (2026-11-23)

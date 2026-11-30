@@ -725,25 +725,29 @@ fn age_readings(fixture: &Fixture, secs: u64) {
 
 /// The read that confirms a spend is fresh: a cached reading a minute old,
 /// still not due for an ordinary poll, is read again right before the
-/// credit is spent.
+/// credit is spent; one taken seconds ago is used as it is.
 #[test]
 fn the_read_right_before_a_spend_is_fresh() {
-    let fixture = Fixture::new();
-    fixture.run("setup_child", "0");
-    fixture.run("usage_child", "0");
-    age_readings(&fixture, 60);
-    let warm = fixture.lines("reads.jsonl").len();
-    let step = fixture.run_err("tick_child");
-    assert_eq!(fixture.lines("spends.jsonl").len(), 1, "{step}");
-    let spent = fixture.lines("spends.jsonl")[0]["label"].clone();
-    let before_spend: Vec<_> = fixture.lines("reads.jsonl")[warm..]
-        .iter()
-        .filter(|r| r["state"] == "exhausted")
-        .cloned()
-        .collect();
-    assert_eq!(
-        before_spend,
-        [json!({"label": spent, "state": "exhausted"})],
-        "{step}"
-    );
+    for (age, reads) in [(60, 1), (0, 0)] {
+        let fixture = Fixture::new();
+        fixture.run("setup_child", "0");
+        fixture.run("usage_child", "0");
+        if age > 0 {
+            age_readings(&fixture, age);
+        }
+        let warm = fixture.lines("reads.jsonl").len();
+        let step = fixture.run_err("tick_child");
+        assert_eq!(fixture.lines("spends.jsonl").len(), 1, "{step}");
+        let spent = fixture.lines("spends.jsonl")[0]["label"].clone();
+        let before_spend: Vec<_> = fixture.lines("reads.jsonl")[warm..]
+            .iter()
+            .filter(|r| r["state"] == "exhausted")
+            .cloned()
+            .collect();
+        assert_eq!(
+            before_spend,
+            vec![json!({"label": spent, "state": "exhausted"}); reads],
+            "age {age}: {step}"
+        );
+    }
 }
