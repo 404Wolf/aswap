@@ -608,6 +608,20 @@ pub(crate) fn install_login(
     discard_pending(store, account);
     Ok(())
 }
+/// Drops the account's token-refresh failure backoff (a new login starts
+/// clean). Keyed by the profile's identity as it is now.
+pub(crate) fn forget_backoff(store: &Store, account: &Account) {
+    let Ok(profile) = store.profile(account.provider, &account.label) else {
+        return;
+    };
+    let identity = crate::identity::read(account.provider, &profile).unwrap_or_default();
+    let key = identity.lock_key().unwrap_or_else(|| account.label.clone());
+    let _ = std::fs::remove_file(
+        store
+            .root
+            .join(format!("{}-{key}.refresh-backoff.json", account.provider)),
+    );
+}
 /// Install pending auth under the refresh lock before a rename.
 pub(crate) fn settle_pending(store: &Store, account: &Account) -> crate::Result<()> {
     if store.legacy_compatibility() {

@@ -1389,6 +1389,27 @@ pub fn mark_limited(store: &Store, account: &Account) -> Result<()> {
 
 /// Caller holds the store lock. A newly rotated access token invalidates only
 /// authentication backoff; a provider's Retry-After remains authoritative.
+/// After `aswap reauth`: the account's usage errors and backoff are gone,
+/// so its next read uses the new login. A login of another account drops
+/// the old account's reading too.
+pub(crate) fn login_replaced(store: &Store, account: &Account, same: bool) -> Result<()> {
+    let path = store
+        .profile(account.provider, &account.label)?
+        .join("usage-cache.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    if !same {
+        return std::fs::remove_file(&path).safe("cannot clear the usage reading");
+    }
+    let mut cache = read_cache(&path, true)?;
+    cache.error = None;
+    cache.http_status = None;
+    cache.retry_after = None;
+    cache.failures = 0;
+    cache.next_poll_at = now();
+    store::json_write(&path, &cache)
+}
 pub fn credentials_changed(store: &Store, account: &Account) -> Result<()> {
     let path = store
         .profile(account.provider, &account.label)?

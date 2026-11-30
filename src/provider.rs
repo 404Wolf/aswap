@@ -759,6 +759,170 @@ pub fn restore(
     crate::refresh::install_login(store, &account, &aliases, &backup)?;
     Ok((account, Some(replaced)))
 }
+/// What `aswap reauth` did.
+#[derive(Debug, serde::Serialize)]
+pub struct Reauth {
+    pub account: Account,
+    /// The new login's account, as a short hash.
+    pub identity: String,
+    /// The profile's account before, as a short hash, when it was another.
+    pub previous_identity: Option<String>,
+    /// Where the replaced login was backed up.
+    pub replaced_login_backup: PathBuf,
+}
+/// An account key, shortened for display: never an email or a token.
+fn short(key: &str) -> String {
+    key.chars().take(8).collect()
+}
+/// `aswap reauth <provider> <label> [--allow-different]`: runs the
+/// provider's own login (`claude auth login`, `codex login`) in a fresh
+/// private directory, then installs the new login as that profile's,
+/// keeping its label, settings and history. A login of another account
+/// is refused unless `allow_different`. Running sessions of the account
+/// get the new login as a token refresh would hand it out.
+pub fn reauth(
+    store: &Store,
+    provider: Provider,
+    label: &str,
+    allow_different: bool,
+) -> Result<Reauth> {
+    if provider == Provider::Agy {
+        return Err(Error(
+            "agy signs in inside its own session: run `aswap run agy` on that account and sign in there; a newer login there is saved to the profile",
+        ));
+    }
+    let account = {
+        let _lock = store.lock()?;
+        let state = store.load()?;
+        store.account(&state, provider, Some(label))?
+    };
+    if crate::coordination::follower(store)? {
+        return Err(Error(
+            "this host takes its logins from another; run aswap reauth there",
+        ));
+    }
+    // A fresh private directory for the provider's own login: never the
+    // profile, a view or the live home.
+    let parent = store.root.join("reauth");
+    store::private_dir(&parent)?;
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{provider}-"))
+        .tempdir_in(&parent)
+        .safe("cannot create a private login directory")?;
+    if provider == Provider::Claude {
+        store::json_write(
+            &dir.path().join(".claude.json"),
+            &serde_json::json!({"hasCompletedOnboarding": true}),
+        )?;
+    } else {
+        store::atomic(
+            &dir.path().join("config.toml"),
+            b"cli_auth_credentials_store = \"file\"\n",
+        )?;
+    }
+    let mut command = provider.command(dir.path());
+    command.args(match provider {
+        Provider::Claude => &["auth", "login"][..],
+        _ => &["login"][..],
+    });
+    let status = command.status().safe("cannot start the provider's login")?;
+    if !status.success() {
+        return Err(Error(
+            "the provider's login did not finish; nothing changed",
+        ));
+    }
+    let path = dir.path().join(provider.auth_file());
+    if !path.exists() {
+        return Err(Error(match provider {
+            Provider::Codex => {
+                "codex saved no login file (it may have used the keyring); nothing changed"
+            }
+            _ => "the provider's login saved no login file; nothing changed",
+        }));
+    }
+    let bytes = store::read_private(&path)?;
+    validate_auth(provider, &bytes)?;
+    let login: Value =
+        serde_json::from_slice(&bytes).safe("invalid login JSON; contents redacted")?;
+    if !native_login(provider, &login) {
+        return Err(Error("the new login has no refresh token; nothing changed"));
+    }
+    let config: Value = store::json_read(&dir.path().join(".claude.json"))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let key = crate::identity::account_key(provider, &login, &config).ok_or(Error(
+        "aswap can't tell which account the new login is; nothing changed",
+    ))?;
+    // The refresh lock first, then the store lock (lock order).
+    let _refresh = store.refresh_lock(&account)?;
+    let _lock = store.lock()?;
+    let state = store.load()?;
+    let account = store.account(&state, provider, Some(label))?;
+    let (saved, saved_key) = stored(store, &account)?;
+    let same = saved_key.as_deref() == Some(key.as_str());
+    if !same {
+        eprintln!(
+            "aswap: the new login is account {}; {provider}:{label} was {}",
+            short(&key),
+            saved_key.as_deref().map_or("unknown".into(), short)
+        );
+        if !allow_different {
+            return Err(Error(
+                "the new login is a different account; nothing changed (--allow-different replaces it)",
+            ));
+        }
+    }
+    // Only the same account's aliases share its login.
+    let aliases = if same {
+        let aliases = crate::refresh::aliases(store, &account)?;
+        crate::refresh::require_clear_aliases(store, &aliases)?;
+        aliases
+    } else {
+        Vec::new()
+    };
+    let profile = store.profile(provider, label)?;
+    let own_config = profile.join(".claude.json");
+    let current_config: Option<Value> = store::json_read(&own_config).ok();
+    let replaced = back_up(
+        store,
+        provider,
+        "before-reauth-",
+        &store::read_private(&profile.join(provider.auth_file()))?,
+        current_config.as_ref(),
+        &BackupNote {
+            label: Some(label.to_owned()),
+            profile_credential: credential(provider, &saved),
+            profile_pair: credential_pair(provider, &saved),
+        },
+    )?;
+    let mut next = saved.clone();
+    match provider {
+        // The rest of the profile's file (MCP OAuth of older releases) stays.
+        Provider::Claude => next["claudeAiOauth"] = login["claudeAiOauth"].clone(),
+        _ => next = login,
+    }
+    crate::refresh::forget_backoff(store, &account);
+    if provider == Provider::Claude {
+        // The new login's account fields replace the profile's; its other
+        // settings stay.
+        let mut merged = current_config.unwrap_or_else(|| serde_json::json!({}));
+        if let Some(object) = merged.as_object_mut() {
+            object.retain(|k, _| !crate::shared::account_key(k));
+            if let Some(fresh) = crate::shared::account_config(&config).as_object() {
+                object.extend(fresh.clone());
+            }
+        }
+        store::json_write(&own_config, &merged)?;
+    }
+    crate::refresh::install_login(store, &account, &aliases, &next)?;
+    crate::refresh::forget_backoff(store, &account);
+    crate::usage::login_replaced(store, &account, same)?;
+    Ok(Reauth {
+        account,
+        identity: short(&key),
+        previous_identity: (!same).then(|| saved_key.as_deref().map_or("unknown".into(), short)),
+        replaced_login_backup: replaced,
+    })
+}
 fn require_native_credential_writes(store: &Store) -> Result<()> {
     if store.legacy_compatibility() {
         return Err(Error(
