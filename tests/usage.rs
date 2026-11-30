@@ -1994,3 +1994,136 @@ fn a_rate_limited_row_says_last_known_and_rate_limited() {
         "{rendered}"
     );
 }
+
+/// One Claude profile whose access token expired at 500 (with or without
+/// its refresh token) while its usage check waits out a 429 until 3500.
+fn expired_claude(refresh_token: bool) -> (tempfile::TempDir, Store, Account) {
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::open(t.path().join("store")).unwrap();
+    let a = account("expired");
+    let _guard = store.lock().unwrap();
+    let mut s = store.load().unwrap();
+    s.accounts.push(a.clone());
+    store.save(&s).unwrap();
+    let profile = store.profile(Provider::Claude, "expired").unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let mut oauth = serde_json::json!({"accessToken":"synthetic-a","expiresAt":500_000u64});
+    if refresh_token {
+        oauth["refreshToken"] = "synthetic-r".into();
+    }
+    aswap::store::json_write(
+        &profile.join(Provider::Claude.auth_file()),
+        &serde_json::json!({ "claudeAiOauth": oauth }),
+    )
+    .unwrap();
+    let mut c = rate_limited(0.0, 9000);
+    c.next_poll_at = 3500;
+    aswap::store::json_write(&profile.join("usage-cache.json"), &c).unwrap();
+    drop(_guard);
+    (t, store, a)
+}
+fn renew_to(store: &Store, expires_at: u64) {
+    let path = store
+        .profile(Provider::Claude, "expired")
+        .unwrap()
+        .join(Provider::Claude.auth_file());
+    let mut auth: serde_json::Value = aswap::store::json_read(&path).unwrap();
+    auth["claudeAiOauth"]["expiresAt"] = (expires_at * 1000).into();
+    aswap::store::json_write(&path, &auth).unwrap();
+}
+
+/// A usage 429 backoff must not stop an idle login's renewal: the login is
+/// renewed (one token request, no usage request) and its Retry-After kept.
+#[test]
+fn an_expired_claude_login_renews_while_its_usage_check_waits_out_a_429() {
+    let (_t, store, a) = expired_claude(true);
+    let refreshes = std::cell::Cell::new(0);
+    let row = usage::cached_mode_refreshing(
+        &store,
+        &a,
+        1000,
+        false,
+        |_| {
+            refreshes.set(refreshes.get() + 1);
+            renew_to(&store, 90_000);
+            Ok(true)
+        },
+        |_| panic!("polled usage during its Retry-After"),
+    )
+    .unwrap();
+    assert_eq!(refreshes.get(), 1, "the expired login was not renewed");
+    assert_eq!(usage::local_login(&store, &a, 1000), usage::Login::Valid);
+    assert_eq!(row.http_status, Some(429));
+    assert_eq!(row.next_poll_at, 3500);
+}
+
+/// A login that could not renew is judged by that, over its cached 429:
+/// its row says so, and it is no rate-limited fallback.
+#[test]
+fn a_cached_429_never_hides_an_expired_claude_login() {
+    let at = 1000;
+    let settings = Auto::default();
+    let spent = (account("current"), weekly(100.0, Some(9000), at));
+    // No refresh token: expired.
+    let (_t, store, a) = expired_claude(false);
+    assert_eq!(usage::local_login(&store, &a, at), usage::Login::Expired);
+    let row =
+        usage::cached_mode_refreshing(&store, &a, at, false, |_| Ok(false), |_| panic!("polled"))
+            .unwrap();
+    assert_eq!(row.diagnostic().unwrap()["class"], "claude-login-expired");
+    let entries = [spent.clone(), (a.clone(), row.clone())];
+    assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
+    let text = render(&row, at);
+    assert!(text.contains("Claude login expired"), "{text}");
+    assert!(!text.contains("rate-limited"), "{text}");
+    // A refresh that fails: the failure, not the 429.
+    let (_t, store, a) = expired_claude(true);
+    let row = usage::cached_mode_refreshing(
+        &store,
+        &a,
+        at,
+        false,
+        |_| Err(usage::Failure::new("refresh-http-error")),
+        |_| panic!("polled"),
+    )
+    .unwrap();
+    assert!(!usage::rate_limited_last_known(&row, at).is_some());
+    let entries = [spent.clone(), (a.clone(), row.clone())];
+    assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
+    assert!(!render(&row, at).contains("rate-limited"));
+    // Renewable but not renewed here (no refresh owner): still a fallback
+    // (a run renews it), and its row says it is stale, not rate-limited.
+    let (_t, store, a) = expired_claude(true);
+    assert_eq!(usage::local_login(&store, &a, at), usage::Login::Renewable);
+    let row =
+        usage::cached_mode_refreshing(&store, &a, at, false, |_| Ok(false), |_| panic!("polled"))
+            .unwrap();
+    let entries = [spent, (a.clone(), row.clone())];
+    assert_eq!(
+        usage::choose("current", &entries, &settings, at, true, None).map(|a| a.label.as_str()),
+        Some("expired")
+    );
+    let shown = usage::judged(row, usage::local_login(&store, &a, at), true);
+    let text = render(&shown, at);
+    assert!(
+        text.contains("Claude access token expired; renews"),
+        "{text}"
+    );
+}
+fn render(c: &Cached, at: u64) -> String {
+    aswap::display::render(
+        &[aswap::display::Row {
+            provider: "claude",
+            label: "synthetic",
+            active: false,
+            reserved: false,
+            identity: &aswap::identity::Identity::default(),
+            duplicates: &[],
+            cached: c,
+        }],
+        false,
+        120,
+        false,
+        at,
+    )
+}

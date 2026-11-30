@@ -1106,6 +1106,24 @@ pub fn rate_limited_last_known(c: &Cached, at: u64) -> Option<f64> {
         .map(|w| w.used_percent)
         .reduce(f64::max)
 }
+/// What this profile's own login file says about its access token, from
+/// metadata only (its expiry, whether a refresh token is present).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Login {
+    /// Not expired, or nothing known locally (not Claude, no file).
+    Valid,
+    /// Expired, with a refresh token to renew it from.
+    Renewable,
+    /// Expired with nothing to renew it from.
+    Expired,
+}
+pub fn local_login(_store: &Store, _account: &Account, _at: u64) -> Login {
+    Login::Valid
+}
+/// The row as selection (and, with `display`, status) should judge it.
+pub fn judged(c: Cached, _login: Login, _display: bool) -> Cached {
+    c
+}
 /// A failure only this profile's own sign-in can fix.
 fn auth_failure(c: &Cached) -> bool {
     matches!(c.http_status, Some(401 | 403))
@@ -1250,6 +1268,22 @@ where
     }
     store::json_write(&path, &merged(&snapshot, latest, result, at)).ok()?;
     fresh
+}
+/// `cached_mode_with`, renewing a locally expired Claude login with
+/// `refresh` even while the usage check waits out a backoff (tests give
+/// both the refresh and the fetch).
+pub fn cached_mode_refreshing<F>(
+    store: &Store,
+    account: &Account,
+    at: u64,
+    force: bool,
+    _refresh: impl Fn(bool) -> std::result::Result<bool, Failure>,
+    fetcher: F,
+) -> Result<Cached>
+where
+    F: FnOnce(&Path) -> std::result::Result<Usage, Failure>,
+{
+    cached_mode_with(store, account, at, force, fetcher)
 }
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
