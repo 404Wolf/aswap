@@ -766,6 +766,9 @@ pub fn access_only(provider: Provider, auth: &Value) -> Value {
     auth
 }
 
+/// The refresh token a Claude launch copy carries in place of the real one.
+pub const OWNER_MANAGED: &str = "aswap-owner-managed";
+
 /// Native Claude's 401 recovery first requires a nonempty refresh field, then
 /// reloads a changed access token from disk. A public non-credential sentinel
 /// enables that reload path without distributing a refresh-capable token.
@@ -779,7 +782,7 @@ pub fn launch_auth(provider: Provider, auth: &Value) -> Value {
     let mut auth = access_only(provider, auth);
     if provider == Provider::Claude {
         if let Some(o) = auth.get_mut("claudeAiOauth").and_then(Value::as_object_mut) {
-            o.insert("refreshToken".into(), json!("aswap-owner-managed"));
+            o.insert("refreshToken".into(), json!(OWNER_MANAGED));
             if let Some(expiry) = o.get("expiresAt").and_then(Value::as_u64) {
                 o.insert("expiresAt".into(), json!(expiry.saturating_add(86400000)));
             }

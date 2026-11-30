@@ -656,6 +656,9 @@ pub struct View {
     /// The canonical profile auth this view last copied; a different stamp
     /// means the owner rotated or a follower installed a new token.
     auth_stamp: Option<Stamp>,
+    /// Logins made in this view that weren't saved, already reported (and
+    /// backed up) once, by credential.
+    login_notes: BTreeSet<String>,
     _lifetime: File,
 }
 pub(crate) const VIEW_LIFETIME_LOCK: &str = ".aswap-active";
@@ -821,6 +824,7 @@ impl View {
             managed: BTreeSet::new(),
             stamps: BTreeMap::new(),
             auth_stamp: None,
+            login_notes: BTreeSet::new(),
             _lifetime: lifetime,
         };
         for name in names {
@@ -921,9 +925,75 @@ impl View {
         let _lock = store.lock()?;
         self.select_locked(store, account)
     }
+    /// A provider login made in this view (`claude auth login`, `codex
+    /// login`): saved to the profile when it is provably the same account,
+    /// otherwise backed up and reported once. Returns whether the view must
+    /// keep it for now (it is held for a busy account; the next sync tries
+    /// again). A launch copy is never taken for a login.
+    fn save_native_login(&mut self, store: &Store, account: &Account) -> Result<bool> {
+        if !matches!(self.provider, Provider::Claude | Provider::Codex) {
+            return Ok(false);
+        }
+        let auth_path = self.path.join(account.provider.auth_file());
+        if self.provider == Provider::Codex && !auth_path.exists() {
+            if self.login_notes.insert(String::new()) {
+                eprintln!(
+                    "aswap: this run's Codex login file was removed (a logout, or a login Codex saved outside its file store, such as the keyring). aswap can't save that login; sign in again with: aswap reauth codex {}",
+                    account.label
+                );
+            }
+            return Ok(false);
+        }
+        let Ok(login) = store::json_read::<Value>(&auth_path) else {
+            return Ok(false);
+        };
+        if !provider::native_login(self.provider, &login) {
+            return Ok(false);
+        }
+        let config = if self.provider == Provider::Claude {
+            store::json_read(&self.path.join(".claude.json")).unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        };
+        let note = provider::credential_pair(self.provider, &login).unwrap_or_default();
+        let first = !self.login_notes.contains(&note);
+        let label = &account.label;
+        let provider = self.provider;
+        match provider::adopt_view_login(store, account, &login, &config, first)? {
+            provider::ViewLogin::Installed => {
+                self.login_notes.remove(&note);
+                Ok(false)
+            }
+            provider::ViewLogin::Held(backup) => {
+                if let Some(backup) = backup {
+                    self.login_notes.insert(note);
+                    eprintln!(
+                        "aswap: the {provider} login made in this run is kept in {} until {provider}:{label} is free to save it (at the next sync). If this run ends first, save it with: aswap restore {provider} {label} --from {}",
+                        backup.display(),
+                        backup.display()
+                    );
+                }
+                Ok(true)
+            }
+            provider::ViewLogin::Refused(backup, why) => {
+                if let Some(backup) = backup {
+                    self.login_notes.insert(note);
+                    eprintln!(
+                        "aswap: the {provider} login made in this run was not saved to {provider}:{label}: {why}. It is in {}; to replace that profile's login, use: aswap reauth {provider} {label}",
+                        backup.display()
+                    );
+                }
+                Ok(false)
+            }
+        }
+    }
     pub fn sync(&mut self, store: &Store, account: &Account) -> Result<()> {
         let _lock = store.lock()?;
         let profile = store.profile(account.provider, &account.label)?;
+        // A login made inside the run is saved first (it hands the new login
+        // to every view, this one included, so no view lock is held), or
+        // kept in the view until it can be.
+        let keep_login = self.save_native_login(store, account)?;
         // Read the profile and write the view under the view's lock, so a
         // hand-out cannot land in between and be rolled back to the old token.
         let held = view_lock(&self.path, true)?;
@@ -961,7 +1031,7 @@ impl View {
         // after the read above: that edit merges on the next pass instead.
         // An unreadable agy login is mid-write by agy itself: never write
         // over it; the next tick sees the finished file.
-        let mid_write = self.provider == Provider::Agy && seen.is_none();
+        let mid_write = (self.provider == Provider::Agy && seen.is_none()) || keep_login;
         if !mid_write && seen.as_ref() != Some(&auth) {
             if store::json_read::<Value>(&auth_path).ok() == seen {
                 store::json_write(&auth_path, &auth)?;

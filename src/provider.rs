@@ -435,7 +435,9 @@ fn back_up(
     }
     store::json_write(&backup.path().join(BACKUP_NOTE), note)?;
     let backup = backup.keep();
-    prune_backups(&backups, &backup);
+    if prefix == "before-switch-" || prefix == VIEW_LOGIN_BACKUP {
+        prune_backups(&backups, &backup, prefix);
+    }
     Ok(backup)
 }
 /// A profile's login and config, and its authoritative account key.
@@ -538,18 +540,122 @@ fn preserve_live(
     }
     Ok(())
 }
-/// Keep the newest `LIVE_BACKUPS` backups (and `keep`).
-fn prune_backups(dir: &std::path::Path, keep: &std::path::Path) {
+/// What became of a provider login made inside a run's launch view.
+#[derive(Debug)]
+pub(crate) enum ViewLogin {
+    /// It is the profile's login now.
+    Installed,
+    /// Not installed yet (a token refresh or pending rotation holds the
+    /// account): kept in this backup (when asked to keep it), and tried
+    /// again at the next sync.
+    Held(Option<PathBuf>),
+    /// Never installed: not provably this profile's account, or this host
+    /// takes its logins from another. Kept in this backup (when asked).
+    Refused(Option<PathBuf>, &'static str),
+}
+/// A complete provider login in a launch view, as a native login writes
+/// it: one with a real refresh token. aswap's own launch copy never has
+/// one (Codex's has none, Claude's holds [`crate::refresh::OWNER_MANAGED`]),
+/// so a launch copy is never mistaken for a login.
+pub(crate) fn native_login(provider: Provider, auth: &Value) -> bool {
+    if provider == Provider::Agy {
+        return false;
+    }
+    let (refresh, access) = tokens(provider, auth);
+    access.is_some() && refresh.is_some_and(|r| r != crate::refresh::OWNER_MANAGED)
+}
+/// Saves a login made inside `account`'s launch view (`login`, with the
+/// view's Claude `config`) as that profile's login, when it provably is the
+/// same account. One that isn't installed is backed up when `keep` (once
+/// per login: the caller remembers). Caller holds the store lock and no
+/// launch-view lock (the install hands the new login to every view of the
+/// account).
+pub(crate) fn adopt_view_login(
+    store: &Store,
+    account: &Account,
+    login: &Value,
+    config: &Value,
+    keep: bool,
+) -> Result<ViewLogin> {
+    let provider = account.provider;
+    let bytes = serde_json::to_vec(login).safe("cannot encode the run's login")?;
+    validate_auth(provider, &bytes)?;
+    if !native_login(provider, login) {
+        return Err(Error("not a provider login"));
+    }
+    let (saved, saved_key) = stored(store, account)?;
+    let saved_pair = credential_pair(provider, &saved);
+    // The profile's login, with only the provider's own login replaced:
+    // Claude's MCP OAuth in the view is the store-wide record's.
+    let mut next = saved.clone();
+    match provider {
+        Provider::Claude => next["claudeAiOauth"] = login["claudeAiOauth"].clone(),
+        _ => next = login.clone(),
+    }
+    if credential_pair(provider, &next) == saved_pair {
+        return Ok(ViewLogin::Installed);
+    }
+    let keep = |prefix: &str| -> Result<Option<PathBuf>> {
+        if !keep {
+            return Ok(None);
+        }
+        let cfg = (provider == Provider::Claude).then_some(config);
+        back_up(
+            store,
+            provider,
+            prefix,
+            &serde_json::to_vec(&next).safe("cannot encode the run's login")?,
+            cfg,
+            &BackupNote {
+                label: Some(account.label.clone()),
+                profile_credential: credential(provider, &saved),
+                profile_pair: saved_pair.clone(),
+            },
+        )
+        .map(Some)
+    };
+    if crate::coordination::follower(store)? {
+        return Ok(ViewLogin::Refused(
+            keep(VIEW_LOGIN_BACKUP)?,
+            "this host takes its logins from another; sign in there",
+        ));
+    }
+    let key = crate::identity::account_key(provider, login, config);
+    if saved_key.is_none() || key.is_none() {
+        return Ok(ViewLogin::Refused(
+            keep(VIEW_LOGIN_BACKUP)?,
+            "aswap can't tell which account it is",
+        ));
+    }
+    if key != saved_key {
+        return Ok(ViewLogin::Refused(
+            keep(VIEW_LOGIN_BACKUP)?,
+            "it is a different account",
+        ));
+    }
+    // Under the store lock: only try (lock order).
+    let Some(_refresh) = store.try_refresh_lock(account)? else {
+        return Ok(ViewLogin::Held(keep(VIEW_LOGIN_BACKUP)?));
+    };
+    let aliases = crate::refresh::aliases(store, account)?;
+    if crate::refresh::pending_exists(store, account)
+        || crate::refresh::require_clear_aliases(store, &aliases).is_err()
+    {
+        return Ok(ViewLogin::Held(keep(VIEW_LOGIN_BACKUP)?));
+    }
+    crate::refresh::install_login(store, account, &aliases, &next)?;
+    Ok(ViewLogin::Installed)
+}
+/// Backups of logins made inside a run that weren't (yet) saved.
+const VIEW_LOGIN_BACKUP: &str = "view-login-";
+/// Keep the newest `LIVE_BACKUPS` backups named `prefix` (and `keep`).
+fn prune_backups(dir: &std::path::Path, keep: &std::path::Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut backups: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
         .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("before-switch-")
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     backups.sort();
