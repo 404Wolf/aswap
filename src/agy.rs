@@ -1776,6 +1776,21 @@ esac
             assert_eq!(renewal_retry_at(&f.store, &f.account), next);
             at = next;
         }
+        // However many failures, the wait stops growing at RENEW_BACKOFF_MAX.
+        let profile = f.store.profile(f.account.provider, "one").unwrap();
+        let state: RenewState = store::json_read(&profile.join(RENEW_STATE)).unwrap();
+        let many = RenewState {
+            attempted_at: at,
+            failures: 40,
+            ..state
+        };
+        store::json_write(&profile.join(RENEW_STATE), &many).unwrap();
+        assert_eq!(
+            renewal_retry_at(&f.store, &f.account),
+            at + RENEW_BACKOFF_MAX
+        );
+        const { assert!(RENEW_BACKOFF_MAX <= 4 * 3600) };
+        store::json_write(&profile.join(RENEW_STATE), &state).unwrap();
         assert!(matches!(f.renew("ok", at), Renewal::Renewed { .. }));
         // Fresh again; once stale, the next failure waits one interval.
         std::fs::write(&f.login_path, login("one@example.com", STALE).to_string()).unwrap();

@@ -385,18 +385,35 @@ fn a_monitor_that_dies_mid_request_resends_the_same_key_and_spends_once() {
     let (supervisor, _) = fixture.waiting_supervisor();
     // The first tick sends its request and dies before any reply.
     let log = fixture.dir().join("first-tick.log");
-    let mut tick = fixture
-        .command("tick_child", "1")
-        .stderr(fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(30);
+    let first = || {
+        fixture
+            .command("tick_child", "1")
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap()
+    };
+    let mut tick = first();
+    let end = Instant::now() + Duration::from_secs(90);
+    let mut ticks = 1;
     while fixture.lines("consumes.jsonl").is_empty() {
         assert!(
             Instant::now() < end,
             "the first tick never sent its request\n{}",
             fs::read_to_string(&log).unwrap_or_default()
         );
+        // On a slow machine the waiting supervisor's own usage read can
+        // hold the account's usage lock past the tick's wait: that tick
+        // holds (UsageUnknown) and ends without sending. The monitor ticks
+        // again; so does the test, a few times.
+        if tick.try_wait().unwrap().is_some() {
+            let step = fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                step.contains("UsageUnknown") && ticks < 5,
+                "the first tick ended without sending\n{step}"
+            );
+            tick = first();
+            ticks += 1;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     tick.kill().unwrap();

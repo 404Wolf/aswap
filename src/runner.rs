@@ -2736,20 +2736,26 @@ mod wake_tests {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path().join("store")).unwrap();
         let mut state = store.load().unwrap();
-        for label in ["norefresh", "renewable"] {
+        for label in ["norefresh", "renewable", "valid"] {
             state.accounts.push(Account {
                 provider: Provider::Agy,
                 label: label.into(),
             });
         }
         store.save(&state).unwrap();
-        for (label, refresh) in [("norefresh", ""), ("renewable", "synthetic-r")] {
+        // A login with no refresh token whose access token is still good
+        // isn't expired (yet).
+        for (label, refresh, expiry) in [
+            ("norefresh", "", "2020-01-01T00:00:00Z"),
+            ("renewable", "synthetic-r", "2020-01-01T00:00:00Z"),
+            ("valid", "", "2099-01-01T00:00:00Z"),
+        ] {
             let profile = store.profile(Provider::Agy, label).unwrap();
             store::json_write(
                 &profile.join(Provider::Agy.auth_file()),
                 &serde_json::json!({"auth_method":"consumer","id_token_email":"one@example.com",
                     "token":{"access_token":"synthetic-a","refresh_token":refresh,
-                    "expiry":"2020-01-01T00:00:00Z"}}),
+                    "expiry":expiry}}),
             )
             .unwrap();
             let (_, cache) = entry(Provider::Agy, label, 20.0, Some(now() + 3600), now() - 4000);
@@ -2767,6 +2773,7 @@ mod wake_tests {
             Some("agy-usage-access-expired")
         );
         assert_eq!(error("renewable"), None);
+        assert_eq!(error("valid"), None);
         let settings = store::Auto::default();
         let picked = untested_agy("current", &entries, &settings, now(), None);
         assert_eq!(picked.map(|a| a.label.as_str()), Some("renewable"));

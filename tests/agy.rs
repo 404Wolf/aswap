@@ -899,6 +899,35 @@ fn run_child() {
     assert_eq!(code, 0, "{mode}");
 }
 
+/// Live recovery's entries (observations) judge agy logins too: an aged
+/// login with no refresh token reads as expired, though its cached row,
+/// not due for a read, shows no error.
+#[test]
+fn recovery_reads_an_aged_unrenewable_agy_login_as_expired() {
+    child("observations_child", "observe");
+}
+#[test]
+fn observations_child() {
+    if !is_child("observations_child") {
+        return;
+    }
+    let store = two_accounts();
+    let profile = store.profile(Provider::Agy, "one").unwrap();
+    let mut expired = login("one@example.com", "2020-01-01T00:00:00Z");
+    expired["token"]["refresh_token"] = "".into();
+    store::json_write(&profile.join(Provider::Agy.auth_file()), &expired).unwrap();
+    let cache = aswap::usage::Cached {
+        fetched_at: aswap::now() - 4000,
+        last_attempt: aswap::now() - 4000,
+        next_poll_at: aswap::now() + 3600,
+        ..Default::default()
+    };
+    store::json_write(&profile.join("usage-cache.json"), &cache).unwrap();
+    let (entries, _) = aswap::runner::observations(&store, Provider::Agy).unwrap();
+    let one = entries.iter().find(|(a, _)| a.label == "one").unwrap();
+    assert_eq!(one.1.error.as_deref(), Some("agy-usage-access-expired"));
+}
+
 #[test]
 fn options_that_leave_the_managed_personal_sign_in_are_refused() {
     let t = tempfile::tempdir().unwrap();
