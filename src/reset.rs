@@ -1072,7 +1072,14 @@ pub fn step(
         });
     };
     let account = entries[index].0.clone();
-    let Ok(pre) = port.refresh_since(&account, at.saturating_sub(PRE_SPEND_MAX_AGE)) else {
+    // A reading older than that (the usage lock timed out and handed back
+    // the cached one) never decides a spend.
+    let fresh_since = at.saturating_sub(PRE_SPEND_MAX_AGE);
+    let Some(pre) = port
+        .refresh_since(&account, fresh_since)
+        .ok()
+        .filter(|pre| pre.fetched_at >= fresh_since)
+    else {
         return held(Hold::UsageUnknown {
             label: account.label,
         });
