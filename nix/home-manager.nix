@@ -251,7 +251,8 @@ in {
         and its quota is unknown. Every `onCalendar`, `aswap auto agy
         renew-idle` renews each agy login that expires within 20 minutes and
         that no session runs (agy's own prompt-free refresh, `agy models`;
-        one at a time, at most one attempt per account per 10 minutes), then
+        one at a time, at most one attempt per account per 10 minutes,
+        doubling after each failure up to 4 hours), then
         reads its usage. A login received from a refresh owner is never
         renewed here. Off by default'';
       onCalendar = mkOption {

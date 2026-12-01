@@ -195,7 +195,8 @@ configuration keep the standalone behavior.
   sandbox under the store with the whole login. That is one refresh-token
   request and no model prompt. aswap keeps the renewed login only if it is
   newer than the saved one. Limits: one renewal at a time per store, at
-  most one attempt per account every 10 minutes, never for an account a
+  most one attempt per account every 10 minutes (doubling after each failure
+  in a row, up to 4 hours), never for an account a
   session is running, at most one per recovery pass of a running session
   (live and exit recovery may each renew one), and at most one per Waybar
   refresh. An explicit `aswap status` may renew several, one at a time.

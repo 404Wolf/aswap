@@ -448,7 +448,23 @@ struct RenewState {
     /// "stale") until the next attempt.
     #[serde(default)]
     unavailable: bool,
+    /// Failed attempts in a row (without a verdict): each doubles the wait
+    /// before the next, up to RENEW_BACKOFF_MAX.
+    #[serde(default)]
+    failures: u32,
 }
+impl RenewState {
+    /// When the next attempt may ask Google.
+    fn retry_at(&self) -> u64 {
+        let wait = RENEW_INTERVAL
+            .saturating_mul(1u64 << self.failures.saturating_sub(1).min(16))
+            .min(RENEW_BACKOFF_MAX);
+        self.attempted_at.saturating_add(wait)
+    }
+}
+/// The longest wait between attempts for a login whose renewal keeps
+/// failing.
+pub const RENEW_BACKOFF_MAX: u64 = 4 * 3600;
 
 fn login_stamp(path: &Path) -> Option<(i128, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -504,17 +520,17 @@ pub(crate) fn renewal_may_ask(store: &store::Store, account: &store::Account, at
     let state: RenewState = store::json_read(&profile.join(RENEW_STATE)).unwrap_or_default();
     auth_valid(&login)
         && !(state.revoked_login.is_some() && state.revoked_login == login_stamp(&login_path))
-        && at >= state.attempted_at.saturating_add(RENEW_INTERVAL)
+        && at >= state.retry_at()
 }
 
 /// When this account's renewal may try again: RENEW_INTERVAL after its last
-/// attempt (0: never attempted).
+/// attempt, doubling per failure in a row (0: never attempted).
 pub(crate) fn renewal_retry_at(store: &store::Store, account: &store::Account) -> u64 {
     store
         .profile(account.provider, &account.label)
         .ok()
         .and_then(|p| store::json_read::<RenewState>(&p.join(RENEW_STATE)).ok())
-        .map_or(0, |state| state.attempted_at.saturating_add(RENEW_INTERVAL))
+        .map_or(0, |state| state.retry_at())
 }
 
 /// Renew an agy account's login from its saved refresh grant, if it is
@@ -577,7 +593,7 @@ fn renew_within(
         if state.revoked_login.is_some() && state.revoked_login == login_stamp(&login_path) {
             return Err(Renewal::Revoked);
         }
-        if at < state.attempted_at.saturating_add(RENEW_INTERVAL) {
+        if at < state.retry_at() {
             return Err(if state.unavailable {
                 Renewal::Unavailable
             } else {
@@ -635,6 +651,11 @@ fn renew_within(
         }
     };
     state.unavailable = outcome == Renewal::Unavailable;
+    state.failures = if state.unavailable {
+        state.failures.saturating_add(1)
+    } else {
+        0
+    };
     if outcome == Renewal::Revoked {
         state.revoked_login = login_stamp(&login_path);
     }
