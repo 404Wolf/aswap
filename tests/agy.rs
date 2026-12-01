@@ -35,7 +35,13 @@ fn token_path(home: &Path) -> std::path::PathBuf {
 /// - print-quota: a one-shot (-p) call with piped stdin: account one reads
 ///   the prompt, writes agy's 429 to stderr and fails; account two answers;
 /// - print-partial: account one answers part, then fails on its limit.
-///   Both record what they read and whether a stream was a terminal.
+///   Both record what they read and whether a stream was a terminal;
+/// - print-open: a one-shot call whose stdin stays open and silent (ssh
+///   without -t, a parent's unused pipe); agy answers without reading it;
+/// - print-hang: the same, but agy (with a child of its own) hangs until
+///   it is stopped, recording a TERM it receives;
+/// - print-chatty: agy answers and exits, leaving a child that keeps
+///   writing to its stdout for 30 s.
 const FAKE_AGY: &str = r##"import json, os, pathlib, sys, time
 args=sys.argv[1:]
 root=pathlib.Path(next(a.split('=',1)[1] for a in args if a.startswith('--gemini_dir=')))
@@ -91,6 +97,23 @@ who=login['id_token_email'].split('@')[0]
 mode=os.environ['ASWAP_TEST_MODE']
 log=pathlib.Path(os.environ['ASWAP_TEST_LAUNCHES'])
 with log.open('a') as f: f.write(json.dumps({'account':who,'args':args})+'\n')
+if mode=='print-open':
+    sys.stdout.write('synthetic answer\n'); sys.exit(0)
+if mode=='print-hang':
+    import signal, subprocess
+    def termed(*_):
+        (control/'termed').write_text('')
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, termed)
+    child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(600)'])
+    (control/'descendant').write_text(str(child.pid))
+    (control/'started').write_text(str(os.getpid()))
+    time.sleep(600); sys.exit(0)
+if mode=='print-chatty':
+    import subprocess
+    subprocess.Popen([sys.executable,'-c',
+        'import sys,time\nfor i in range(3000):\n print("synthetic chatter",flush=True); time.sleep(.01)'])
+    sys.stdout.write('synthetic answer\n'); sys.stdout.flush(); sys.exit(0)
 if mode.startswith('print-'):
     prompt=sys.stdin.read()
     with (control/'print-calls').open('a') as f:
@@ -227,8 +250,11 @@ fn child_with(
     let mut stdin = out.stdin.take().unwrap();
     let typing = (mode == "redraw-input").then(|| t.path().join("started"));
     let piped = mode.starts_with("print-");
+    // stdin left open and silent, as a caller without a terminal may.
+    let silent = matches!(mode, "print-open" | "print-hang");
+    let pid = out.id() as libc::pid_t;
     let held = std::thread::spawn(move || {
-        if piped {
+        if piped && !silent {
             // A script's prompt, piped in whole.
             use std::io::Write;
             let _ = stdin.write_all(b"synthetic piped prompt\n");
@@ -247,9 +273,29 @@ fn child_with(
         std::thread::sleep(std::time::Duration::from_secs(60));
         drop(stdin);
     });
+    if mode == "print-hang" {
+        // Once agy runs, the caller gives up on the call (TERM).
+        let started = t.path().join("started");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !started.exists() {
+            if std::time::Instant::now() >= end {
+                let _ = out.kill();
+                panic!("agy never started while stdin stayed open");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // SAFETY: our own child's pid, not yet reaped.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
     let out = if piped {
         // A one-shot call ends on its own: bounded, so a hang fails.
-        bounded_output(out, std::time::Duration::from_secs(120))
+        let limit = match mode {
+            "print-open" => 30,
+            "print-hang" => 15,
+            "print-chatty" => 20,
+            _ => 120,
+        };
+        bounded_output(out, std::time::Duration::from_secs(limit))
     } else {
         out.wait_with_output().unwrap()
     };
@@ -259,7 +305,7 @@ fn child_with(
         fs::write(t.path().join("stderr"), &out.stderr).unwrap();
     }
     assert!(
-        out.status.success(),
+        out.status.success() || mode == "print-hang",
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -503,6 +549,61 @@ fn a_piped_one_shot_call_passes_through_and_reruns_on_a_limit() {
         stderr.contains("Error: 429 RESOURCE_EXHAUSTED\n"),
         "{stderr}"
     );
+}
+
+/// A caller that leaves stdin open and never writes (ssh without -t, an
+/// unused pipe) still gets its answer: agy starts at once, as it would
+/// without aswap, and is never held up waiting for the input to end.
+#[test]
+fn a_one_shot_call_starts_though_its_stdin_stays_open() {
+    let (launches, _, temp, _) =
+        child_with("run_child", "print-open", r#"["-p","synthetic question"]"#);
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let stdout = fs::read_to_string(temp.path().join("stdout")).unwrap();
+    assert!(stdout.contains("synthetic answer\n"), "{stdout:?}");
+}
+
+/// Stopping the call (TERM) stops it at once, and agy gets TERM first, its
+/// own children with it: none is left behind.
+#[test]
+fn a_stopped_one_shot_call_terms_agy_and_leaves_nothing_running() {
+    let (launches, _, temp, _) =
+        child_with("run_child", "print-hang", r#"["-p","synthetic question"]"#);
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    assert!(temp.path().join("termed").exists(), "agy never got TERM");
+    let descendant: libc::pid_t = fs::read_to_string(temp.path().join("descendant"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let gone = (0..50).any(|_| {
+        // SAFETY: signal 0 only checks that the pid exists.
+        if unsafe { libc::kill(descendant, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        false
+    });
+    assert!(gone, "agy's child outlived the call");
+}
+
+/// A child agy left behind that keeps writing never holds the call open
+/// past its own drain limit.
+#[test]
+fn a_finished_one_shot_call_ends_though_a_child_keeps_writing() {
+    let started = std::time::Instant::now();
+    let (launches, _, temp, _) = child_with(
+        "run_child",
+        "print-chatty",
+        r#"["-p","synthetic question"]"#,
+    );
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    let stdout = fs::read_to_string(temp.path().join("stdout")).unwrap();
+    assert!(stdout.contains("synthetic answer\n"), "{stdout:?}");
 }
 
 /// Once the call wrote part of its answer, a limit ends it with agy's
