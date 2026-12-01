@@ -128,3 +128,21 @@ Each finding below landed as a red test, then the fix.
 
 02fb02a adds diagnostics to a reset_e2e test that failed once in one
 full-suite run under machine load. It passed in every rerun.
+
+## After t57j's review of 4f8f9e8 (PASS, with one cleanup round)
+
+| Finding | Red | Fix |
+|---------|-----|-----|
+| LOW-1: when stdin is a terminal and only stdout is piped, agy's own process group stopped it on a terminal read (SIGTTIN) | 00a152c | 5c78fe7 (agy gets its own group only when stdin is piped) |
+| LOW-2: the "verifying" refusal had no way out | 00a152c | 5c78fe7 (`reset dismiss` ends a verifying reset and journals it as Unverified) |
+
+These mutants were untested and are now pinned:
+- 00a152c pins Q1, Q2, Q7 and Q5 (the re-run guards and the group KILL).
+- c35cdf3 pins S4, S6 and B2.
+
+The reset_e2e flake t57j reproduced (a tick held on UsageUnknown while the
+usage lock is busy) is handled in the test: it re-ticks up to 5 times
+(c35cdf3).
+
+A mutation check of S4, S6, B2 and the reverts of LOW-1 and LOW-2: all are
+now killed.
