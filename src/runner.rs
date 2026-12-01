@@ -1733,7 +1733,8 @@ fn launch_choice<'a>(
 /// Whether an agy account is known to be out, with or without a usable
 /// reading: its reading shows it spent; or, unread now (aged, or its access
 /// token aged out), its last reading showed a bucket spent until a reset
-/// still ahead; or its login can't be renewed (revoked, or no refresh
+/// still ahead; or its own session's limit notice marked it and its next
+/// read isn't due; or its login can't be renewed (revoked, or no refresh
 /// token).
 fn agy_out(cache: &usage::Cached, at: u64) -> bool {
     if cache.error.as_deref().is_some_and(|e| {
@@ -1742,6 +1743,11 @@ fn agy_out(cache: &usage::Cached, at: u64) -> bool {
             "agy-refresh-invalid-grant" | "agy-usage-access-expired" | "agy-usage-auth-unavailable"
         )
     }) {
+        return true;
+    }
+    // Its own session's limit notice marked it, and its next read isn't
+    // due yet.
+    if cache.error.as_deref() == Some("provider-limit") && cache.next_poll_at > at {
         return true;
     }
     match cache.used(at) {
@@ -2251,7 +2257,7 @@ pub fn observations(
         .into_iter()
         .map(|a| {
             if a.provider == Provider::Agy {
-                usage::cached_passive(store, &a)
+                usage::cached_passive(store, &a).map(|c| crate::agy::judged(store, &a, c, now()))
             } else {
                 usage::cached(store, &a)
             }
@@ -2311,6 +2317,7 @@ fn entries_from_cache(store: &Store, provider: Provider) -> Result<Vec<(Account,
                 usage::Cached::default()
             };
             let cache = usage::judged(cache, usage::local_login(store, &a, now()), false);
+            let cache = crate::agy::judged(store, &a, cache, now());
             Ok((a, cache))
         })
         .collect()

@@ -642,6 +642,37 @@ fn renew_within(
     outcome
 }
 
+/// An agy row as selection should judge it: a login whose access token
+/// aged out with no refresh token to renew it from can't run, whatever its
+/// last reading (that is `agy-usage-access-expired`, as a read would find).
+/// Reads only the local login file; never stored.
+pub(crate) fn judged(
+    store: &store::Store,
+    account: &store::Account,
+    mut cache: crate::usage::Cached,
+    at: u64,
+) -> crate::usage::Cached {
+    if account.provider != crate::provider::Provider::Agy || cache.error.is_some() {
+        return cache;
+    }
+    let Some(login) = store
+        .profile(account.provider, &account.label)
+        .ok()
+        .and_then(|p| store::json_read::<Value>(&p.join(AUTH_FILE)).ok())
+    else {
+        return cache;
+    };
+    let refreshable = login
+        .pointer("/token/refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    if !refreshable && expires_at(&login).is_some_and(|expiry| expiry <= at) {
+        cache.error = Some("agy-usage-access-expired".into());
+        cache.http_status = None;
+    }
+    cache
+}
+
 /// Marks an agy profile whose login a refresh owner sent (`aswap sync`).
 /// Nothing writes it yet: agy logins are never shared today.
 pub(crate) const FROM_OWNER: &str = "agy-from-owner";
