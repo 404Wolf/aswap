@@ -2575,6 +2575,9 @@ mod tests {
         keys: u32,
         /// When set, a fresh read is stamped with this time.
         clock: Option<u64>,
+        /// Reads return a reading this many seconds older than the clock
+        /// (a usage lock that timed out hands back the cached one).
+        lag: u64,
         journal: Vec<Event>,
         /// The mode as stored, if not the one the step runs with.
         stored_mode: Option<AutoReset>,
@@ -2609,7 +2612,7 @@ mod tests {
             };
             let mut next = next.ok_or(Error("synthetic refresh failure"))?;
             if let Some(clock) = self.clock {
-                next.fetched_at = clock;
+                next.fetched_at = clock.saturating_sub(self.lag);
             }
             Ok(next)
         }
@@ -3850,6 +3853,36 @@ mod tests {
         assert_eq!(last["event"], "unverified");
         assert_eq!(log.unverified_streak, 1);
         assert!(log.halted.is_none(), "one is not yet a halt");
+    }
+
+    /// The read right before a spend can hand back an older reading (its
+    /// usage lock timed out under a slow concurrent read). One older than
+    /// PRE_SPEND_MAX_AGE never decides a spend: it holds, nothing sent.
+    #[test]
+    fn a_stale_reading_before_a_spend_holds() {
+        for (lag, spends) in [(PRE_SPEND_MAX_AGE, 1), (PRE_SPEND_MAX_AGE + 1, 0)] {
+            let mut fake = Fake {
+                before: Some(cache(100.0, Some(6), vec![credit("c6", None)])),
+                after: Some(cache(0.0, Some(7), vec![])),
+                responses: vec![Ok(serde_json::json!({"outcome": "reset"}))],
+                lag,
+                ..Default::default()
+            };
+            let mut log = ResetLog::default();
+            let step = run(&mut fake, AutoReset::On, &mut log, AT);
+            assert_eq!(fake.redeemed.len(), spends, "lag {lag}: {step:?}");
+            if spends == 0 {
+                assert!(
+                    matches!(
+                        step,
+                        Step::Held {
+                            hold: Hold::UsageUnknown { .. }
+                        }
+                    ),
+                    "{step:?}"
+                );
+            }
+        }
     }
 
     #[test]
