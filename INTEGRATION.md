@@ -113,3 +113,18 @@ Finding 5 (surviving mutants) is covered by tests in beee9a9. The 13 mutants
 below were re-run, and every one is now killed:
 - M1, M4b, M4c, M5, M6, M6b, M10, M11 and M14 (from the review);
 - the reverts of fixes 1–4.
+
+## After t57j's delta review of a4b11b0 (FAIL on one MED in 4+5b)
+
+Each finding below landed as a red test, then the fix.
+
+| Finding | Red | Fix |
+|---------|-----|-----|
+| MED: pass-through read all of stdin before launch, so with a silent stdin agy never started and TERM/INT were ignored. LOW: no process group. LOW: the post-exit drain was unbounded. INFO: document that a re-run repeats side effects. | 1754970 | f7a0f1f (stdin streamed to the first launch, up to 16 MiB kept for a re-run; own process group with TERM, then KILL after 2 s; drain capped at 5 s; README) |
+| 5a rulings: a default with its own provider-limit mark is out until its next read is due; an aged login with no refresh token reads as expired. Also pinned: N6 (reset==at) and N9 (only agy goes through agy_out). | a9452f0 | ddfe1ae |
+| Item 1: a failing renewal backs off exponentially (×2 per failure, at most 4 h). Also pinned: R2 (FROM_OWNER in renewal_may_ask). | 49eecbd | 5185b1e |
+| INFO #5: `reauth --allow-different` is refused while that Codex label has a pending or verifying reset. | afb0585 | c692ce3 |
+| INFO #6: a pre-spend reading older than PRE_SPEND_MAX_AGE holds the reset (UsageUnknown). | 6b286d7 | bbb4561 |
+
+02fb02a adds diagnostics to a reset_e2e test that failed once in one
+full-suite run under machine load. It passed in every rerun.
