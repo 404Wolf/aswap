@@ -957,7 +957,7 @@ pub fn reauth(
                 || log.verifying.as_ref().is_some_and(|v| v.label == label)
             {
                 return Err(Error(
-                    "this profile has an unresolved usage reset; let it finish, or end it with `aswap auto codex reset dismiss`, before signing in another account; nothing changed",
+                    "this profile has an unresolved usage reset (pending, or being verified); let it finish, or end it with `aswap auto codex reset dismiss`, before signing in another account; nothing changed",
                 ));
             }
         }

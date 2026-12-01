@@ -1840,12 +1840,28 @@ pub fn change_lock(store: &Store) -> Result<ResetLock> {
     }
 }
 /// `reset retry`: let a paused redemption be sent again, with the same key.
-/// `reset dismiss`: drop it, accepting that its outcome stays unknown.
+/// `reset dismiss`: drop it, accepting that its outcome stays unknown; with
+/// none pending, end a reset still being verified.
 /// Caller holds the reset lock (`change_lock`) and the store lock.
 pub fn settle_paused(store: &Store, dismiss: bool) -> Result<Option<String>> {
     let mut log = load(store)?;
     let Some(mut pending) = log.pending.take() else {
-        return Ok(None);
+        // `dismiss` also ends a reset still being verified: with resets
+        // off nothing else would (a step holds first), and a re-login of
+        // another account must not wait on it forever.
+        let Some(verifying) = log.verifying.take().filter(|_| dismiss) else {
+            return Ok(None);
+        };
+        append(
+            store,
+            &Event::Unverified {
+                at: crate::now(),
+                key: verifying.key.clone(),
+                why: "dismissed by the user".into(),
+            },
+        )?;
+        store::json_write(&log_path(store), &log)?;
+        return Ok(Some(verifying.label));
     };
     let at = crate::now();
     let label = pending.label.clone();

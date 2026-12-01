@@ -278,10 +278,15 @@ impl Terminal {
                 std::process::Stdio::inherit()
             })
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // Its own process group: stopping the call TERMs agy and its
-            // children together (runner::Running), then kills what's left.
-            .process_group(0);
+            .stderr(std::process::Stdio::piped());
+        // Its own process group, so stopping the call TERMs agy and its
+        // children together (runner::Running), then kills what's left. Not
+        // with a terminal stdin: agy must stay in the terminal's foreground
+        // group to read it (another group is stopped by SIGTTIN), and the
+        // terminal's Ctrl-C reaches it there.
+        if input.is_some() {
+            command.process_group(0);
+        }
         let fresh = |old: &mut Diagnostics, codex, agy| Diagnostics {
             codex,
             agy,

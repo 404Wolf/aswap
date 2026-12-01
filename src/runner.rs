@@ -50,7 +50,8 @@ impl Drop for Running {
             unsafe {
                 libc::kill(-pid, libc::SIGTERM);
             }
-            if self.2 {
+            // Pass-through in its own group (piped stdin): see spawn_pass.
+            if self.2 && unsafe { libc::getpgid(pid) } == pid {
                 // Pass-through: give the group a moment to end on TERM, then
                 // kill what is left of it while the leader is still unreaped
                 // (so its group id can't have been reused).
