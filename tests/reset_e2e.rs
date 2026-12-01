@@ -384,12 +384,18 @@ fn a_monitor_that_dies_mid_request_resends_the_same_key_and_spends_once() {
     fixture.run("setup_child", "0");
     let (supervisor, _) = fixture.waiting_supervisor();
     // The first tick sends its request and dies before any reply.
-    let mut tick = fixture.command("tick_child", "1").spawn().unwrap();
+    let log = fixture.dir().join("first-tick.log");
+    let mut tick = fixture
+        .command("tick_child", "1")
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
     let end = Instant::now() + Duration::from_secs(30);
     while fixture.lines("consumes.jsonl").is_empty() {
         assert!(
             Instant::now() < end,
-            "the first tick never sent its request"
+            "the first tick never sent its request\n{}",
+            fs::read_to_string(&log).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
