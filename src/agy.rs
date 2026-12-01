@@ -1738,6 +1738,34 @@ esac
         assert_eq!(f.calls(), 2);
     }
 
+    /// A login that keeps failing is tried again less and less often
+    /// (doubling from RENEW_INTERVAL), not on every pass of a 15-minute
+    /// timer; a success starts over.
+    #[test]
+    fn a_failing_renewal_backs_off_across_passes() {
+        let f = fixture(STALE);
+        let mut at = AFTER;
+        for (n, wait) in [(1, 1), (2, 2), (3, 4), (4, 8)] {
+            assert_eq!(f.renew("backend", at), Renewal::Unavailable);
+            assert_eq!(f.calls(), n);
+            let next = at + wait * RENEW_INTERVAL;
+            assert_eq!(f.renew("backend", next - 1), Renewal::Unavailable);
+            assert_eq!(f.calls(), n, "asked again before {next}");
+            assert!(!renewal_may_ask(&f.store, &f.account, next - 1));
+            assert_eq!(renewal_retry_at(&f.store, &f.account), next);
+            at = next;
+        }
+        assert!(matches!(f.renew("ok", at), Renewal::Renewed { .. }));
+        // Fresh again; once stale, the next failure waits one interval.
+        std::fs::write(&f.login_path, login("one@example.com", STALE).to_string()).unwrap();
+        let later = at + 3600;
+        assert_eq!(f.renew("backend", later), Renewal::Unavailable);
+        assert_eq!(
+            renewal_retry_at(&f.store, &f.account),
+            later + RENEW_INTERVAL
+        );
+    }
+
     #[test]
     fn renewals_cool_down_per_account_and_run_one_at_a_time() {
         let f = fixture(STALE);
@@ -1880,6 +1908,8 @@ esac
         let profile = f.store.profile(f.account.provider, "one").unwrap();
         std::fs::write(profile.join(FROM_OWNER), b"").unwrap();
         assert_eq!(f.renew("ok", AFTER), Renewal::Skipped(Skip::FromOwner));
+        // Nor is it a recovery pass's renewal candidate.
+        assert!(!renewal_may_ask(&f.store, &f.account, AFTER));
         let mut read = Vec::new();
         let pass = renew_idle_with(&f.store, AFTER, ok_agy(&f.scratch), |a| {
             read.push(a.label.clone())
