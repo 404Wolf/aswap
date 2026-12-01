@@ -40,17 +40,49 @@ fn stop(child: &mut Child) -> Result<std::process::ExitStatus> {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
-struct Running(Child, bool);
+/// A running provider: (child, auto, pass-through).
+struct Running(Child, bool, bool);
 impl Drop for Running {
     fn drop(&mut self) {
+        let pid = self.0.id() as libc::pid_t;
         if self.1 && matches!(self.0.try_wait(), Ok(None)) {
             // SAFETY: this unreaped auto child leads its own process group.
             unsafe {
-                libc::kill(-(self.0.id() as libc::pid_t), libc::SIGTERM);
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            if self.2 {
+                // Pass-through: give the group a moment to end on TERM, then
+                // kill what is left of it while the leader is still unreaped
+                // (so its group id can't have been reused).
+                let deadline = Instant::now() + PASS_STOP_GRACE;
+                while !exited_unreaped(pid) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // SAFETY: as above; the leader is not reaped yet.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
             }
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+/// How long a stopped pass-through provider gets to end on TERM.
+const PASS_STOP_GRACE: Duration = Duration::from_secs(2);
+/// Whether our child `pid` has exited, without reaping it.
+fn exited_unreaped(pid: libc::pid_t) -> bool {
+    // SAFETY: waitid writes the zeroed siginfo; WNOWAIT leaves the child
+    // to be reaped by its owner.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() != 0
     }
 }
 
@@ -303,6 +335,7 @@ pub fn run(
                     .safe("cannot launch provider executable")?
             },
             auto,
+            pass,
         );
         if let Some(terminal) = &mut terminal {
             terminal.quiet_auth = resumed;
@@ -683,7 +716,7 @@ pub fn run(
             })?
         {
             store::set_patience(PREPARE_PATIENCE);
-            if pass && (status.success() || terminal.as_ref().is_some_and(Terminal::wrote_output)) {
+            if pass && (status.success() || !terminal.as_ref().is_some_and(Terminal::may_rerun)) {
                 return Ok(status.code().unwrap_or(1));
             }
             let resume_args = match prepared_resume.take() {
@@ -719,7 +752,7 @@ pub fn run(
         }
         // A one-shot call that finished, or that already began its answer,
         // ends as the provider did: a caller never gets two answers.
-        if pass && (status.success() || terminal.as_ref().is_some_and(Terminal::wrote_output)) {
+        if pass && (status.success() || !terminal.as_ref().is_some_and(Terminal::may_rerun)) {
             return Ok(status.code().unwrap_or(1));
         }
         expired |= terminal.as_ref().is_some_and(|t| t.auth_expired);

@@ -255,11 +255,16 @@ configuration keep the standalone behavior.
 - **One-shot calls from scripts.** `aswap run agy --auto -- -p ...` whose
   input or output isn't a terminal runs agy without a PTY: its stdout and
   stderr reach yours byte for byte (nothing echoed, no `\r\n`, no terminal
-  queries, the streams kept apart), and piped input is read whole first.
-  If the call hits its limit before writing any answer, aswap runs the same
-  call, with the same input, on the next account; once an answer has begun,
-  the call ends as agy ended it, so a caller never gets two answers. A
-  one-shot call in a terminal, and every interactive session, keep the PTY.
+  queries, the streams kept apart). Piped input reaches agy as it arrives,
+  and up to 16 MiB of it is kept. If the call hits its limit before writing
+  any answer, aswap runs the same call, with the same input, on the next
+  account; once an answer has begun, or when the input never ended or was
+  larger than that, the call ends as agy ended it, so a caller never gets
+  two answers. A re-run starts the call over: anything agy already did
+  before the limit without printing (a tool that edited a file, say) is
+  done again. Stopping the call (TERM, or Ctrl-C) stops agy and its
+  children: TERM first, then, after 2 seconds, KILL. A one-shot call in a
+  terminal, and every interactive session, keep the PTY.
 - **Usage.** Antigravity CLI 1.1.11 and later versions in the 1.x series
   report model quota buckets through their headless `/usage` command,
   without starting a model turn. aswap uses the profile's current access

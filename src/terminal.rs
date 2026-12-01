@@ -70,7 +70,10 @@ pub struct Terminal {
 /// raw to ours, and piped input, read whole before the first launch, is
 /// written to each launch (so a re-run gets it too).
 struct Pass {
-    input: Option<std::sync::Arc<Vec<u8>>>,
+    /// Piped input (none: stdin is a terminal, inherited).
+    input: Option<SharedInput>,
+    /// Whether the reader of our stdin has started (with the first launch).
+    streaming: bool,
     out: Option<std::process::ChildStdout>,
     err: Option<std::process::ChildStderr>,
     /// stderr's own scanner: rows of the two streams never mix.
@@ -78,8 +81,25 @@ struct Pass {
     /// Whether this launch wrote anything to stdout.
     wrote: bool,
 }
-/// Piped input a pass-through call buffers, at most.
-const PASS_INPUT_MAX: u64 = 16 << 20;
+/// Piped input a pass-through call keeps for a re-run, at most.
+const PASS_INPUT_MAX: usize = 16 << 20;
+/// Piped input as it arrives: streamed to the first launch while it runs,
+/// and kept (up to PASS_INPUT_MAX) so a re-run can get it whole.
+#[derive(Default)]
+struct Input {
+    kept: Vec<u8>,
+    /// Our stdin reached its end.
+    ended: bool,
+    /// More arrived than is kept: a re-run can't have it all.
+    over: bool,
+}
+type SharedInput = std::sync::Arc<(std::sync::Mutex<Input>, std::sync::Condvar)>;
+/// How long a re-run decision waits for piped input to end (the caller's
+/// writer may close it a moment after the provider exits).
+const INPUT_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// After the provider exits, how long its output is read at most: a child
+/// it left that keeps writing never holds the call open.
+const PASS_DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InputActivity {
@@ -190,26 +210,12 @@ impl Terminal {
     /// A terminal without a PTY, for a one-shot call whose input or output
     /// isn't a terminal: the provider gets plain pipes, its output reaches
     /// ours byte for byte (nothing echoed, translated or merged), and both
-    /// streams are scanned for notices. Piped input is read whole now (a
-    /// terminal one is inherited), so every launch gets the same input.
+    /// streams are scanned for notices. Piped input is streamed to the
+    /// first launch as it arrives (an open, silent stdin never holds the
+    /// launch back) and kept for a re-run; a terminal one is inherited.
     pub fn passthrough() -> Result<Self> {
         let interrupt = Interrupt::new()?;
-        let input = if io::stdin().is_terminal() {
-            None
-        } else {
-            let mut input = Vec::new();
-            io::stdin()
-                .lock()
-                .take(PASS_INPUT_MAX + 1)
-                .read_to_end(&mut input)
-                .safe("cannot read piped input")?;
-            if input.len() as u64 > PASS_INPUT_MAX {
-                return Err(Error(
-                    "piped input over 16 MiB; run the provider without --auto",
-                ));
-            }
-            Some(std::sync::Arc::new(input))
-        };
+        let input = (!io::stdin().is_terminal()).then(SharedInput::default);
         let placeholder = || File::open("/dev/null").safe("cannot open /dev/null");
         Ok(Self {
             interrupt,
@@ -217,6 +223,7 @@ impl Terminal {
             slave: placeholder()?,
             pass: Some(Pass {
                 input,
+                streaming: false,
                 out: None,
                 err: None,
                 err_diagnostics: Diagnostics::default(),
@@ -241,9 +248,26 @@ impl Terminal {
     pub fn is_passthrough(&self) -> bool {
         self.pass.is_some()
     }
-    /// Pass-through: whether the provider wrote to stdout since its launch.
-    pub fn wrote_output(&self) -> bool {
-        self.pass.as_ref().is_some_and(|p| p.wrote)
+    /// Pass-through: whether the call may run again on another account:
+    /// it wrote no answer, and its input (if piped) ended and was all kept.
+    pub fn may_rerun(&self) -> bool {
+        let Some(pass) = &self.pass else {
+            return false;
+        };
+        if pass.wrote {
+            return false;
+        }
+        let Some(input) = &pass.input else {
+            return true;
+        };
+        let (state, ended) = &**input;
+        let Ok(state) = state.lock() else {
+            return false;
+        };
+        let Ok((state, _)) = ended.wait_timeout_while(state, INPUT_END_WAIT, |s| !s.ended) else {
+            return false;
+        };
+        state.ended && !state.over
     }
     fn spawn_pass(&mut self, command: &mut Command) -> Result<Child> {
         let input = self.pass.as_ref().and_then(|p| p.input.clone());
@@ -254,7 +278,10 @@ impl Terminal {
                 std::process::Stdio::inherit()
             })
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            // Its own process group: stopping the call TERMs agy and its
+            // children together (runner::Running), then kills what's left.
+            .process_group(0);
         let fresh = |old: &mut Diagnostics, codex, agy| Diagnostics {
             codex,
             agy,
@@ -271,12 +298,18 @@ impl Terminal {
         let (codex, agy) = (self.codex, self.agy);
         let pass = self.pass.as_mut().expect("pass-through terminal");
         pass.err_diagnostics = fresh(&mut pass.err_diagnostics, codex, agy);
-        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            // A writer of its own: the provider may read its input only as
-            // it goes, while we read its output. Dropping it ends the input.
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&input);
-            });
+        if let (Some(input), Some(stdin)) = (input, child.stdin.take()) {
+            if pass.streaming {
+                // A re-run (only once the input ended and was all kept).
+                let kept = input.0.lock().map(|s| s.kept.clone()).unwrap_or_default();
+                let mut stdin = stdin;
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&kept);
+                });
+            } else {
+                pass.streaming = true;
+                stream_input(input, stdin);
+            }
         }
         pass.out = child.stdout.take();
         pass.err = child.stderr.take();
@@ -507,13 +540,18 @@ impl Terminal {
         if self.pass.is_some() {
             // Read the pipes to their end: the whole answer reaches the
             // caller. A descendant that keeps one open is given 2 s.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let started = std::time::Instant::now();
+            let quiet = started + std::time::Duration::from_secs(2);
             loop {
                 let (observed, more_output) = self.pump_pass(50)?;
                 limits.merge(observed);
                 let pass = self.pass.as_ref().expect("pass-through terminal");
                 let open = pass.out.is_some() || pass.err.is_some();
-                if !open || (!more_output && std::time::Instant::now() >= deadline) {
+                let now = std::time::Instant::now();
+                if !open
+                    || (!more_output && now >= quiet)
+                    || now.duration_since(started) >= PASS_DRAIN_MAX
+                {
                     break;
                 }
             }
@@ -658,6 +696,47 @@ impl Terminal {
         self.model_unsupported |= model;
         limits
     }
+}
+/// Copy our stdin to the first launch's stdin as it arrives, keeping up to
+/// PASS_INPUT_MAX of it for a re-run. A thread of its own: a read waiting on
+/// a silent stdin never holds the supervisor (its signals, its pumps) up.
+fn stream_input(input: SharedInput, stdin: std::process::ChildStdin) {
+    std::thread::spawn(move || {
+        let mut child = Some(stdin);
+        let mut buffer = vec![0u8; 64 << 10];
+        let mut ours = io::stdin();
+        loop {
+            let n = match ours.read(&mut buffer) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => 0,
+            };
+            {
+                let (state, ended) = &*input;
+                let Ok(mut state) = state.lock() else { return };
+                if n == 0 {
+                    state.ended = true;
+                    ended.notify_all();
+                } else if !state.over && state.kept.len() + n <= PASS_INPUT_MAX {
+                    state.kept.extend_from_slice(&buffer[..n]);
+                } else {
+                    state.over = true;
+                    state.kept = Vec::new();
+                }
+            }
+            if n == 0 {
+                return;
+            }
+            // A provider that stopped reading (or exited) gets no more;
+            // the rest is still kept for a re-run.
+            if child
+                .as_mut()
+                .is_some_and(|c| c.write_all(&buffer[..n]).is_err())
+            {
+                child = None;
+            }
+        }
+    });
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
