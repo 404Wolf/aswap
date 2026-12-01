@@ -293,7 +293,16 @@ fn another_account_waits_for_a_codex_profiles_unresolved_reset() {
         assert_eq!(fs::read(&auth).unwrap(), before, "{unresolved}");
         t.ok("same", &["reauth", "codex", "one"]);
     }
-    fs::remove_file(&log).unwrap();
+    // `reset dismiss`, as the refusal says, ends even the verification
+    // (with resets off, nothing else would), and the other account may
+    // then sign in.
+    t.ok("same", &["auto", "codex", "reset", "off"]);
+    let out = t.ok("same", &["auto", "codex", "reset", "dismiss"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("one"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     t.ok("other", &["reauth", "codex", "one", "--allow-different"]);
 }
 

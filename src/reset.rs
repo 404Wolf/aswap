@@ -3527,6 +3527,52 @@ mod tests {
         assert!(waited >= WAIT_PAST_CAP, "{waited:?}");
     }
 
+    /// `reset dismiss` also ends a reset still being verified (nothing
+    /// else does with resets off), journaled so a reload doesn't verify it
+    /// again; `reset retry` has nothing to resend there.
+    #[test]
+    fn dismiss_ends_a_reset_being_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        append(
+            &store,
+            &Event::Intent {
+                at: AT,
+                pending: pending(0, AT),
+            },
+        )
+        .unwrap();
+        append(
+            &store,
+            &Event::Outcome {
+                at: AT,
+                key: "synthetic-key-1".into(),
+                outcome: "reset".into(),
+            },
+        )
+        .unwrap();
+        let verifying = ResetLog {
+            verifying: Some(Verifying {
+                label: "six".into(),
+                key: "synthetic-key-1".into(),
+                next_at: AT + 60,
+                tries: 1,
+                until: AT + 6 * DAY,
+                since: AT,
+            }),
+            ..Default::default()
+        };
+        store::json_write(&log_path(&store), &verifying).unwrap();
+        assert!(load(&store).unwrap().verifying.is_some());
+        assert_eq!(settle_paused(&store, false).unwrap(), None);
+        assert!(load(&store).unwrap().verifying.is_some());
+        assert_eq!(settle_paused(&store, true).unwrap().as_deref(), Some("six"));
+        assert!(load(&store).unwrap().verifying.is_none());
+        let text = std::fs::read_to_string(journal_path(&store)).unwrap();
+        assert!(text.contains(r#""event":"unverified""#), "{text}");
+        assert_eq!(settle_paused(&store, true).unwrap(), None);
+    }
+
     #[test]
     fn an_event_after_a_torn_tail_starts_its_own_line() {
         let temp = tempfile::tempdir().unwrap();

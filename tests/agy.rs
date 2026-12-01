@@ -99,13 +99,28 @@ log=pathlib.Path(os.environ['ASWAP_TEST_LAUNCHES'])
 with log.open('a') as f: f.write(json.dumps({'account':who,'args':args})+'\n')
 if mode=='print-open':
     sys.stdout.write('synthetic answer\n'); sys.exit(0)
+if mode=='print-tty':
+    assert os.isatty(0) and not os.isatty(1)
+    (control/'started').write_text('')
+    line=sys.stdin.readline()
+    (control/'typed').write_text(line)
+    sys.stdout.write('synthetic answer\n'); sys.exit(0)
+if mode in ('print-quota-open','print-late-eof','print-big') and who=='one':
+    # A limit before any answer, without reading the input (print-big
+    # drains it first: more than a re-run may keep).
+    if mode=='print-big': sys.stdin.buffer.read()
+    sys.stderr.write('Error: 429 RESOURCE_EXHAUSTED\n'); sys.stderr.flush()
+    (control/'one-exited').write_text('')
+    sys.exit(1)
 if mode=='print-hang':
     import signal, subprocess
     def termed(*_):
         (control/'termed').write_text('')
         sys.exit(143)
     signal.signal(signal.SIGTERM, termed)
-    child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(600)'])
+    # A child that ignores TERM: only the group KILL after the grace ends it.
+    child=subprocess.Popen([sys.executable,'-c',
+        'import signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(600)'])
     (control/'descendant').write_text(str(child.pid))
     (control/'started').write_text(str(os.getpid()))
     time.sleep(600); sys.exit(0)
@@ -203,8 +218,8 @@ fn child_with(
     let launches = t.path().join("launches.jsonl");
     let project = t.path().join("project");
     fs::create_dir(&project).unwrap();
-    let mut out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+    let mut out = Command::new(std::env::current_exe().unwrap());
+    out.args(["--exact", name, "--nocapture"])
         .current_dir(&project)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
@@ -239,24 +254,89 @@ fn child_with(
         .env("ASWAP_TEST_ID", ID)
         .env("ASWAP_TEST_LAUNCHES", &launches)
         .env("ASWAP_TEST_ARGS", args)
-        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::piped());
+    // print-tty: stdin is a terminal (whose foreground group is aswap's), only
+    // stdout is piped, as `aswap run agy --auto -- -p ... | cat` at a shell.
+    let terminal = if mode == "print-tty" {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty fills both descriptors; the rest are null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut::<libc::termios>(),
+                std::ptr::null_mut::<libc::winsize>(),
+            )
+        };
+        assert_eq!(opened, 0);
+        use std::os::fd::FromRawFd;
+        // SAFETY: freshly opened descriptors, owned here.
+        let (master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        out.stdin(slave);
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            out.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Some(master)
+    } else {
+        out.stdin(std::process::Stdio::piped());
+        None
+    };
+    let mut out = out.spawn().unwrap();
     // The outer terminal: silent, except in redraw-input, where it answers
     // a terminal query and reports a pane focus change while agy starts,
     // as a real terminal does (never a submitted prompt).
-    let mut stdin = out.stdin.take().unwrap();
+    let stdin = out.stdin.take();
     let typing = (mode == "redraw-input").then(|| t.path().join("started"));
     let piped = mode.starts_with("print-");
     // stdin left open and silent, as a caller without a terminal may.
-    let silent = matches!(mode, "print-open" | "print-hang");
+    let silent = matches!(mode, "print-open" | "print-hang" | "print-quota-open");
     let pid = out.id() as libc::pid_t;
+    let control = t.path().to_owned();
+    let mode_owned = mode.to_owned();
     let held = std::thread::spawn(move || {
+        use std::io::Write;
+        let wait_for = |name: &str| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !control.join(name).exists() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        if let Some(mut master) = terminal {
+            // The user types a line once agy reads the terminal.
+            wait_for("started");
+            let _ = master.write_all(b"synthetic typed line\n");
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            drop(master);
+            return;
+        }
+        let mut stdin = stdin.unwrap();
+        match mode_owned.as_str() {
+            "print-late-eof" => {
+                // The caller closes its input only a moment after agy exits.
+                let _ = stdin.write_all(b"synthetic piped prompt\n");
+                wait_for("one-exited");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                return;
+            }
+            "print-big" => {
+                // More input than a re-run may keep.
+                let _ = stdin.write_all(&vec![b'x'; (16 << 20) + 1]);
+                return;
+            }
+            _ => {}
+        }
         if piped && !silent {
             // A script's prompt, piped in whole.
-            use std::io::Write;
             let _ = stdin.write_all(b"synthetic piped prompt\n");
             return;
         }
@@ -265,7 +345,6 @@ fn child_with(
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            use std::io::Write;
             let _ = stdin
                 .write_all(b"\x1b[12;1R\x1b[?62;22c\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[I\x1b[O");
             let _ = stdin.flush();
@@ -292,7 +371,7 @@ fn child_with(
         let limit = match mode {
             "print-open" => 30,
             "print-hang" => 15,
-            "print-chatty" => 20,
+            "print-chatty" | "print-tty" => 20,
             _ => 120,
         };
         bounded_output(out, std::time::Duration::from_secs(limit))
@@ -606,6 +685,39 @@ fn a_finished_one_shot_call_ends_though_a_child_keeps_writing() {
     assert!(stdout.contains("synthetic answer\n"), "{stdout:?}");
 }
 
+/// With a terminal stdin and only stdout piped, agy stays in the terminal's
+/// foreground group: it can read what the user types (no SIGTTIN stop).
+#[test]
+fn a_one_shot_call_reads_a_terminal_stdin() {
+    let (launches, _, temp, _) =
+        child_with("run_child", "print-tty", r#"["-p","synthetic question"]"#);
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("typed")).unwrap(),
+        "synthetic typed line\n"
+    );
+}
+
+/// A re-run needs the whole input: none while stdin is still open, none
+/// after more than a re-run may keep; and the input's end is waited for a
+/// moment after agy exits.
+#[test]
+fn a_one_shot_call_reruns_only_with_its_whole_input() {
+    for mode in ["print-quota-open", "print-big"] {
+        let (launches, _, _temp, _) =
+            child_with("run_child", mode, r#"["-p","synthetic question"]"#);
+        assert_eq!(launches.len(), 1, "{mode}: {launches:?}");
+    }
+    let (launches, _, temp, _) = child_with(
+        "run_child",
+        "print-late-eof",
+        r#"["-p","synthetic question"]"#,
+    );
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    let calls = fs::read_to_string(temp.path().join("print-calls")).unwrap();
+    assert!(calls.contains("synthetic piped prompt"), "{calls}");
+}
+
 /// Once the call wrote part of its answer, a limit ends it with agy's
 /// failure: a caller never gets two answers.
 #[test]
@@ -774,8 +886,12 @@ fn run_child() {
     let pinned = (!launch || mode == "launch-pinned").then_some("one");
     let auto = mode != "launch-plain";
     let code = aswap::runner::run(&store, Provider::Agy, pinned, &args, auto).unwrap();
-    if mode == "print-partial" {
-        // An answer already began: the call fails as agy did, never twice.
+    if matches!(
+        mode.as_str(),
+        "print-partial" | "print-quota-open" | "print-big"
+    ) {
+        // An answer already began, or the input can't be given again: the
+        // call fails as agy did, never re-run.
         assert_eq!(code, 1, "{mode}");
         return;
     }
