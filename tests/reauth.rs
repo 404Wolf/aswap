@@ -256,6 +256,47 @@ fn codex_reauth_uses_its_file_store_and_reports_a_keyring_login() {
     );
 }
 
+/// Another account's login never replaces a Codex profile while one of
+/// its usage-limit resets is unresolved (pending, or being verified): that
+/// reset's reconciliation or verification would read the new account.
+/// The same account's login still may.
+#[test]
+fn another_account_waits_for_a_codex_profiles_unresolved_reset() {
+    let t = Sandbox::new();
+    let live = t.root().join("codex");
+    fs::create_dir_all(&live).unwrap();
+    let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-workspace","chatgpt_account_user_id":"synthetic-member-1"}});
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let jwt = format!(
+        "synthetic.{}.synthetic",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    fs::write(
+        live.join("auth.json"),
+        serde_json::to_vec(&json!({"tokens":{"account_id":"synthetic-workspace","access_token":jwt,"refresh_token":"synthetic-old-refresh"}})).unwrap(),
+    )
+    .unwrap();
+    t.ok("same", &["add", "codex", "one"]);
+    let log = t.root().join("data/aswap/codex-resets.json");
+    let auth = t.profile("codex").join("auth.json");
+    for unresolved in [
+        json!({"pending":{"label":"one","credit_id":"synthetic-credit","idempotency_key":"synthetic-key",
+            "weekly_resets_at":4000000000u64,"reason":"synthetic","started_at":1,"attempts":1,"retry_at":1}}),
+        json!({"verifying":{"label":"one","key":"synthetic-key","next_at":1,"tries":1,"until":4000000000u64}}),
+    ] {
+        fs::write(&log, unresolved.to_string()).unwrap();
+        let before = fs::read(&auth).unwrap();
+        let out = t.invoke("other", &["reauth", "codex", "one", "--allow-different"]);
+        assert!(!out.status.success(), "{unresolved}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("reset dismiss"), "{stderr}");
+        assert_eq!(fs::read(&auth).unwrap(), before, "{unresolved}");
+        t.ok("same", &["reauth", "codex", "one"]);
+    }
+    fs::remove_file(&log).unwrap();
+    t.ok("other", &["reauth", "codex", "one", "--allow-different"]);
+}
+
 #[test]
 fn agy_reauth_is_not_supported() {
     let t = Sandbox::new();
