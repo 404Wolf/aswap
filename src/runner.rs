@@ -2681,10 +2681,87 @@ mod wake_tests {
         assert_eq!(pick(&entries[..3]), None, "only spent or revoked ones");
         // Not known to be out: an unread default with room left, or one
         // whose spent window has since reset, is kept (no read at launch).
-        for (used, reset) in [(40.0, ahead), (100.0, AT - 1)] {
+        // A window resetting exactly now has reset (as Cached::used says).
+        for (used, reset) in [(40.0, ahead), (100.0, AT - 1), (100.0, AT)] {
             let entries = [unread("default", used, reset, None), fresh("room", 10.0)];
             assert_eq!(pick(&entries), None, "{used} {reset}");
         }
+        // Its own session's limit notice marked it (provider-limit) and its
+        // next read isn't due yet: out, whatever its last reading showed.
+        let mut marked = unread("default", 40.0, ahead, Some("provider-limit"));
+        marked.1.next_poll_at = AT + 60;
+        assert_eq!(
+            pick(&[marked.clone(), fresh("room", 10.0)]),
+            Some("room".into())
+        );
+        // Once that read is due, the mark alone no longer decides.
+        marked.1.next_poll_at = AT;
+        assert_eq!(pick(&[marked, fresh("room", 10.0)]), None);
+        // Only agy: a Claude or Codex default's unusable reading never
+        // counts as out at launch.
+        for provider in [Provider::Claude, Provider::Codex] {
+            let (account, mut cache) =
+                entry(provider, "default", 100.0, Some(ahead), AT - 2 * usage::TTL);
+            cache.fetched_at = AT - usage::STALE_AFTER - 1;
+            let entries = [
+                (account, cache),
+                entry(provider, "room", 10.0, Some(AT + 3 * 86_400), AT),
+            ];
+            let settings = store::Auto {
+                prefer: store::Prefer::Headroom,
+                ..Default::default()
+            };
+            assert_eq!(
+                launch_choice(provider, "default", &entries, &settings, AT, None)
+                    .map(|a| a.label.clone()),
+                None,
+                "{provider}"
+            );
+        }
+    }
+
+    /// An agy login with no refresh token whose access token has aged out
+    /// can't run: launch and recovery read it as expired, so it is never
+    /// tried as an untested account.
+    #[test]
+    fn an_aged_agy_login_without_a_refresh_token_reads_as_expired() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let mut state = store.load().unwrap();
+        for label in ["norefresh", "renewable"] {
+            state.accounts.push(Account {
+                provider: Provider::Agy,
+                label: label.into(),
+            });
+        }
+        store.save(&state).unwrap();
+        for (label, refresh) in [("norefresh", ""), ("renewable", "synthetic-r")] {
+            let profile = store.profile(Provider::Agy, label).unwrap();
+            store::json_write(
+                &profile.join(Provider::Agy.auth_file()),
+                &serde_json::json!({"auth_method":"consumer","id_token_email":"one@example.com",
+                    "token":{"access_token":"synthetic-a","refresh_token":refresh,
+                    "expiry":"2020-01-01T00:00:00Z"}}),
+            )
+            .unwrap();
+            let (_, cache) = entry(Provider::Agy, label, 20.0, Some(now() + 3600), now() - 4000);
+            store::json_write(&profile.join("usage-cache.json"), &cache).unwrap();
+        }
+        let entries = entries_from_cache(&store, Provider::Agy).unwrap();
+        let error = |label: &str| {
+            entries
+                .iter()
+                .find(|(a, _)| a.label == label)
+                .and_then(|(_, c)| c.error.clone())
+        };
+        assert_eq!(
+            error("norefresh").as_deref(),
+            Some("agy-usage-access-expired")
+        );
+        assert_eq!(error("renewable"), None);
+        let settings = store::Auto::default();
+        let picked = untested_agy("current", &entries, &settings, now(), None);
+        assert_eq!(picked.map(|a| a.label.as_str()), Some("renewable"));
     }
 
     #[test]
