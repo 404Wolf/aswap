@@ -949,6 +949,18 @@ pub fn reauth(
                 "the new login is a different account; nothing changed (--allow-different replaces it)",
             ));
         }
+        // An unresolved usage-limit reset is keyed by this label: its
+        // reconciliation or verification would read the new account.
+        if provider == Provider::Codex {
+            let log = crate::reset::load(store)?;
+            if log.pending.as_ref().is_some_and(|p| p.label == label)
+                || log.verifying.as_ref().is_some_and(|v| v.label == label)
+            {
+                return Err(Error(
+                    "this profile has an unresolved usage reset; let it finish, or end it with `aswap auto codex reset dismiss`, before signing in another account; nothing changed",
+                ));
+            }
+        }
     }
     // Only the same account's aliases share its login.
     let aliases = if same {
