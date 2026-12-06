@@ -298,11 +298,13 @@ fn another_account_waits_for_a_codex_profiles_unresolved_reset() {
     // then sign in.
     t.ok("same", &["auto", "codex", "reset", "off"]);
     let out = t.ok("same", &["auto", "codex", "reset", "dismiss"]);
+    let said = String::from_utf8_lossy(&out.stdout);
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("one"),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
+        said.contains("codex:one: dropped the unresolved usage reset"),
+        "{said}"
     );
+    // Nothing is sent again, so no key is reused: "(same key)" is retry's.
+    assert!(!said.contains("same key"), "{said}");
     t.ok("other", &["reauth", "codex", "one", "--allow-different"]);
 }
 
