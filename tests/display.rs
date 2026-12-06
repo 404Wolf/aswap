@@ -45,9 +45,47 @@ fn agy_display_keeps_bucket_ids_and_explains_expired_access() {
         assert!(rendered.contains("gemini-5h"));
         assert!(rendered.contains("3p-weekly"));
         assert!(rendered.contains("Agy access token expired"));
-        assert!(rendered.contains("aswap remove agy synthetic && aswap add agy synthetic"));
+        // Never remove/add (it deletes the profile): signing in again
+        // inside a run of this profile saves the new login to it.
+        assert!(rendered.contains(SIGN_IN_AGAIN), "{rendered}");
+        assert!(!rendered.contains("aswap remove"), "{rendered}");
         assert!(rendered.contains("last known quota"));
     }
+}
+
+const SIGN_IN_AGAIN: &str =
+    "sign in to agy again inside: aswap run agy --account synthetic (same Google account)";
+
+/// A revoked agy grant is fixed by signing in again inside a run of the
+/// profile, never by deleting the profile (remove/add).
+#[test]
+fn agy_revoked_login_asks_for_sign_in_in_a_run_not_remove_add() {
+    let c = Cached {
+        error: Some("agy-refresh-invalid-grant".into()),
+        fetched_at: 1000,
+        ..Default::default()
+    };
+    let rendered = display::render(
+        &[Row {
+            provider: "agy",
+            label: "synthetic",
+            active: false,
+            reserved: false,
+            identity: &identity::Identity::default(),
+            duplicates: &[],
+            cached: &c,
+        }],
+        false,
+        100,
+        false,
+        1000,
+    );
+    assert!(
+        rendered.contains("Agy login revoked (invalid_grant)"),
+        "{rendered}"
+    );
+    assert!(rendered.contains(SIGN_IN_AGAIN), "{rendered}");
+    assert!(!rendered.contains("aswap remove"), "{rendered}");
 }
 
 /// An idle account's access token ages out hourly; its refresh token still
