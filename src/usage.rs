@@ -340,6 +340,14 @@ impl Cached {
             "agy-usage-unsupported-version" => "agy-usage-unsupported-version",
             "agy-usage-no-windows" => "agy-usage-no-windows",
             "agy-usage-invalid-response" => "agy-usage-invalid-response",
+            // The quota command itself failed (it never answered): named,
+            // so status says which, never a bare usage-unavailable.
+            "agy-usage-command-failed" => "agy-usage-command-failed",
+            "agy-usage-timeout" => "agy-usage-timeout",
+            "agy-usage-start-failed" => "agy-usage-start-failed",
+            "agy-usage-process-failed" => "agy-usage-process-failed",
+            "agy-usage-output-failed" => "agy-usage-output-failed",
+            "agy-usage-setup-failed" => "agy-usage-setup-failed",
             "http-error" | "usage-http-error" | "refresh-http-error" => "http-error",
             _ => "usage-unavailable",
         };
