@@ -16,7 +16,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "aswap",
-    version,
+    version = env!("ASWAP_VERSION"),
     about = "Private account profiles for Claude Code, Codex CLI, and Antigravity CLI",
     after_long_help = "To reuse a separate Antigravity store, set [stores.agy] in the aswap config.toml. Set root to the absolute account store path, including its final /aswap component when migrating a standalone store. Set private_root to its private state directory (defaults to ~/.local/state/agy-private). ASWAP_AGY_HOME and ASWAP_AGY_PRIVATE_ROOT override those paths. Optional program pins the absolute native agy binary for that store."
 )]

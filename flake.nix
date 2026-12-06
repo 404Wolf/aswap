@@ -17,6 +17,8 @@
           version = "0.2.2-preview.agy.12";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # `aswap --version` names the source revision (build.rs).
+          ASWAP_SOURCE_REV = self.shortRev or self.dirtyShortRev or "dirty";
           # nixpkgs' cargoSetupHook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1
           # (NixOS/nixpkgs 44cddf92c4), which overrides rusqlite's "bundled"
           # feature and links the system SQLite instead.
