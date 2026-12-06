@@ -170,6 +170,25 @@ fn gc_is_disabled_by_default_and_reads_declarative_config() {
             .success()
     );
 }
+/// `aswap --version` names the source revision the build was given, so
+/// two builds of one version number can be told apart (two different
+/// builds both printed preview.agy.11 and hid a regression).
+#[test]
+fn version_names_the_source_revision() {
+    let t = Sandbox::new();
+    let out = t.invoke(&["--version"]);
+    assert!(out.status.success());
+    let rev = option_env!("ASWAP_BUILD_REV").expect("the build stamps a source revision");
+    assert!(!rev.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        format!("aswap {} (rev {rev})", env!("CARGO_PKG_VERSION"))
+    );
+    // The revision a packager passes (the nix flake's self.shortRev) wins.
+    if let Some(given) = option_env!("ASWAP_SOURCE_REV").filter(|r| !r.is_empty()) {
+        assert_eq!(rev, given);
+    }
+}
 #[test]
 fn cli_lifecycle_json_and_waybar_schema() {
     let t = Sandbox::new();
