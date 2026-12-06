@@ -278,7 +278,7 @@ here.
 | D2 name agy read failures | a480019 `agy_read_failures_are_named_not_usage_unavailable` (tests/display.rs) | 08faeec |
 | D3 sign in inside a run, never remove/add | d082124 `agy_revoked_login_asks_for_sign_in_in_a_run_not_remove_add`, `agy_display_keeps_bucket_ids_and_explains_expired_access` | ed4b59d |
 | D1 launch family from the resumed conversation | 8761212 `a_launch_takes_its_family_from_model_else_the_resumed_conversation` (agy) | ebd6395 |
-| D1 option A: unknown family, a partly spent default moves only to fresh room | `an_agy_launch_of_unknown_family_moves_a_partly_spent_default_only_to_fresh_room` (runner; fails with the guard removed) | see head |
+| D1 option A: unknown family, a partly spent default moves only to fresh room | `an_agy_launch_of_unknown_family_moves_a_partly_spent_default_only_to_fresh_room` (runner; fails with the guard removed) | 9e5617e |
 | Build stamp in `--version` | fbac028 cli `version_names_the_source_revision` | 6542bf0 |
 | Push-prep INFO: dismiss wording | 27cdd71 reauth `another_account_waits_for_a_codex_profiles_unresolved_reset` | a29ec8c |
 
