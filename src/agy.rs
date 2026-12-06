@@ -1212,8 +1212,20 @@ pub fn user_turn_since(transcript: &Path, since: std::time::SystemTime) -> bool 
 /// whether the file holds more before them; None if unreadable. A line the
 /// tail's start cuts is dropped; one it starts exactly at is kept.
 fn tail(path: &Path, bytes: u64) -> Option<(String, bool)> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    use std::os::unix::fs::OpenOptionsExt;
+    // Only a regular file, checked on the file opened: never through a
+    // symlink (O_NOFOLLOW), and a FIFO or device neither blocks the open
+    // (O_NONBLOCK) nor is read.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
     let start = len.saturating_sub(bytes);
     // One byte before the tail too: it says whether the tail starts a line.
     file.seek(std::io::SeekFrom::Start(start.saturating_sub(1)))
