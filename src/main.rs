@@ -844,10 +844,12 @@ fn execute(cli: Cli) -> Result<i32> {
                         let _lock = store.lock()?;
                         let dismiss = value_ref == Some("dismiss");
                         let label = aswap::reset::settle_paused(&store, dismiss)?;
-                        let verb = if dismiss { "dropped" } else { "will resend" };
                         let pretty = match &label {
+                            Some(label) if dismiss => {
+                                format!("codex:{label}: dropped the unresolved usage reset")
+                            }
                             Some(label) => format!(
-                                "codex:{label}: {verb} the unresolved usage reset (same key)"
+                                "codex:{label}: will resend the unresolved usage reset (same key)"
                             ),
                             None => "no unresolved Codex usage reset".into(),
                         };
