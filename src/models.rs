@@ -78,7 +78,10 @@ impl Gate {
     pub fn new(provider: Provider, args: &[String]) -> Result<Self> {
         if provider == Provider::Agy {
             return Ok(Self {
-                agy_family: crate::agy::session_model(args).and_then(crate::agy::model_family),
+                agy_family: match crate::agy::current_home() {
+                    Ok(home) => crate::agy::launch_family(args, &home),
+                    Err(_) => crate::agy::session_model(args).and_then(crate::agy::model_family),
+                },
                 ..Self::default()
             });
         }

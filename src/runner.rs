@@ -1724,7 +1724,35 @@ fn launch_choice<'a>(
     pinned: Option<&str>,
     family: Option<crate::agy::Family>,
 ) -> Option<&'a Account> {
-    let _ = family;
+    // agy with no known family: the run may use either, so a default with
+    // room in one family it has a reading of is kept (its run's own limit
+    // notice still decides); only out in every such family does it move.
+    if provider == Provider::Agy
+        && family.is_none()
+        && pinned.is_none()
+        && settings.allows(current, None)
+        && let Some((_, cache)) = entries.iter().find(|(a, _)| a.label == current)
+    {
+        let has_room = |f| {
+            let mut mine = cache.clone();
+            crate::agy::for_family(&mut mine, f);
+            let observed = mine
+                .usage
+                .windows
+                .iter()
+                .any(|w| crate::agy::bucket_family(&w.name) == Some(f));
+            observed
+                && mine.unverified_limits.is_empty()
+                && !agy_out(&mine, at)
+                && mine.used(at).is_none_or(|used| used < settings.threshold)
+        };
+        if [crate::agy::Family::Gemini, crate::agy::Family::ThirdParty]
+            .into_iter()
+            .any(has_room)
+        {
+            return None;
+        }
+    }
     let best = usage::choose(current, entries, settings, at, false, pinned).or_else(|| {
         (pinned.is_none() && provider != Provider::Agy)
             .then(|| usage::prefer_at_launch(current, entries, settings, at))

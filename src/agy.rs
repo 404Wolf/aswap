@@ -115,8 +115,13 @@ pub fn session_model(args: &[String]) -> Option<&str> {
 /// conversation it resumes (`--conversation <id>`, under `home`) last ran.
 /// None when neither says (agy's own default applies).
 pub fn launch_family(args: &[String], home: &Path) -> Option<Family> {
-    let _ = home;
-    session_model(args).and_then(model_family)
+    match session_model(args) {
+        Some(model) => model_family(model),
+        None => conversation_arg(args)
+            .filter(|id| conversation_id(id))
+            .and_then(|id| transcript_model(&transcript(home, id)))
+            .and_then(|model| model_family(&model)),
+    }
 }
 /// The model an agy session last ran: the newest model step (source MODEL)
 /// that names one (it follows an in-session /model). None when the
