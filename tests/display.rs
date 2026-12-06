@@ -344,3 +344,47 @@ fn accounts_sort_by_next_future_window_with_unknown_last() {
         assert!(text.contains("Next reset: unknown"));
     }
 }
+
+/// An agy quota read that failed for a reason of its own (the CLI timed
+/// out, exited non-zero, ...) is named, not shown as a bare
+/// "usage-unavailable" that hides which (incident: a selected profile
+/// showed only "usage-unavailable" over its stale windows).
+#[test]
+fn agy_read_failures_are_named_not_usage_unavailable() {
+    for kind in [
+        "agy-usage-command-failed",
+        "agy-usage-timeout",
+        "agy-usage-start-failed",
+        "agy-usage-process-failed",
+        "agy-usage-output-failed",
+        "agy-usage-setup-failed",
+    ] {
+        let c = Cached {
+            error: Some(kind.into()),
+            fetched_at: 1000,
+            next_poll_at: 1240,
+            ..Default::default()
+        };
+        assert_eq!(c.diagnostic().unwrap()["class"], kind);
+        let rendered = display::render(
+            &[Row {
+                provider: "agy",
+                label: "synthetic",
+                active: true,
+                reserved: false,
+                identity: &identity::Identity::default(),
+                duplicates: &[],
+                cached: &c,
+            }],
+            false,
+            100,
+            false,
+            1000,
+        );
+        assert!(
+            rendered.contains(&format!("usage check failed ({kind}) · retrying in 4m")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("aswap remove"), "{rendered}");
+    }
+}
