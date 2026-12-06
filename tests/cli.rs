@@ -178,7 +178,8 @@ fn version_names_the_source_revision() {
     let t = Sandbox::new();
     let out = t.invoke(&["--version"]);
     assert!(out.status.success());
-    let rev = option_env!("ASWAP_BUILD_REV").expect("the build stamps a source revision");
+    // build.rs always stamps it (a build without one doesn't compile).
+    let rev = env!("ASWAP_BUILD_REV");
     assert!(!rev.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim_end(),

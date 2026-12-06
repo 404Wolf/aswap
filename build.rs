@@ -33,8 +33,7 @@ fn main() {
         })
         .filter(|r| {
             r.len() <= 64
-                && r
-                    .bytes()
+                && r.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
         })
         .unwrap_or_else(|| "unknown".into());
