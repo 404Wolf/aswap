@@ -251,8 +251,8 @@ configuration keep the standalone behavior.
   out too, its notice rejects it for the run. A new `--auto` launch reads no
   quota: from cached readings (judged by the session model's family: its
   `--model`, else the model the conversation it resumes last ran; with
-  neither, a default with room in either family it has a reading of is
-  kept, and its run's own notice decides) it
+  neither, by every bucket, but a default with room left in one family
+  moves only to an account with known room) it
   moves off a default over the threshold or known to be out, and otherwise
   starts on the default. A default is known to be out when its last reading
   showed a bucket spent until a reset still ahead, even after that reading

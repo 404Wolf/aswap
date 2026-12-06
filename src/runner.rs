@@ -1714,7 +1714,9 @@ fn recovery_target<'a>(
 /// a sooner weekly reset alone. A default known to be out without a usable
 /// reading ([`agy_out`]) counts as exhausted: then, as in recovery, the
 /// session may start on an untested account when none with a known reading
-/// has room.
+/// has room. With the run's family unknown, every bucket judges the
+/// default; if it still has room in one family, it moves only to an
+/// account with verified fresh room.
 fn launch_choice<'a>(
     provider: Provider,
     current: &str,
@@ -1724,35 +1726,6 @@ fn launch_choice<'a>(
     pinned: Option<&str>,
     family: Option<crate::agy::Family>,
 ) -> Option<&'a Account> {
-    // agy with no known family: the run may use either, so a default with
-    // room in one family it has a reading of is kept (its run's own limit
-    // notice still decides); only out in every such family does it move.
-    if provider == Provider::Agy
-        && family.is_none()
-        && pinned.is_none()
-        && settings.allows(current, None)
-        && let Some((_, cache)) = entries.iter().find(|(a, _)| a.label == current)
-    {
-        let has_room = |f| {
-            let mut mine = cache.clone();
-            crate::agy::for_family(&mut mine, f);
-            let observed = mine
-                .usage
-                .windows
-                .iter()
-                .any(|w| crate::agy::bucket_family(&w.name) == Some(f));
-            observed
-                && mine.unverified_limits.is_empty()
-                && !agy_out(&mine, at)
-                && mine.used(at).is_none_or(|used| used < settings.threshold)
-        };
-        if [crate::agy::Family::Gemini, crate::agy::Family::ThirdParty]
-            .into_iter()
-            .any(has_room)
-        {
-            return None;
-        }
-    }
     let best = usage::choose(current, entries, settings, at, false, pinned).or_else(|| {
         (pinned.is_none() && provider != Provider::Agy)
             .then(|| usage::prefer_at_launch(current, entries, settings, at))
@@ -1765,8 +1738,39 @@ fn launch_choice<'a>(
     if !agy_out(cache, at) {
         return None;
     }
-    usage::choose(current, entries, settings, at, true, pinned)
-        .or_else(|| untested_agy(current, entries, settings, at, pinned))
+    usage::choose(current, entries, settings, at, true, pinned).or_else(|| {
+        // The run's family unknown (no --model, no resumed conversation)
+        // and the default has room in one family it has a reading of: the
+        // run may well use that family, so it moves only to verified fresh
+        // room, never to an account of unknown quota (which may not run).
+        let partly = family.is_none()
+            && [crate::agy::Family::Gemini, crate::agy::Family::ThirdParty]
+                .into_iter()
+                .any(|f| agy_room_in(cache, f, settings, at));
+        (!partly)
+            .then(|| untested_agy(current, entries, settings, at, pinned))
+            .flatten()
+    })
+}
+
+/// Whether an agy reading shows room in family `f`: it has a bucket of
+/// that family, and that family alone is not out, not over the threshold
+/// and has no unverified limit.
+fn agy_room_in(
+    cache: &usage::Cached,
+    f: crate::agy::Family,
+    settings: &store::Auto,
+    at: u64,
+) -> bool {
+    let mut mine = cache.clone();
+    crate::agy::for_family(&mut mine, f);
+    mine.usage
+        .windows
+        .iter()
+        .any(|w| crate::agy::bucket_family(&w.name) == Some(f))
+        && mine.unverified_limits.is_empty()
+        && !agy_out(&mine, at)
+        && mine.used(at).is_none_or(|used| used < settings.threshold)
 }
 
 /// Whether an agy account is known to be out, with or without a usable
@@ -2767,12 +2771,12 @@ mod wake_tests {
     }
 
     /// A launch whose model family is unknown (no --model, no resumed
-    /// conversation) may run either family: a default with room in one
-    /// family is kept even when the other is spent (incident: Gemini room,
-    /// 3p weekly 100%); its run's own limit notice still decides. Spent in
-    /// every family it has a reading of, it moves as before.
+    /// conversation) is judged by every bucket, so a default spent in one
+    /// family moves (e971008). But while it has room in the other family,
+    /// it moves only to an account with verified fresh room, never to one
+    /// of unknown quota that may not even run (an aged or expired login).
     #[test]
-    fn an_agy_launch_of_unknown_family_keeps_a_default_with_room_in_one_family() {
+    fn an_agy_launch_of_unknown_family_moves_a_partly_spent_default_only_to_fresh_room() {
         let settings = store::Auto::default();
         let ahead = AT + 2 * 86_400;
         let agy = |label: &str, buckets: &[(&str, f64, u64)], fetched: u64| {
@@ -2789,11 +2793,16 @@ mod wake_tests {
                 .collect();
             (account, cache)
         };
-        let room = agy(
-            "room",
-            &[("gemini-weekly", 10.0, ahead), ("3p-weekly", 10.0, ahead)],
-            AT,
-        );
+        let both = |label: &str, used: f64, fetched: u64| {
+            agy(
+                label,
+                &[("gemini-weekly", used, ahead), ("3p-weekly", used, ahead)],
+                fetched,
+            )
+        };
+        let room = both("room", 10.0, AT);
+        let mut untested = both("untested", 10.0, AT - usage::STALE_AFTER - 1);
+        untested.1.error = Some("agy-usage-access-stale".into());
         let pick = |entries: &[(Account, usage::Cached)], family| {
             launch_choice(
                 Provider::Agy,
@@ -2806,15 +2815,13 @@ mod wake_tests {
             )
             .map(|a| a.label.clone())
         };
-        // Fresh: Gemini has room, 3p is spent.
+        // Gemini room, 3p spent (incident shape), fresh or aged with the
+        // Gemini 5h window reset since.
         let split = agy(
             "default",
             &[("gemini-weekly", 40.0, ahead), ("3p-weekly", 100.0, ahead)],
             AT,
         );
-        assert_eq!(pick(&[split.clone(), room.clone()], None), None);
-        // Aged, with the Gemini 5h window reset since (stale, not spent):
-        // still kept; 3p spent until a reset ahead does not decide alone.
         let aged = agy(
             "default",
             &[
@@ -2824,17 +2831,33 @@ mod wake_tests {
             ],
             AT - usage::STALE_AFTER - 1,
         );
-        assert_eq!(pick(&[aged, room.clone()], None), None);
-        // Over the threshold in Gemini, spent in 3p: moves.
-        let both = agy(
-            "default",
-            &[("gemini-weekly", 95.0, ahead), ("3p-weekly", 100.0, ahead)],
-            AT,
+        for default in [split, aged] {
+            // Verified fresh room elsewhere: moves there.
+            assert_eq!(
+                pick(&[default.clone(), room.clone(), untested.clone()], None),
+                Some("room".into())
+            );
+            // Only an account of unknown quota: stays (the run's own notice
+            // decides), never lands on it.
+            assert_eq!(pick(&[default.clone(), untested.clone()], None), None);
+            // A third-party run on it is plainly out: the untested account
+            // is its last resort, as before.
+            let mut third = default.clone();
+            crate::agy::for_family(&mut third.1, crate::agy::Family::ThirdParty);
+            let mut other = untested.clone();
+            crate::agy::for_family(&mut other.1, crate::agy::Family::ThirdParty);
+            assert_eq!(
+                pick(&[third, other], Some(crate::agy::Family::ThirdParty)),
+                Some("untested".into())
+            );
+        }
+        // Spent in every family it has a reading of: the untested account
+        // is the last resort, as before.
+        let spent = both("default", 100.0, AT);
+        assert_eq!(
+            pick(&[spent, untested.clone()], None),
+            Some("untested".into())
         );
-        assert_eq!(pick(&[both, room.clone()], None), Some("room".into()));
-        // Only a 3p reading, spent: no family with known room, moves.
-        let only = agy("default", &[("3p-weekly", 100.0, ahead)], AT);
-        assert_eq!(pick(&[only, room.clone()], None), Some("room".into()));
     }
 
     /// An agy login with no refresh token whose access token has aged out
