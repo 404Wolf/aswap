@@ -2220,6 +2220,43 @@ esac
         assert_eq!(family(&["--conversation", "../../etc"]), None);
     }
 
+    /// A transcript that is not a regular file (a symlink, even to a real
+    /// transcript or /dev/zero, or a FIFO no one writes) names no model
+    /// and never blocks or reads without end.
+    #[test]
+    fn only_a_regular_transcript_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.jsonl");
+        std::fs::write(
+            &real,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"claude-sonnet-4-6"}"#
+                .to_owned()
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(
+            transcript_model(&real).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        let link = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(transcript_model(&link), None);
+        let zero = dir.path().join("zero.jsonl");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert_eq!(transcript_model(&zero), None);
+        let fifo = dir.path().join("fifo.jsonl");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(transcript_model(&fifo)).unwrap());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            None,
+            "a FIFO must not block"
+        );
+    }
+
     #[test]
     fn a_newer_view_login_of_the_same_account_is_adopted() {
         let profile = login("one@example.com", "2026-11-22T02:00:00Z");

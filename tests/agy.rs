@@ -783,6 +783,16 @@ fn an_auto_launch_without_a_model_judges_every_bucket() {
     let (launches, _) = launch_with("launch", "[]");
     assert_eq!(launches[0]["account"], "two");
 }
+/// No --model, but the conversation it resumes last ran a Claude model:
+/// judged by the 3p buckets, where the default has room, so it is kept
+/// (without that transcript every bucket judges it and it moves; see
+/// an_auto_launch_without_a_model_judges_every_bucket).
+#[test]
+fn an_auto_launch_resuming_a_claude_conversation_keeps_a_default_with_third_party_room() {
+    let args = json!(["--conversation", ID]).to_string();
+    let (launches, _) = launch_with("launch-resume-3p", &args);
+    assert_eq!(launches[0]["account"], "one");
+}
 #[test]
 fn an_auto_claude_launch_keeps_a_default_with_third_party_room() {
     let (launches, _) = launch_with("launch", r#"["--model","claude-sonnet-4-6"]"#);
@@ -876,6 +886,19 @@ fn run_child() {
             };
             let profile = store.profile(Provider::Agy, label).unwrap();
             store::json_write(&profile.join("usage-cache.json"), &cache).unwrap();
+        }
+        if mode == "launch-resume-3p" {
+            // The conversation this launch resumes last ran a Claude model.
+            let transcript = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join(".gemini/antigravity-cli/brain")
+                .join(ID)
+                .join(".system_generated/logs/transcript.jsonl");
+            fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            fs::write(
+                &transcript,
+                "{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"model\":\"claude-sonnet-4-6\"}\n",
+            )
+            .unwrap();
         }
         assert!(
             aswap::runner::tick(&store, Provider::Agy, false)
