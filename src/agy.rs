@@ -111,6 +111,13 @@ pub fn session_model(args: &[String]) -> Option<&str> {
     }
     None
 }
+/// The model family an agy launch runs: its `--model`, else the model the
+/// conversation it resumes (`--conversation <id>`, under `home`) last ran.
+/// None when neither says (agy's own default applies).
+pub fn launch_family(args: &[String], home: &Path) -> Option<Family> {
+    let _ = home;
+    session_model(args).and_then(model_family)
+}
 /// The model an agy session last ran: the newest model step (source MODEL)
 /// that names one (it follows an in-session /model). None when the
 /// transcript is missing or names none. Reads the last 256 KiB, or up to
@@ -2171,6 +2178,41 @@ esac
         )
         .unwrap();
         assert!(user_turn_since(&path, since));
+    }
+
+    /// A launch resuming a conversation is judged by the family that
+    /// conversation last ran, when no --model names one; --model wins.
+    #[test]
+    fn a_launch_takes_its_family_from_model_else_the_resumed_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "0b0b0b0b-1111-4222-8333-444455556666";
+        let path = transcript(home.path(), id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"claude-sonnet-4-6"}"#
+                .to_owned()
+                + "\n",
+        )
+        .unwrap();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let family = |a: &[&str]| launch_family(&args(a), home.path());
+        assert_eq!(family(&["--conversation", id]), Some(Family::ThirdParty));
+        assert_eq!(
+            family(&[&format!("--conversation={id}")]),
+            Some(Family::ThirdParty)
+        );
+        assert_eq!(
+            family(&["--conversation", id, "--model", "gemini-3-pro"]),
+            Some(Family::Gemini)
+        );
+        // Unknown: a new conversation, a missing transcript, a malformed id.
+        assert_eq!(family(&[]), None);
+        assert_eq!(
+            family(&["--conversation", "0c0c0c0c-1111-4222-8333-444455556666"]),
+            None
+        );
+        assert_eq!(family(&["--conversation", "../../etc"]), None);
     }
 
     #[test]

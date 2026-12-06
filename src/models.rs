@@ -364,6 +364,10 @@ impl Gate {
             self.agy_family = crate::agy::model_family(&model);
         }
     }
+    /// The agy session's model family, if known.
+    pub fn agy_family(&self) -> Option<crate::agy::Family> {
+        self.agy_family
+    }
     /// agy readings as the session's model family sees them.
     fn project(&self, entries: &mut [(Account, Cached)]) {
         let Some(family) = self.agy_family else {
