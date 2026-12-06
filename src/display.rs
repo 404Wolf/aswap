@@ -125,6 +125,13 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         p = clean(row.provider),
         l = clean(row.label)
     );
+    // agy: signing in again inside a run of this profile saves the new
+    // login to it (the same Google account), keeping the profile; removing
+    // it would delete its label, settings and history.
+    let sign_in = format!(
+        "sign in to agy again inside: aswap run agy --account {} (same Google account)",
+        clean(row.label)
+    );
     Some(match class {
         "refresh-invalid-grant" | "expired-or-invalid-token" => {
             (format!("login expired ({detail})"), Some(readd))
@@ -137,7 +144,7 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
             None,
         ),
         // No refresh token: running the account cannot renew it.
-        "agy-usage-access-expired" => ("Agy access token expired".into(), Some(readd)),
+        "agy-usage-access-expired" => ("Agy access token expired".into(), Some(sign_in)),
         // The refresh token remains; agy renews the access token itself.
         "agy-usage-access-stale" => (
             "Agy access token stale; renews on the next usage check or run".into(),
@@ -146,7 +153,7 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         // A renewal failed without a verdict (network, 5xx, timeout).
         "agy-refresh-unavailable" => (format!("Agy login renewal failed · {retry}"), None),
         // Google refused the saved refresh grant.
-        "agy-refresh-invalid-grant" => ("Agy login revoked (invalid_grant)".into(), Some(readd)),
+        "agy-refresh-invalid-grant" => ("Agy login revoked (invalid_grant)".into(), Some(sign_in)),
         "agy-usage-auth-unavailable" => ("Agy quota access unavailable".into(), Some(readd)),
         "forbidden" => (format!("usage forbidden ({detail}) · {retry}"), None),
         "rate-limited" => match crate::usage::rate_limited_last_known(c, now) {

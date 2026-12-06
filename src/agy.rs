@@ -403,7 +403,8 @@ pub enum Renewal {
     /// The refresh failed for a reason other than a revoked grant
     /// (network, 5xx, timeout, anything unrecognised): retried later.
     Unavailable,
-    /// Google answered invalid_grant: the login needs remove/add. Sticky
+    /// Google answered invalid_grant: the login needs a new sign-in (inside
+    /// `aswap run agy --account <label>`, same account). Sticky
     /// until the profile's login file changes.
     Revoked,
 }

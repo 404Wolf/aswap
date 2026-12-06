@@ -8,6 +8,8 @@
 
 ### Fixed
 - **An agy `--auto` launch no longer starts on a default known to be out.** A launch kept its default whenever the default's reading couldn't be used: older than 10 minutes, or unreadable because its access token aged out, which is an idle machine's usual state. So a default whose last reading showed its weekly bucket spent, with the reset still ahead, was launched on and waited for agy's own notice to move. Such a default, and one whose login can't be renewed (revoked, or no refresh token), now counts as out: the launch moves to an account with known room, or, with none left, to the account of unknown quota with the lowest last-known use (never a revoked or spent one), as a running session already does. Still from cached readings only; a default with room left, or whose spent window has since reset, is kept.
+- **An agy quota read that failed says why.** When agy's quota command itself failed (exited non-zero, timed out, couldn't start or set up its sandbox), `status` showed only "usage check failed (usage-unavailable)" over the old windows, and `status --json` had class `usage-unavailable`. Each failure now has its own class (`agy-usage-command-failed`, `agy-usage-timeout`, `agy-usage-start-failed`, `agy-usage-process-failed`, `agy-usage-output-failed`, `agy-usage-setup-failed`); the backoff is unchanged.
+- **An expired or revoked agy login no longer asks for remove/add.** The hint said `aswap remove agy <label> && aswap add agy <label>`, which deletes the profile. It now asks to sign in again inside `aswap run agy --account <label>` with the same Google account; that login is saved to the profile.
 
 ## 0.2.2-preview.agy.12
 

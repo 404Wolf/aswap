@@ -201,8 +201,11 @@ configuration keep the standalone behavior.
   (live and exit recovery may each renew one), and at most one per Waybar
   refresh. An explicit `aswap status` may renew several, one at a time.
   A launch never renews: it chooses from the readings already
-  cached. A login Google refused (`invalid_grant`) shows as revoked, with
-  remove/add; any other failure shows as "renewal failed" and is retried.
+  cached. A login Google refused (`invalid_grant`), or one with no refresh
+  token, shows as revoked or expired: sign in again inside
+  `aswap run agy --account <label>` with the same Google account, which
+  saves the new login to that profile (never remove/add it); any other
+  failure shows as "renewal failed" and is retried.
 - **Idle logins on a machine nobody watches (opt-in).** Nothing above runs
   by itself on a headless server, so its idle agy logins stay stale until
   someone runs `status`. `aswap auto agy renew-idle` renews every agy login
