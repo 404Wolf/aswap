@@ -100,6 +100,14 @@ impl Provider {
         } else {
             cmd.env(self.env_var(), profile);
         }
+        if self == Self::Claude && std::env::var_os("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG").is_none()
+        {
+            // aswap intentionally resumes conversations across swapped Claude
+            // accounts; suppress Claude Code's cross-account ownership modal
+            // (`tengu_serene_hammock` / `tengu_snuggly_meadow`) unless the
+            // caller explicitly set CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG.
+            cmd.env("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1");
+        }
         // Prevent inherited credentials/config overrides from defeating account isolation.
         for key in [
             "ANTHROPIC_API_KEY",
@@ -1153,4 +1161,108 @@ pub fn remove(store: &Store, provider: Provider, name: &str) -> Result<Vec<Strin
         std::fs::remove_dir_all(profile).safe("cannot remove private profile")?;
     }
     Ok(duplicates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    const DISABLE_ACCOUNT_DIALOG: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
+    const CHILD_CASE_VAR: &str = "ASWAP_PROVIDER_ACCOUNT_DIALOG_CASE";
+
+    fn run_account_dialog_child(case: &str, caller_value: Option<&str>) {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "provider::tests::account_dialog_child",
+                "--nocapture",
+            ])
+            .env(CHILD_CASE_VAR, case)
+            .env_remove(DISABLE_ACCOUNT_DIALOG);
+        if let Some(value) = caller_value {
+            child.env(DISABLE_ACCOUNT_DIALOG, value);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "child test `{case}` failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn account_dialog_child() {
+        let Ok(case) = std::env::var(CHILD_CASE_VAR) else {
+            return;
+        };
+        let profile = Path::new("/synthetic-view");
+        match case.as_str() {
+            "claude_sets_default_when_unset" => {
+                let cmd = Provider::Claude.command(profile);
+                assert_eq!(
+                    cmd.get_envs()
+                        .find(|(key, _)| *key == OsStr::new(DISABLE_ACCOUNT_DIALOG))
+                        .map(|(_, value)| value),
+                    Some(Some(OsStr::new("1"))),
+                );
+                let out = Provider::Claude
+                    .command_with_bin(profile, Some(Path::new("sh")))
+                    .args([
+                        "-c",
+                        "printf %s \"${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-<unset>}\"",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "1");
+            }
+            "claude_preserves_explicit_caller_value" => {
+                let cmd = Provider::Claude.command(profile);
+                assert!(
+                    !cmd.get_envs()
+                        .any(|(key, _)| key == OsStr::new(DISABLE_ACCOUNT_DIALOG)),
+                    "explicit caller value must not be overwritten or removed"
+                );
+                let out = Provider::Claude
+                    .command_with_bin(profile, Some(Path::new("sh")))
+                    .args([
+                        "-c",
+                        "printf %s \"${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-<unset>}\"",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "0");
+            }
+            "non_claude_providers_do_not_set_account_dialog_var" => {
+                for provider in [Provider::Codex, Provider::Agy] {
+                    let cmd = provider.command(profile);
+                    assert!(
+                        !cmd.get_envs()
+                            .any(|(key, _)| key == OsStr::new(DISABLE_ACCOUNT_DIALOG)),
+                        "{provider} must not set {DISABLE_ACCOUNT_DIALOG}"
+                    );
+                }
+            }
+            other => panic!("unknown child case: {other}"),
+        }
+    }
+
+    #[test]
+    fn claude_command_sets_disable_account_dialog_when_unset() {
+        run_account_dialog_child("claude_sets_default_when_unset", None);
+    }
+
+    #[test]
+    fn claude_command_preserves_explicit_disable_account_dialog() {
+        run_account_dialog_child("claude_preserves_explicit_caller_value", Some("0"));
+    }
+
+    #[test]
+    fn non_claude_commands_do_not_set_disable_account_dialog() {
+        run_account_dialog_child("non_claude_providers_do_not_set_account_dialog_var", None);
+    }
 }
