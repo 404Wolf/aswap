@@ -98,6 +98,7 @@
               home.stateVersion = "26.05";
               programs.aswap = {
                 enable = true; syncHost = "synthetic-owner"; autoswitch.claude.enable = true;
+                pollIntervalSeconds = 1800;
                 autoswitch.codex = { enable = true; autoReset = "dry-run"; };
                 syncProfiles = { allow = [ "claude:personal" "codex:personal" ]; deny = [ "codex:personal" ]; };
                 retention = { enable = true; minAge = 3600; archiveDir = "/home/synthetic/retained"; ioPressureLimit = 24.5; };
@@ -185,7 +186,9 @@
               python3 - ${hmPeer.config.xdg.configFile."aswap/config.toml".source} <<'PY'
               import sys, tomllib
               with open(sys.argv[1], "rb") as config:
-                  assert tomllib.load(config)["retention"] == {
+                  settings = tomllib.load(config)
+                  assert settings["polling"] == {"interval_seconds": 1800}
+                  assert settings["retention"] == {
                       "enabled": True, "min_age": 3600, "archive_dir": "/home/synthetic/retained",
                       "dry_run": True, "io_pressure_limit": 24.5,
                   }

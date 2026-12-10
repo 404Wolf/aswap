@@ -374,6 +374,7 @@ pub const MAX_SWITCH_INTERVAL: u64 = 3600;
 pub struct Store {
     pub root: PathBuf,
     pub(crate) sync_policy_path: PathBuf,
+    pub(crate) polling: Polling,
     scope: StoreScope,
 }
 #[derive(Clone)]
@@ -415,6 +416,69 @@ pub struct StoreView {
 struct Config {
     #[serde(default)]
     stores: ProviderStores,
+    #[serde(default)]
+    polling: Polling,
+}
+
+pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 900;
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Polling {
+    #[serde(deserialize_with = "poll_interval")]
+    pub interval_seconds: u64,
+}
+
+impl Default for Polling {
+    fn default() -> Self {
+        Self {
+            interval_seconds: DEFAULT_POLL_INTERVAL_SECONDS,
+        }
+    }
+}
+
+fn poll_interval<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u64, D::Error> {
+    let seconds = u64::deserialize(deserializer)?;
+    if !(60..=86400).contains(&seconds) {
+        return Err(serde::de::Error::custom(
+            "polling.interval_seconds must be between 60 and 86400",
+        ));
+    }
+    Ok(seconds)
+}
+
+#[cfg(test)]
+mod polling_tests {
+    use super::*;
+
+    #[test]
+    fn polling_config_defaults_and_validation() {
+        for text in ["", "[polling]", "[stores]"] {
+            assert_eq!(
+                toml::from_str::<Config>(text)
+                    .unwrap()
+                    .polling
+                    .interval_seconds,
+                900
+            );
+        }
+        assert_eq!(
+            toml::from_str::<Config>("[polling]\ninterval_seconds = 1800")
+                .unwrap()
+                .polling
+                .interval_seconds,
+            1800
+        );
+        for value in ["0", "59", "86401", "-1", "1.5", "\"900\""] {
+            assert!(
+                toml::from_str::<Config>(&format!("[polling]\ninterval_seconds = {value}"))
+                    .is_err()
+            );
+        }
+        assert!(toml::from_str::<Config>("[polling]\ninterval_second = 900").is_err());
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -837,6 +901,7 @@ impl Store {
         Self::open_scoped(root, StoreScope::Standalone)
     }
     fn open_scoped(root: PathBuf, scope: StoreScope) -> Result<Self> {
+        let polling = store_config()?.polling;
         no_links(&root)?;
         // Public checkout must never become an account store, even by accident.
         if root.ancestors().any(|p| p.join(".git").exists()) {
@@ -866,8 +931,14 @@ impl Store {
         Ok(Self {
             root,
             sync_policy_path,
+            polling,
             scope,
         })
+    }
+
+    /// Usage polling cadence loaded from config.toml when the store opens.
+    pub fn poll_interval_seconds(&self) -> u64 {
+        self.polling.interval_seconds
     }
 
     pub fn agy_private_root(&self) -> Option<&Path> {

@@ -313,8 +313,16 @@ is the workspace, which several members share, so Codex aliases share only an
 unforced fresh reading. A Claude alias in its own 429 backoff still adopts a
 sibling's newer success, without a request.
 
+Ordinary usage polling defaults to 900 s; `[polling] interval_seconds` in
+config.toml (60–86400 s) sets the monitor cadence and successful cache
+deadline. The cached `fresh_until` records the successful reading's freshness
+deadline; older caches retain their original 600 s freshness allowance.
+Usage 429s wait at least the configured interval and never shorten Retry-After.
+Explicit refreshes, passed resets and session-limit confirmation retain their
+existing behavior. Settings are loaded when a store opens.
+
 Claude cadence: a login (all its profiles in one store) is asked at most once
-per CLAUDE_USAGE_FLOOR (300 s; TTL is 180 s), forced reads and passed resets
+per CLAUDE_USAGE_FLOOR (300 s), forced reads and passed resets
 included, and never during its usage 429's Retry-After. Every attempt counts,
 a network error too, so a failed read also holds `usage --refresh` for the
 floor. The Retry-After is kept apart from the row's error (`usage_retry_until`),

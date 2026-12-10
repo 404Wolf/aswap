@@ -206,7 +206,7 @@ pub enum Reason {
     Error,
     /// A hard limit seen earlier is missing from the latest reading.
     UnverifiedLimit,
-    /// Older than [`STALE_AFTER`] seconds.
+    /// Past its successful reading's freshness deadline.
     Stale,
     /// A window has passed its reset time since the reading.
     ResetPassed,
@@ -265,6 +265,10 @@ pub struct Cached {
     pub last_attempt: u64,
     pub usage: Usage,
     pub fetched_at: u64,
+    /// Successful observations stay usable for the configured poll interval.
+    /// Old caches retain the original STALE_AFTER freshness allowance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_until: Option<u64>,
     pub next_poll_at: u64,
     pub failures: u32,
     pub error: Option<String>,
@@ -312,6 +316,12 @@ impl UnverifiedLimit {
 }
 
 impl Cached {
+    fn stale(&self, at: u64) -> bool {
+        at > self
+            .fresh_until
+            .unwrap_or_else(|| self.fetched_at.saturating_add(STALE_AFTER))
+    }
+
     pub fn diagnostic(&self) -> Option<serde_json::Value> {
         let error = self.error.as_deref()?;
         let class = match error {
@@ -365,10 +375,7 @@ impl Cached {
         )
     }
     pub fn used(&self, at: u64) -> Option<f64> {
-        if self.error.is_some()
-            || !self.unverified_limits.is_empty()
-            || at.saturating_sub(self.fetched_at) > STALE_AFTER
-        {
+        if self.error.is_some() || !self.unverified_limits.is_empty() || self.stale(at) {
             None
         } else {
             self.usage.used(at)
@@ -383,7 +390,7 @@ impl Cached {
             Reason::NeverFetched
         } else if !self.unverified_limits.is_empty() {
             Reason::UnverifiedLimit
-        } else if at.saturating_sub(self.fetched_at) > STALE_AFTER {
+        } else if self.stale(at) {
             Reason::Stale
         } else if self
             .usage
@@ -965,12 +972,22 @@ pub fn parse_retry_after(header: Option<&str>, at: u64) -> u64 {
         .unwrap_or(0)
 }
 pub fn updated(old: Cached, result: std::result::Result<Usage, Failure>, at: u64) -> Cached {
+    updated_with_interval(old, result, at, store::DEFAULT_POLL_INTERVAL_SECONDS)
+}
+
+fn updated_with_interval(
+    old: Cached,
+    result: std::result::Result<Usage, Failure>,
+    at: u64,
+    interval: u64,
+) -> Cached {
     match result {
         Ok(usage) => {
             let mut entry = Cached {
                 usage,
                 fetched_at: at,
-                next_poll_at: at.saturating_add(TTL),
+                fresh_until: Some(at.saturating_add(interval.max(STALE_AFTER))),
+                next_poll_at: at.saturating_add(interval),
                 last_attempt: at,
                 ..Cached::default()
             };
@@ -982,6 +999,7 @@ pub fn updated(old: Cached, result: std::result::Result<Usage, Failure>, at: u64
             let backoff = 60u64
                 .saturating_mul(1u64 << failures.saturating_sub(1).min(4))
                 .min(900)
+                .max(if e.kind == "http-429" { interval } else { 0 })
                 .max(e.retry_after);
             // A usage 429 says nothing about the login: a profile's own auth
             // failure stays (until its login changes), with the 429's wait.
@@ -1090,7 +1108,12 @@ where
         .account(&state, account.provider, Some(&account.label))
         .is_err()
     {
-        return Ok(updated(snapshot, result, at));
+        return Ok(updated_with_interval(
+            snapshot,
+            result,
+            at,
+            store.poll_interval_seconds(),
+        ));
     }
     let latest = read_cache(&path, force)?;
     // Newest observation wins: a reading stored while this fetch ran (a
@@ -1098,7 +1121,7 @@ where
     if latest.fetched_at > snapshot.fetched_at {
         return Ok(latest);
     }
-    let mut entry = merged(&snapshot, latest, result, at);
+    let mut entry = merged(&snapshot, latest, result, at, store.poll_interval_seconds());
     if auth_failed {
         entry.auth_digest = digest;
     }
@@ -1115,6 +1138,7 @@ pub(crate) fn merged(
     latest: Cached,
     result: std::result::Result<Usage, Failure>,
     at: u64,
+    interval: u64,
 ) -> Cached {
     let changed = serde_json::to_value(snapshot).ok() != serde_json::to_value(&latest).ok();
     let marked = (changed && latest.error.as_deref() == Some("provider-limit")).then(|| {
@@ -1127,7 +1151,7 @@ pub(crate) fn merged(
     });
     let retry_now = changed && latest.next_poll_at < snapshot.next_poll_at;
     let failed = result.is_err();
-    let mut entry = updated(latest, result, at);
+    let mut entry = updated_with_interval(latest, result, at, interval);
     if let Some((error, http_status, retry_after, next_poll_at)) = marked {
         entry.error = error;
         entry.http_status = http_status;
@@ -1334,9 +1358,11 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
         old.next_poll_at = 0;
     }
     if old.error.is_some() && old.retry_after.is_none() {
-        old.next_poll_at = old
-            .next_poll_at
-            .min(old.last_attempt.max(old.fetched_at).saturating_add(900));
+        old.next_poll_at = old.next_poll_at.min(
+            old.last_attempt
+                .max(old.fetched_at)
+                .saturating_add(900.max(store.poll_interval_seconds())),
+        );
     }
     let reset_due = old
         .reset_times()
@@ -1390,7 +1416,10 @@ fn fresh_enough(store: &Store, account: &Account, at: u64, force: bool) -> Resul
         if other.error.is_none()
             && other.fetched_at > old.fetched_at
             && recent(other.fetched_at)
-            && at < other.fetched_at.saturating_add(TTL)
+            && at
+                < other
+                    .fetched_at
+                    .saturating_add(store.poll_interval_seconds())
             && other.used(at).is_some()
         {
             other.preserve_limits(&old);
@@ -1489,7 +1518,11 @@ where
     if latest.fetched_at > snapshot.fetched_at || latest.last_attempt > snapshot.last_attempt {
         return None;
     }
-    store::json_write(&path, &merged(&snapshot, latest, result, at)).ok()?;
+    store::json_write(
+        &path,
+        &merged(&snapshot, latest, result, at, store.poll_interval_seconds()),
+    )
+    .ok()?;
     fresh
 }
 /// `cached_mode_with`, renewing a locally expired Claude login with
@@ -2280,6 +2313,71 @@ mod reason_tests {
     }
 }
 #[cfg(test)]
+mod polling_tests {
+    use super::*;
+
+    fn reading() -> Usage {
+        Usage {
+            windows: vec![Window {
+                name: "five_hour".into(),
+                used_percent: 10.0,
+                resets_at: None,
+                duration_minutes: Some(300),
+                codex_slot: None,
+            }],
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn polling_interval_is_shared_and_keeps_the_cached_reading_usable() {
+        for interval in [store::DEFAULT_POLL_INTERVAL_SECONDS, 1800] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = Store::open(temp.path().join("store")).unwrap();
+            store.polling.interval_seconds = interval;
+            let account = Account {
+                provider: Provider::Claude,
+                label: "synthetic".into(),
+            };
+            let mut state = store.load().unwrap();
+            state.accounts.push(account.clone());
+            store.save(&state).unwrap();
+            let start = 10_000;
+            let first = cached_with(&store, &account, start, |_| Ok(reading())).unwrap();
+            assert_eq!(first.next_poll_at, start + interval);
+            assert_eq!(first.used(start + interval - 1), Some(10.0));
+            assert_eq!(first.reason(start + interval - 1), Reason::Fresh);
+            // A separate store handle uses the persisted deadline.
+            let reopened = Store::open(store.root.clone()).unwrap();
+            cached_with(&reopened, &account, start + interval - 1, |_| {
+                panic!("early poll")
+            })
+            .unwrap();
+            let next = cached_with(&store, &account, start + interval, |_| Ok(reading())).unwrap();
+            assert_eq!(next.fetched_at, start + interval);
+            assert_eq!(
+                crate::reset::monitor_wait(&store, Provider::Claude, start),
+                interval
+            );
+        }
+    }
+
+    #[test]
+    fn polling_429_waits_for_interval_or_longer_retry_after() {
+        for (retry, expected) in [(0, 1800), (60, 1800), (7200, 7200)] {
+            let entry = updated_with_interval(
+                Cached::default(),
+                Err(Failure::http(429, retry)),
+                1000,
+                1800,
+            );
+            assert_eq!(entry.next_poll_at, 1000 + expected);
+            assert_eq!(entry.usage_retry_until, 1000 + expected);
+        }
+    }
+}
+
+#[cfg(test)]
 mod merge_tests {
     use super::*;
 
@@ -2304,7 +2402,7 @@ mod merge_tests {
             ..Cached::default()
         };
         // Nothing changed meanwhile: the fetch's result as is.
-        let plain = merged(&snapshot, snapshot.clone(), Ok(reading(5.0)), at);
+        let plain = merged(&snapshot, snapshot.clone(), Ok(reading(5.0)), at, TTL);
         assert_eq!(plain.used(at), Some(5.0));
         assert_eq!(plain.next_poll_at, at + TTL);
         // The provider reported a limit meanwhile (mark_limited): kept over
@@ -2312,7 +2410,7 @@ mod merge_tests {
         let mut limited = snapshot.clone();
         limited.error = Some("provider-limit".into());
         limited.next_poll_at = at + 2 * TTL;
-        let kept = merged(&snapshot, limited, Ok(reading(5.0)), at);
+        let kept = merged(&snapshot, limited, Ok(reading(5.0)), at, TTL);
         assert_eq!(kept.error.as_deref(), Some("provider-limit"));
         assert_eq!(kept.next_poll_at, at + 2 * TTL);
         // The login rotated meanwhile (credentials_changed lowered the next
@@ -2322,10 +2420,10 @@ mod merge_tests {
         stale.next_poll_at = at + 900;
         let mut rotated = stale.clone();
         rotated.next_poll_at = at;
-        let retried = merged(&stale, rotated, Err(Failure::http(401, 0)), at);
+        let retried = merged(&stale, rotated, Err(Failure::http(401, 0)), at, TTL);
         assert_eq!(retried.next_poll_at, at);
         // Without that, a failure backs off as usual.
-        let backed = merged(&stale, stale.clone(), Err(Failure::http(401, 0)), at);
+        let backed = merged(&stale, stale.clone(), Err(Failure::http(401, 0)), at, TTL);
         assert!(backed.next_poll_at > at);
     }
 }

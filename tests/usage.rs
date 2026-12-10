@@ -164,9 +164,9 @@ fn cache_serializes_fetches_and_backoff_survives_processes() {
     let c = usage::cached_with(&store, &a, 1000, |_| Ok(observation(42.0, 1000).usage)).unwrap();
     assert_eq!(c.used(1000), Some(42.0));
     usage::cached_with(&store, &a, 1179, |_| panic!("cache bypassed")).unwrap();
-    // Past its TTL, but a Claude login waits out its usage floor too.
+    // The old 180-second cadence also stays inside the new polling interval.
     usage::cached_with(&store, &a, 1180, |_| panic!("floor bypassed")).unwrap();
-    let c = usage::cached_with(&store, &a, 1300, |_| {
+    let c = usage::cached_with(&store, &a, 1900, |_| {
         Err(usage::Failure {
             status: Some(429),
             kind: "http-429",
@@ -174,11 +174,11 @@ fn cache_serializes_fetches_and_backoff_survives_processes() {
         })
     })
     .unwrap();
-    assert!(c.next_poll_at >= 4900);
-    assert_eq!(c.used(1300), None);
+    assert!(c.next_poll_at >= 5500);
+    assert_eq!(c.used(1900), None);
     usage::cached_with(&store, &a, 2000, |_| panic!("backoff bypassed")).unwrap();
-    let c = usage::cached_with(&store, &a, 5000, |_| Ok(observation(10.0, 5000).usage)).unwrap();
-    assert_eq!(c.used(5000), Some(10.0));
+    let c = usage::cached_with(&store, &a, 5600, |_| Ok(observation(10.0, 5600).usage)).unwrap();
+    assert_eq!(c.used(5600), Some(10.0));
 }
 #[test]
 fn normalized_provider_usage_and_unknown_values() {
@@ -1084,14 +1084,15 @@ fn duplicate_logins_share_one_fresh_fetch() {
     assert_eq!(shared.used(1010), Some(42.0));
     // Once the login's floor has passed (and the sibling's observation has
     // aged out), the alias fetches for itself.
-    let floor = usage::CLAUDE_USAGE_FLOOR;
-    let own = usage::cached_with(&store, &b, 1000 + floor, |_| {
-        Ok(observation(43.0, 1000 + floor).usage)
+    let interval = store.poll_interval_seconds();
+    let own = usage::cached_with(&store, &b, 1000 + interval, |_| {
+        Ok(observation(43.0, 1000 + interval).usage)
     })
     .unwrap();
-    assert_eq!(own.used(1000 + floor), Some(43.0));
+    assert_eq!(own.used(1000 + interval), Some(43.0));
 
-    let (limit_at, alias_at) = (1000 + 2 * floor, 1000 + 3 * floor);
+    let floor = usage::CLAUDE_USAGE_FLOOR;
+    let (limit_at, alias_at) = (1000 + interval + floor, 1000 + interval + 2 * floor);
     usage::cached_mode_with(&store, &a, limit_at, true, |_| {
         Ok(weekly(100.0, Some(90_000), limit_at).usage)
     })
@@ -1407,7 +1408,7 @@ fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
         Err(usage::Failure::http(429, 300))
     };
     let first = usage::cached_with(&store, &account("first"), 1000, limited).unwrap();
-    assert_eq!(first.next_poll_at, 1300);
+    assert_eq!(first.next_poll_at, 1900);
     // The alias honours the login's Retry-After: no second request, and its
     // own row says why, with the same retry time.
     let alias = usage::cached_with(&store, &account("alias"), 1010, limited).unwrap();
@@ -1418,7 +1419,7 @@ fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
     );
     assert_eq!(alias.http_status, Some(429));
     assert_eq!(alias.retry_after, Some(300));
-    assert_eq!(alias.next_poll_at, 1300);
+    assert_eq!(alias.next_poll_at, 1900);
     assert_eq!(alias.diagnostic().unwrap()["class"], "rate-limited");
     // Stored per profile: a later read of the alias keeps waiting.
     usage::cached_with(&store, &account("alias"), 1200, limited).unwrap();
@@ -1433,17 +1434,17 @@ fn a_rate_limited_login_is_not_polled_again_through_its_alias() {
     // Once Retry-After has passed, the login is polled once more.
     let ok = |_: &std::path::Path| {
         calls.set(calls.get() + 1);
-        Ok(observation(20.0, 1300).usage)
+        Ok(observation(20.0, 1900).usage)
     };
-    usage::cached_with(&store, &account("alias"), 1300, ok).unwrap();
+    usage::cached_with(&store, &account("alias"), 1900, ok).unwrap();
     assert_eq!(calls.get(), 3);
-    let first = usage::cached_with(&store, &account("first"), 1305, ok).unwrap();
+    let first = usage::cached_with(&store, &account("first"), 1905, ok).unwrap();
     assert_eq!(
         calls.get(),
         3,
         "the first profile adopts its alias's reading"
     );
-    assert_eq!(first.used(1305), Some(20.0));
+    assert_eq!(first.used(1905), Some(20.0));
     assert_eq!(first.error, None);
 }
 
@@ -1465,13 +1466,13 @@ fn forced_reads_of_aliases_poll_one_login_once() {
     let row = usage::cached_mode_with(&store, &alias, 2003, true, e.fetch()).unwrap();
     assert_eq!(e.calls(), 2);
     assert_eq!(row.http_status, Some(429));
-    assert_eq!(row.next_poll_at, 2120);
+    assert_eq!(row.next_poll_at, 2900);
     // Once the floor (and the Retry-After) has passed, a forced read asks.
-    e.answer(Ok(observation(40.0, 2300).usage));
+    e.answer(Ok(observation(40.0, 2900).usage));
     usage::cached_mode_with(
         &store,
         &alias,
-        2000 + usage::CLAUDE_USAGE_FLOOR,
+        2000 + store.poll_interval_seconds(),
         true,
         e.fetch(),
     )
@@ -1653,9 +1654,12 @@ fn codex_members_of_one_workspace_share_no_429_and_no_forced_read() {
     );
     // Pre-existing (not changed here): an unforced read adopts the other
     // member's fresh success.
-    let one = usage::cached_with(&store, &codex("one"), 1020 + usage::TTL, |_| {
-        panic!("pre-existing success sharing changed")
-    })
+    let one = usage::cached_with(
+        &store,
+        &codex("one"),
+        1020 + store.poll_interval_seconds(),
+        |_| panic!("pre-existing success sharing changed"),
+    )
     .unwrap();
     assert_eq!(one.used(1025 + 10), Some(30.0));
 }
@@ -2205,7 +2209,7 @@ fn a_401_is_sticky_until_the_credential_changes() {
     assert_eq!(e.calls(), 2);
     assert_eq!(row.error.as_deref(), Some("http-401"), "a 429 hid the 401");
     assert_eq!(row.http_status, Some(401));
-    assert!(row.next_poll_at >= 2600);
+    assert!(row.next_poll_at >= 2900);
     // The same credential: the 401 stays.
     {
         let _lock = store.lock().unwrap();
@@ -2219,10 +2223,10 @@ fn a_401_is_sticky_until_the_credential_changes() {
     let row = usage::cached_with(&store, &a, 2200, |_| panic!("Retry-After")).unwrap();
     assert_ne!(row.http_status, Some(401), "a changed login kept its 401");
     assert_ne!(row.error.as_deref(), Some("http-401"));
-    e.answer(Ok(observation(10.0, 2600).usage));
-    let row = usage::cached_with(&store, &a, 2600, e.fetch()).unwrap();
+    e.answer(Ok(observation(10.0, 2900).usage));
+    let row = usage::cached_with(&store, &a, 2900, e.fetch()).unwrap();
     assert_eq!(e.calls(), 3);
-    assert_eq!(row.used(2600), Some(10.0));
+    assert_eq!(row.used(2900), Some(10.0));
     // credentials_changed on a changed login clears a 401 at once.
     e.answer(Err(usage::Failure::http(401, 0)));
     usage::cached_mode_with(&store, &a, 5000, true, e.fetch()).unwrap();

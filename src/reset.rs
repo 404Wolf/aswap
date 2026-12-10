@@ -1565,9 +1565,8 @@ pub fn verify_due(store: &Store, provider: Provider) -> Option<u64> {
 /// Seconds the monitor sleeps before its next tick: its usual interval, or
 /// less when a post-reset re-read is due sooner.
 pub fn monitor_wait(store: &Store, provider: Provider, at: u64) -> u64 {
-    verify_due(store, provider).map_or(usage::TTL, |due| {
-        due.saturating_sub(at).clamp(1, usage::TTL)
-    })
+    let interval = store.poll_interval_seconds();
+    verify_due(store, provider).map_or(interval, |due| due.saturating_sub(at).clamp(1, interval))
 }
 
 pub fn log_path(store: &Store) -> PathBuf {
@@ -4212,7 +4211,10 @@ mod tests {
         assert_eq!((v.label.as_str(), v.next_at), ("six", 0));
         // Resets off: no tick would run it, so the usual interval.
         assert_eq!(verify_due(&store, Provider::Codex), None);
-        assert_eq!(monitor_wait(&store, Provider::Codex, now), usage::TTL);
+        assert_eq!(
+            monitor_wait(&store, Provider::Codex, now),
+            store.poll_interval_seconds()
+        );
         {
             let _lock = store.lock().unwrap();
             let mut state = store.load().unwrap();
@@ -4221,7 +4223,10 @@ mod tests {
         }
         assert_eq!(verify_due(&store, Provider::Codex), Some(0));
         assert_eq!(monitor_wait(&store, Provider::Codex, now), 1);
-        assert_eq!(monitor_wait(&store, Provider::Claude, now), usage::TTL);
+        assert_eq!(
+            monitor_wait(&store, Provider::Claude, now),
+            store.poll_interval_seconds()
+        );
         // A follower doesn't run it either.
         let coordination = store.root.join("coordination.json");
         store::json_write(
@@ -4229,7 +4234,10 @@ mod tests {
             &serde_json::json!({"host": "synthetic-owner"}),
         )
         .unwrap();
-        assert_eq!(monitor_wait(&store, Provider::Codex, now), usage::TTL);
+        assert_eq!(
+            monitor_wait(&store, Provider::Codex, now),
+            store.poll_interval_seconds()
+        );
         std::fs::remove_file(&coordination).unwrap();
         append(
             &store,
@@ -4241,7 +4249,10 @@ mod tests {
         )
         .unwrap();
         assert!(load(&store).unwrap().verifying.is_none());
-        assert_eq!(monitor_wait(&store, Provider::Codex, now), usage::TTL);
+        assert_eq!(
+            monitor_wait(&store, Provider::Codex, now),
+            store.poll_interval_seconds()
+        );
     }
 
     #[test]
@@ -4281,7 +4292,10 @@ mod tests {
         tick(&store, Provider::Codex).unwrap();
         tick(&store, Provider::Codex).unwrap();
         assert_eq!(verify_due(&store, Provider::Codex), None);
-        assert_eq!(monitor_wait(&store, Provider::Codex, now), usage::TTL);
+        assert_eq!(
+            monitor_wait(&store, Provider::Codex, now),
+            store.poll_interval_seconds()
+        );
         let journal = std::fs::read_to_string(journal_path(&store)).unwrap();
         assert_eq!(journal.matches("\"unverified\"").count(), 1, "{journal}");
         assert!(journal.contains("account removed"));

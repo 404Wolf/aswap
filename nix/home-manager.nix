@@ -130,6 +130,11 @@ in {
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       description = "The aswap package to install.";
     };
+    pollIntervalSeconds = mkOption {
+      type = types.nullOr (types.ints.between 60 86400);
+      default = null;
+      description = "Usage polling interval in seconds. Null leaves config.toml unmanaged unless retention is enabled; aswap defaults to 900 seconds. Claude retains its 300-second minimum between usage requests.";
+    };
     autoswitch = {
       claude = mkOption { type = types.submodule providerOptions; default = {}; };
       codex = mkOption { type = types.submodule providerOptions; default = {}; };
@@ -275,8 +280,10 @@ in {
     xdg.configFile."aswap/sync-policy.json" = mkIf (cfg.syncProfiles != null) {
       text = builtins.toJSON cfg.syncProfiles;
     };
-    xdg.configFile."aswap/config.toml" = mkIf cfg.retention.enable {
-      source = (pkgs.formats.toml {}).generate "aswap-config.toml" {
+    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null) {
+      source = (pkgs.formats.toml {}).generate "aswap-config.toml" (lib.optionalAttrs (cfg.pollIntervalSeconds != null) {
+        polling.interval_seconds = cfg.pollIntervalSeconds;
+      } // lib.optionalAttrs cfg.retention.enable {
         retention = {
           enabled = true;
           min_age = cfg.retention.minAge;
@@ -287,7 +294,7 @@ in {
         } // lib.optionalAttrs (cfg.retention.legacyHomes != {}) {
           legacy_homes = cfg.retention.legacyHomes;
         };
-      };
+      });
     };
     systemd.user.services = lib.mapAttrs' (provider: settings:
       lib.nameValuePair "aswap-${provider}" (serviceFor provider settings)
