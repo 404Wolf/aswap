@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Claude usage polling migrated off direct HTTP to the official `claude` CLI**
+  (`claude --safe-mode -p /usage --output-format stream-json --verbose
+  --no-session-persistence --strict-mcp-config --no-chrome` in an isolated
+  per-account access-only sandbox). Direct provider HTTP usage API calls are
+  permanently banned in `AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, and enforced by
+  `tests/no_direct_http_usage.rs`. Codex (`codex app-server`) and Agy
+  (`agy -p /usage`) retain their CLI transports, with process-group cleanup
+  (`setsid` + `PR_SET_PDEATHSIG`) on both Claude and Codex pollers.
 - Usage polling defaults to 15 minutes and is configurable with
   `[polling] interval_seconds` in `config.toml`, or Home Manager's
   `programs.aswap.pollIntervalSeconds` (60–86400 seconds). Monitors and

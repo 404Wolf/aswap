@@ -58,6 +58,31 @@ Keychain support. No keychain inspection is needed for development.
 
 ## Implementation boundaries
 
+### PERMANENT RULE: No direct provider HTTP usage API calls
+
+`aswap` is **permanently banned** from directly calling any provider HTTP
+usage, quota, account, or billing API endpoint (such as
+`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`, or
+`claude.ai/api/...`). All usage polling MUST go through the official provider
+CLI inside an isolated per-account access-only sandbox:
+
+- **Claude**: `claude --safe-mode -p /usage --output-format stream-json --verbose --no-session-persistence --strict-mcp-config --no-chrome` (`src/claude_usage.rs`), parsing the CLI's structured `usage_report.rate_limits.limits` twin with text/ANSI fallback for older CLI builds.
+- **Codex**: `codex app-server --listen stdio://` JSON-RPC `account/rateLimits/read` (`src/usage.rs`), with initialize/initialized handshake.
+- **Agy**: `agy -p /usage --output-format json` (`src/agy.rs`), zero-turn print mode.
+
+Every spawned CLI poller receives only the profile's access token (never the
+refresh token), a strict wall-clock timeout, and `PR_SET_PDEATHSIG(SIGKILL)`:
+- Claude (`src/claude_usage.rs`): `env_clear()`, disposable `0700` `HOME` + XDG/temp tree (deleted on drop), `setsid()` process group, and non-reaping `waitid(WNOWAIT)` + `-pgid SIGKILL` cleanup on normal exit, timeout, and drop.
+- Codex (`src/usage.rs`): disposable `0700` `CODEX_HOME` (deleted on drop), `setsid()` process group, and `-pgid SIGKILL` cleanup on drop.
+- Agy (`src/agy.rs`): `env_clear()`, disposable `0700` `HOME` + XDG/temp tree (deleted on drop), and `PR_SET_PDEATHSIG(SIGKILL)`.
+Raw stdout, stderr, and sandbox debug logs never enter errors, caches, or logs.
+
+The **only** permitted HTTP client in `src/` is OAuth token refresh in
+`src/refresh.rs` (`https://platform.claude.com/v1/oauth/token` and
+`https://auth.openai.com/oauth/token`), which requires single-owner locking and
+atomic pending-sidecar crash recovery. `tests/no_direct_http_usage.rs` enforces
+this boundary automatically in `cargo test` and `nix flake check`.
+
 Store data only below XDG_DATA_HOME/aswap, with validated labels instead
 of email-based paths, private directories and files, a process-wide store
 lock and independent per-session liveness records. Metadata and secret bytes are separate;

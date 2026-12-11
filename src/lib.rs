@@ -1,6 +1,7 @@
 //! Linux account profiles. Secret bytes never implement Debug or Serialize.
 pub mod agy;
 pub mod agy_keeper;
+pub mod claude_usage;
 pub mod provider;
 pub mod store;
 

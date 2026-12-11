@@ -87,6 +87,12 @@ fn window_name(provider: &str, name: &str, duration: Option<u64>) -> String {
         ("seven_day", _) => "weekly".into(),
         ("seven_day_opus", _) => "weekly opus".into(),
         ("seven_day_sonnet", _) => "weekly sonnet".into(),
+        (other, _) if other.starts_with("seven_day_") => {
+            format!(
+                "weekly {}",
+                clean(&other["seven_day_".len()..]).replace('_', " ")
+            )
+        }
         (_, Some(10080)) => "weekly".into(),
         ("primary" | "secondary", None) => "quota".into(),
         (_, Some(n)) if n % 1440 == 0 => format!("{}d window", n / 1440),

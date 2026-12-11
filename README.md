@@ -530,10 +530,13 @@ identity hints, so don't parse it.
 
 ## Usage polling
 
-Ordinary usage checks default to once every **15 minutes per account**. The
-monitor, Waybar and running sessions share the same on-disk cache. Configure
-the interval in `$XDG_CONFIG_HOME/aswap/config.toml` (usually
-`~/.config/aswap/config.toml`):
+Ordinary usage checks default to once every **15 minutes per account**. Every
+provider is polled exclusively through its official CLI inside an isolated
+per-account access-only sandbox (`claude --safe-mode -p /usage`,
+`codex app-server`, `agy -p /usage`); direct provider HTTP usage API calls are
+permanently banned. The monitor, Waybar and running sessions share the same
+on-disk cache. Configure the interval in `$XDG_CONFIG_HOME/aswap/config.toml`
+(usually `~/.config/aswap/config.toml`):
 
 ```toml
 [polling]
