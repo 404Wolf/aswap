@@ -3075,7 +3075,11 @@ mod wake_tests {
         let usable = usage::updated(usage::Cached::default(), Ok(full(80.0)), AT - 120);
         write_cache(&third, &usable);
         assert_eq!(select(&rejected).as_deref(), Some("chatgpt3"));
-        let stale = usage::updated(usage::Cached::default(), Ok(full(80.0)), AT - 601);
+        let stale = usage::updated(
+            usage::Cached::default(),
+            Ok(full(80.0)),
+            AT - store::DEFAULT_POLL_INTERVAL_SECONDS - 1,
+        );
         write_cache(&third, &stale);
         assert_eq!(select(&rejected).as_deref(), Some("chatgpt1"));
 

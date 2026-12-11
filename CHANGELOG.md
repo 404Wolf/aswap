@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Usage polling defaults to 15 minutes and is configurable with
+  `[polling] interval_seconds` in `config.toml`, or Home Manager's
+  `programs.aswap.pollIntervalSeconds` (60–86400 seconds). Monitors and
+  usage-cache writes use the setting; successful readings remain usable for
+  that interval and usage 429s wait at least that long. Longer Retry-After
+  deadlines, Claude's five-minute request floor, credential renewal and
+  session-limit confirmation are preserved.
+
 ### Added
 - **A one-shot agy call from a script fails over cleanly** (`aswap run agy --auto -- -p ...` with piped input or output). It used to run in a PTY, which echoed piped input into the output, turned `\n` into `\r\n`, merged stderr into stdout and passed agy's own terminal query (`ESC[>c`) to the caller; and on a 429 the restart dropped the prompt and resumed the conversation interactively, so the call never failed over. Such a call now runs agy on plain pipes, in its own process group, copying stdout and stderr through unchanged and scanning both for agy's quota notices; piped input reaches agy as it arrives (an open, silent stdin never holds it back), and up to 16 MiB is kept. A limit hit before any answer runs the same call, with the same input, on the next account (repeating whatever agy did silently before the limit); once the answer has begun, or if the input didn't end or was larger, the call ends with agy's own failure. Stopping the call TERMs agy and its children, then KILLs what is left after 2 s. Interactive sessions, and one-shot calls in a terminal, keep the PTY.
 - **An opt-in idle renewal pass for agy logins** (`aswap auto agy renew-idle`; Home Manager `programs.aswap.agyRenewIdle.enable`, every 15 minutes, off by default). On a machine with no Waybar and no one running `status`, an idle agy login went stale after an hour and its quota stayed unknown. The pass renews every agy login that expires within 20 minutes and that no session runs, with agy's prompt-free refresh, one at a time under the usual locks and the 10-minute per-account cooldown, then reads its usage. A renewal that keeps failing waits twice as long after each failure in a row (up to 4 hours), whoever asks. A login received from a refresh owner is never renewed by a usage check or the pass (only its owner renews it, so one login never renews on two hosts); nothing is received yet, since agy logins aren't shared. A follower's own agy logins keep renewing.

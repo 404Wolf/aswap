@@ -528,6 +528,33 @@ identity hints, so don't parse it.
 
 [DESIGN.md](DESIGN.md) has the details.
 
+## Usage polling
+
+Ordinary usage checks default to once every **15 minutes per account**. The
+monitor, Waybar and running sessions share the same on-disk cache. Configure
+the interval in `$XDG_CONFIG_HOME/aswap/config.toml` (usually
+`~/.config/aswap/config.toml`):
+
+```toml
+[polling]
+interval_seconds = 900
+```
+
+The accepted range is 60–86400 seconds. Home Manager users can set
+`programs.aswap.pollIntervalSeconds = 900;`. Restart monitors and start new
+sessions to load a changed setting; existing processes retain their setting.
+An already cached deadline remains in effect until the next successful read.
+
+Usage-endpoint 429s wait at least this interval, or longer if backoff or
+`Retry-After` requires it. A successful observation remains usable until its
+next scheduled poll (with the existing ten-minute freshness allowance for
+shorter intervals); an error or a passed quota reset still invalidates it.
+Explicit `usage --refresh`, passed quota resets and session-limit confirmation
+can request an earlier reading. Claude still enforces its five-minute minimum
+between ordinary/forced usage requests and its usage-429 cooldown across aliases.
+Credential renewal and session-limit detection keep their existing cadence.
+`aswap list` only reads the cache and never polls providers.
+
 ## Runtime retention
 
 Runtime retention is off by default. Enable it in
