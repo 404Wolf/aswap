@@ -342,6 +342,14 @@ impl Cached {
             "owner-profile-missing" => "owner-profile-missing",
             "claude-login-expired" => "claude-login-expired",
             "claude-access-stale" => "claude-access-stale",
+            "claude-cli-start-failed" => "claude-cli-start-failed",
+            "claude-cli-timeout" => "claude-cli-timeout",
+            "claude-cli-failed" => "claude-cli-failed",
+            "claude-usage-no-windows" => "claude-usage-no-windows",
+            "claude-usage-invalid-response" => "claude-usage-invalid-response",
+            "claude-usage-unavailable" => "claude-usage-unavailable",
+            "claude-usage-setup-failed" => "claude-usage-setup-failed",
+            "claude-usage-output-failed" => "claude-usage-output-failed",
             "agy-usage-access-expired" => "agy-usage-access-expired",
             "agy-usage-access-stale" => "agy-usage-access-stale",
             "agy-refresh-unavailable" => "agy-refresh-unavailable",
@@ -371,7 +379,7 @@ impl Cached {
                 _ => None,
             });
         Some(
-            serde_json::json!({"class":class,"http_status":status,"retry_after_seconds":self.retry_after,"source":if error.starts_with("refresh-"){"oauth-refresh"}else if error.starts_with("codex-"){"codex-app-server"}else{"usage"}}),
+            serde_json::json!({"class":class,"http_status":status,"retry_after_seconds":self.retry_after,"source":if error.starts_with("refresh-"){"oauth-refresh"}else if error.starts_with("codex-"){"codex-app-server"}else if error.starts_with("claude-cli-"){"claude-cli"}else{"usage"}}),
         )
     }
     pub fn used(&self, at: u64) -> Option<f64> {
@@ -694,7 +702,7 @@ impl Failure {
             },
         }
     }
-    fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self {
             status: None,
             kind: "usage-unavailable",
@@ -705,6 +713,15 @@ impl Failure {
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
+        if let Ok(pgid) = libc::pid_t::try_from(self.0.id())
+            && pgid > 0
+        {
+            // SAFETY: `self.0` has not been waited/reaped yet, so its PGID
+            // (established via `setsid()` in `pre_exec`) cannot be recycled.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -753,6 +770,25 @@ pub(crate) fn codex_request_within(
 ) -> Result<Value> {
     let mut command = Provider::Codex.command(profile);
     command.args(overrides);
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: `setsid`, `prctl`, `getppid`, and `_exit` are async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = Process(
         command
             .args(["app-server", "--listen", "stdio://"])
@@ -900,7 +936,7 @@ fn fetch_with_agy_program(
             failure
         });
     }
-    fetch_claude_with(profile, request_claude)
+    crate::claude_usage::fetch_claude(profile)
 }
 /// A temporary Codex home holding only the profile's access token: an
 /// app-server started there cannot rotate auth behind a running CLI.
@@ -912,53 +948,6 @@ pub(crate) fn access_only_home(account: &Account, profile: &Path) -> Result<temp
         &crate::refresh::access_only(account.provider, &auth),
     )?;
     Ok(temporary)
-}
-fn fetch_claude_with<F>(profile: &Path, request: F) -> std::result::Result<Usage, Failure>
-where
-    F: FnOnce(&str) -> std::result::Result<Value, Failure>,
-{
-    let auth: Value = store::json_read(&profile.join(Provider::Claude.auth_file()))
-        .map_err(|_| Failure::unavailable())?;
-    let token = auth
-        .pointer("/claudeAiOauth/accessToken")
-        .and_then(Value::as_str)
-        .ok_or(Failure::unavailable())?;
-    parse_claude(&request(token)?).map_err(|_| Failure::unavailable())
-}
-fn request_claude(token: &str) -> std::result::Result<Value, Failure> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| Failure::unavailable())?;
-    let response = client
-        .get("https://api.anthropic.com/api/oauth/usage")
-        .bearer_auth(token)
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("User-Agent", "aswap/0.1")
-        .send()
-        .map_err(|_| Failure::new("network"))?;
-    if !response.status().is_success() {
-        let retry_after = parse_retry_after(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok()),
-            now(),
-        );
-        return Err(Failure::http(response.status().as_u16(), retry_after));
-    }
-    let mut body = Vec::new();
-    use std::io::Read;
-    response
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| Failure::unavailable())?;
-    if body.len() > 1024 * 1024 {
-        return Err(Failure::unavailable());
-    }
-    let v: Value = serde_json::from_slice(&body).map_err(|_| Failure::unavailable())?;
-    Ok(v)
 }
 pub fn parse_retry_after(header: Option<&str>, at: u64) -> u64 {
     header
@@ -1622,11 +1611,13 @@ mod reset_read_tests {
         assert!(!reset_read_due(&failed, Some(AT), AT));
         // And a provider's Retry-After holds over everything: a usage 429
         // as `updated` records it (Retry-After in seconds, held until
-        // `usage_retry_until`), then aswap's own limit mark on top.
+        // `usage_retry_until`, at least the default poll interval), then
+        // aswap's own limit mark on top.
         let mut failure = Failure::new("http-429");
         failure.status = Some(429);
         failure.retry_after = 600;
         let throttled = updated(fresh.clone(), Err(failure), AT - 5);
+        let default_wait = store::DEFAULT_POLL_INTERVAL_SECONDS;
         for c in [
             throttled.clone(),
             Cached {
@@ -1636,13 +1627,27 @@ mod reset_read_tests {
         ] {
             assert!(!reset_read_due(&c, Some(AT), AT), "{c:?}");
             assert!(!reset_read_due(&c, None, AT + 590), "{c:?}");
+            assert!(!reset_read_due(&c, None, AT + default_wait - 10), "{c:?}");
         }
-        // Once it has passed, aswap's mark is read again.
+        // Once the configured interval has passed, aswap's mark is read again.
         let marked_after = Cached {
             error: Some("provider-limit".into()),
             ..throttled
         };
-        assert!(reset_read_due(&marked_after, None, AT + 600));
+        assert!(reset_read_due(&marked_after, None, AT + default_wait));
+        // A Retry-After longer than the default interval also holds until it passes.
+        failure.retry_after = default_wait + 300;
+        let longer = updated(fresh, Err(failure), AT - 5);
+        let marked_longer = Cached {
+            error: Some("provider-limit".into()),
+            ..longer
+        };
+        assert!(!reset_read_due(&marked_longer, None, AT + default_wait));
+        assert!(reset_read_due(
+            &marked_longer,
+            None,
+            AT + default_wait + 300
+        ));
     }
 }
 pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cached> {
@@ -1924,10 +1929,29 @@ pub fn credentials_changed(store: &Store, account: &Account) -> Result<()> {
 #[cfg(test)]
 mod isolation_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
     #[test]
     fn profile_credentials_and_caches_are_isolated() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path().join("store")).unwrap();
+        let fake = temp.path().join("fake-claude");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nset -eu\n\
+             if grep -q '\"synthetic-token-0\"' \"$CLAUDE_CONFIG_DIR/.credentials.json\"; then\n\
+               pct=10\n\
+             elif grep -q '\"synthetic-token-1\"' \"$CLAUDE_CONFIG_DIR/.credentials.json\"; then\n\
+               pct=40\n\
+             else\n\
+               exit 1\n\
+             fi\n\
+             printf '{\"type\":\"assistant\",\"local_command_run\":{\"command\":\"usage\",\"args\":\"\"},\"usage_report\":{\"rate_limits\":{\"limits\":[{\"kind\":\"session\",\"group\":\"session\",\"percent\":%s,\"resets_at\":null,\"scope\":null},{\"kind\":\"weekly_all\",\"group\":\"weekly\",\"percent\":99,\"resets_at\":null,\"scope\":null}]}}}\\n' \"$pct\"\n\
+             printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":0,\"local_command\":\"usage\",\"result\":\"ok\"}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
         let accounts: Vec<_> = ["one", "two"]
             .map(|label| Account {
                 provider: Provider::Claude,
@@ -1943,11 +1967,14 @@ mod isolation_tests {
             store::json_write(&profile.join(".credentials.json"), &serde_json::json!({"claudeAiOauth":{"accessToken":format!("synthetic-token-{index}")}})).unwrap();
             let cached = cached_with(&store, account, 1000, |path| {
                 assert_eq!(path, profile);
-                fetch_claude_with(path, |token| {
-                    assert_eq!(token, format!("synthetic-token-{index}"));
-                    Ok(serde_json::json!({"five_hour":{"utilization":10.0 + index as f64 * 30.0}, "seven_day":{"utilization":99}}))
-                })
-            }).unwrap();
+                crate::claude_usage::fetch_claude_with_options(
+                    path,
+                    Some(&fake),
+                    Duration::from_secs(5),
+                    1000,
+                )
+            })
+            .unwrap();
             assert_eq!(
                 cached.usage.windows[0].used_percent,
                 10.0 + index as f64 * 30.0
