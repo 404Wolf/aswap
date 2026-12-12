@@ -78,7 +78,22 @@ fn shared_config(config: &Value) -> Value {
             .collect(),
     )
 }
+/// Runtime lock files and directories (such as Claude Code's `proper-lockfile`
+/// `.storage-write.lock` and `mcp-refresh-*.lock*`, `daemon.lock`,
+/// `scheduled_tasks.lock`, `history.jsonl.lock`) are transient per-process
+/// coordination artifacts and must never be linked or copied into launch views
+/// or merged back into the shared provider home.
+pub(crate) fn is_lock_entry(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name == ".storage-write"
+        || name.ends_with(".lock")
+        || name.contains(".lock.")
+        || name.ends_with(".lockfile")
+}
 pub(crate) fn private(provider: Provider, name: &OsStr) -> bool {
+    if is_lock_entry(name) {
+        return true;
+    }
     let name = name.to_string_lossy();
     // agy's directory holds its login; its view's plugin secrets too.
     if provider == Provider::Agy && matches!(name.as_ref(), crate::agy::APP | ".config") {
@@ -346,18 +361,173 @@ fn merge_missing(source: &Value, dest: &mut Value) {
 /// tokens) beside the account login in .credentials.json. It belongs to the
 /// user, not to the account: one store-wide record feeds every launch view and
 /// survives account switches, and native logins, registrations and rotations
-/// in a view merge back into it. aswap never refreshes MCP tokens, so views
-/// keep their MCP refresh tokens exactly as a native Claude home would.
+/// in a view merge back into it atomically per server and push immediately to
+/// every live Claude view. aswap never refreshes MCP tokens, so views keep
+/// their MCP refresh tokens exactly as a native Claude home would.
 const MCP_OAUTH: &str = "mcpOAuth";
-fn mcp_record(store: &Store) -> Result<Value> {
+const CLAUDE_STORAGE_WRITE_LOCK: &str = ".storage-write.lock";
+const CLAUDE_STORAGE_WRITE_STALE: Duration = Duration::from_secs(15);
+
+fn non_empty_str(entry: &Value, field: &str) -> bool {
+    entry
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+fn mcp_has_tokens(entry: &Value) -> bool {
+    non_empty_str(entry, "accessToken") || non_empty_str(entry, "refreshToken")
+}
+fn mcp_has_refresh(entry: &Value) -> bool {
+    non_empty_str(entry, "refreshToken")
+}
+fn mcp_has_client_id(entry: &Value) -> bool {
+    non_empty_str(entry, "clientId")
+}
+fn mcp_freshness(entry: &Value) -> (u64, u64) {
+    let expires = entry.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
+    let received = entry.get("receivedAt").and_then(Value::as_u64).unwrap_or(0);
+    (expires, received)
+}
+/// When two sessions modify the same MCP server grant concurrently, choose a
+/// single complete grant atomically (never leaf-merge fields across grants):
+/// - Valid tokens always beat a cleared/tokenless entry (so a fresh sign-in
+///   after an invalid_grant wipe is never dropped, and a stale wipe never
+///   clobbers a concurrent rotation).
+/// - Among two valid grants, strictly newer expiry/receipt time wins (breaking
+///   ties in favor of a grant that carries a refresh token).
+/// - Among two tokenless entries, one with a client registration wins.
+fn prefer_native_mcp(native: &Value, current: &Value) -> bool {
+    match (mcp_has_tokens(native), mcp_has_tokens(current)) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => match mcp_freshness(native).cmp(&mcp_freshness(current)) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => mcp_has_refresh(native) && !mcp_has_refresh(current),
+        },
+        (false, false) => mcp_has_client_id(native) && !mcp_has_client_id(current),
+    }
+}
+/// Atomic per-server merge of a view's `mcpOAuth` map into the store-wide
+/// shared MCP record. Unlike `merge_changes`, individual server entries are
+/// replaced as whole grants rather than leaf-merged, and fresh sign-ins or
+/// rotations always win over stale clears or older grants.
+pub fn merge_mcp_record(base: &Value, native: &Value, current: &mut Value) {
+    if base == native {
+        return;
+    }
+    let Some(native_map) = native.as_object() else {
+        return;
+    };
+    if !current.is_object() {
+        *current = json!({});
+    }
+    let current_map = current.as_object_mut().unwrap();
+    let empty = serde_json::Map::new();
+    let base_map = base.as_object().unwrap_or(&empty);
+    let keys: BTreeSet<_> = base_map.keys().chain(native_map.keys()).collect();
+    for key in keys {
+        match (base_map.get(key), native_map.get(key)) {
+            (Some(b), Some(a)) if b == a => {}
+            (None, None) => {}
+            (None, Some(a)) => match current_map.get(key) {
+                None => {
+                    current_map.insert(key.clone(), a.clone());
+                }
+                Some(c) if prefer_native_mcp(a, c) => {
+                    current_map.insert(key.clone(), a.clone());
+                }
+                Some(_) => {}
+            },
+            (Some(b), None) => {
+                // Honor an explicit removal (e.g. Clear Authentication) only
+                // when nobody else has already rotated/re-authenticated it.
+                if current_map.get(key) == Some(b) {
+                    current_map.remove(key);
+                }
+            }
+            (Some(b), Some(a)) => match current_map.get(key) {
+                None => {
+                    // Another session cleared this server, while this view
+                    // signed in or registered a client afterward: keep it.
+                    if mcp_has_tokens(a) || (mcp_has_client_id(a) && !mcp_has_client_id(b)) {
+                        current_map.insert(key.clone(), a.clone());
+                    }
+                }
+                Some(c) if c == b => {
+                    // Uncontended edit by this view (rotation, client
+                    // registration step, or explicit clear).
+                    current_map.insert(key.clone(), a.clone());
+                }
+                Some(c) => {
+                    // Concurrent edit: pick the winning grant atomically.
+                    if prefer_native_mcp(a, c) {
+                        current_map.insert(key.clone(), a.clone());
+                    }
+                }
+            },
+        }
+    }
+}
+fn home_mcp_entries(
+    home: &Path,
+) -> Option<(std::time::SystemTime, serde_json::Map<String, Value>)> {
+    let path = home.join(Provider::Claude.auth_file());
+    if link(&path) {
+        return None;
+    }
+    let modified = fs::symlink_metadata(&path).ok()?.modified().ok()?;
+    let auth: Value = store::json_read(&path).ok()?;
+    let servers = auth.get(MCP_OAUTH).and_then(Value::as_object)?.clone();
+    Some((modified, servers))
+}
+fn mcp_record(store: &Store, home: &Path) -> Result<(Value, bool)> {
     let path = store.mcp_auth(Provider::Claude);
     if path.exists() {
-        return store::json_read(&path);
+        let mut record: Value = store::json_read(&path)?;
+        let mut adopted_from_home = false;
+        // If the user ran `claude mcp login` directly against ~/.claude after
+        // aswap last wrote mcp/claude.json, adopt any strictly fresher tokens
+        // without ever writing to ~/.claude/.credentials.json or resurrecting
+        // tokens that were cleared after the home file's mtime.
+        if let Ok(record_mtime) = fs::symlink_metadata(&path).and_then(|m| m.modified())
+            && let Some((home_mtime, home_servers)) = home_mcp_entries(home)
+            && home_mtime > record_mtime
+            && let Some(map) = record.as_object_mut()
+        {
+            for (server, entry) in home_servers {
+                if !mcp_has_tokens(&entry) {
+                    continue;
+                }
+                let take = match map.get(&server) {
+                    None => true,
+                    Some(existing) => prefer_native_mcp(&entry, existing),
+                };
+                if take {
+                    map.insert(server, entry);
+                    adopted_from_home = true;
+                }
+            }
+            if adopted_from_home {
+                store::json_write(&path, &record)?;
+            }
+        }
+        return Ok((record, adopted_from_home));
     }
-    // First use: adopt what earlier releases left in the profiles. Those
-    // copies lost their refresh tokens; the latest expiry per server wins.
-    let expiry = |entry: &Value| entry.get("expiresAt").and_then(Value::as_u64);
+    // First use: adopt what earlier releases left in the profiles and any
+    // direct login in the user's shared Claude home; the freshest grant wins.
     let mut seed = serde_json::Map::new();
+    let mut absorb = |servers: &serde_json::Map<String, Value>| {
+        for (server, entry) in servers {
+            let take = match seed.get(server) {
+                None => true,
+                Some(old) => prefer_native_mcp(entry, old),
+            };
+            if take {
+                seed.insert(server.clone(), entry.clone());
+            }
+        }
+    };
     for account in store.load()?.accounts {
         if account.provider != Provider::Claude {
             continue;
@@ -368,19 +538,16 @@ fn mcp_record(store: &Store) -> Result<Value> {
             continue;
         };
         if let Some(servers) = auth.get(MCP_OAUTH).and_then(Value::as_object) {
-            for (server, entry) in servers {
-                if seed
-                    .get(server)
-                    .is_none_or(|old| expiry(entry) > expiry(old))
-                {
-                    seed.insert(server.clone(), entry.clone());
-                }
-            }
+            absorb(servers);
         }
     }
+    if let Some((_, home_servers)) = home_mcp_entries(home) {
+        absorb(&home_servers);
+    }
+    let non_empty = !seed.is_empty();
     let seed = Value::Object(seed);
     store::json_write(&path, &seed)?;
-    Ok(seed)
+    Ok((seed, non_empty))
 }
 fn with_mcp(mut auth: Value, record: &Value) -> Value {
     if let Some(auth) = auth.as_object_mut() {
@@ -391,6 +558,59 @@ fn with_mcp(mut auth: Value, record: &Value) -> Value {
         }
     }
     auth
+}
+/// Coordinate with Claude Code's `proper-lockfile` write lock
+/// (`<CLAUDE_CONFIG_DIR>/.storage-write.lock` directory) before reading or
+/// rewriting a view's `.credentials.json`, so aswap never races with Claude's
+/// own credential mutations and self-heals any broken `.storage-write.lock`
+/// symlink left by an earlier release.
+struct ClaudeStorageWriteLock(PathBuf);
+impl Drop for ClaudeStorageWriteLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+fn acquire_claude_storage_write_lock(
+    view: &Path,
+    wait: Duration,
+) -> Option<ClaudeStorageWriteLock> {
+    let lock_dir = view.join(CLAUDE_STORAGE_WRITE_LOCK);
+    let deadline = Instant::now() + wait;
+    loop {
+        if link(&lock_dir) {
+            // Self-heal a broken/legacy symlink copied from ~/.claude.
+            let _ = fs::remove_file(&lock_dir);
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&lock_dir) {
+            Ok(()) => return Some(ClaudeStorageWriteLock(lock_dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::symlink_metadata(&lock_dir) {
+                    if meta.file_type().is_symlink() {
+                        let _ = fs::remove_file(&lock_dir);
+                        continue;
+                    }
+                    let stale = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= CLAUDE_STORAGE_WRITE_STALE);
+                    if stale {
+                        if meta.is_dir() {
+                            let _ = fs::remove_dir(&lock_dir);
+                        } else {
+                            let _ = fs::remove_file(&lock_dir);
+                        }
+                        continue;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 /// A file's identity and version: atomic replacement changes the inode.
 #[derive(Clone, PartialEq)]
@@ -503,6 +723,15 @@ fn hand_to(view: &Path, account: &Account, fresh: &Value) -> Result<bool> {
     if !carries(&lock, account) {
         return Ok(false);
     }
+    let _storage_lock = if account.provider == Provider::Claude {
+        match acquire_claude_storage_write_lock(view, Duration::from_millis(150)) {
+            Some(guard) => Some(guard),
+            // Claude is mid-mutation in this view; its own tick retries shortly.
+            None => return Ok(false),
+        }
+    } else {
+        None
+    };
     let path = view.join(account.provider.auth_file());
     let seen: Value = store::json_read(&path)?;
     // A login made in that run and not saved yet: its own sync saves or
@@ -526,6 +755,45 @@ fn hand_to(view: &Path, account: &Account, fresh: &Value) -> Result<bool> {
     // The mark first: one that fails stops the write, and one written for
     // a write that then fails only makes the view's config vouch later.
     mark_auth_written(view)?;
+    replace_view_auth(
+        &path,
+        &serde_json::to_vec(&next).safe("cannot encode launch auth")?,
+    )?;
+    Ok(true)
+}
+/// Hand updated MCP server OAuth credentials to every live Claude launch view
+/// across all accounts in one pass, right after the store-wide MCP record
+/// changes. Each view keeps its own `claudeAiOauth` account token and is
+/// updated atomically under both its view lock and Claude's `.storage-write.lock`.
+/// Must be called without holding `store.lock()`. Returns the views updated.
+pub(crate) fn hand_out_mcp(store: &Store, record: &Value, skip: Option<&Path>) -> usize {
+    let runtimes = store.root.join("runtimes");
+    crate::live::provider_views(store, Provider::Claude)
+        .into_iter()
+        .filter(|view| {
+            skip.is_none_or(|s| s != view.as_path())
+                && view.starts_with(&runtimes)
+                && hand_mcp_to(view, record).is_ok_and(|done| done)
+        })
+        .count()
+}
+fn hand_mcp_to(view: &Path, record: &Value) -> Result<bool> {
+    let _lock = view_lock(view, false)?;
+    let Some(_storage_lock) = acquire_claude_storage_write_lock(view, Duration::from_millis(150))
+    else {
+        return Ok(false);
+    };
+    let path = view.join(Provider::Claude.auth_file());
+    let seen: Value = store::json_read(&path)?;
+    // Preserve any unsaved native Claude account login untouched; that run's
+    // own sync will adopt/back it up and merge MCP auth.
+    if crate::provider::native_login(Provider::Claude, &seen) {
+        return Ok(false);
+    }
+    let next = with_mcp(seen.clone(), record);
+    if seen == next {
+        return Ok(false);
+    }
     replace_view_auth(
         &path,
         &serde_json::to_vec(&next).safe("cannot encode launch auth")?,
@@ -699,6 +967,18 @@ pub struct View {
     /// The canonical profile auth this view last copied; a different stamp
     /// means the owner rotated or a follower installed a new token.
     auth_stamp: Option<Stamp>,
+    /// The view's own auth file stamp after our last sync/select; a change
+    /// means the provider wrote natively (e.g. MCP OAuth login/refresh/clear).
+    view_auth_stamp: Option<Stamp>,
+    /// The store-wide MCP auth file stamp after our last sync/select; a change
+    /// means another session updated MCP OAuth.
+    mcp_stamp: Option<Stamp>,
+    /// The user's shared Claude home auth file stamp after our last sync; a
+    /// change lets direct `claude mcp` logins reach live sessions promptly.
+    home_auth_stamp: Option<Stamp>,
+    /// Whether this view holds an unsaved native login whose backup failed;
+    /// if true, Drop must leave the view's auth file intact.
+    unsaved_login: bool,
     /// Backups of logins made in this view that weren't saved, by
     /// credential, so each is backed up once.
     kept_logins: BTreeMap<String, PathBuf>,
@@ -718,11 +998,25 @@ pub(crate) const VIEW_LIFETIME_LOCK: &str = ".aswap-active";
 /// before it is saved.
 pub const LOGIN_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 impl Drop for View {
-    /// An agy view holds a refresh-capable login (agy refreshes it there);
-    /// it goes when the run ends, after its last write-back.
+    /// Remove refresh-capable view credentials when the run ends cleanly:
+    /// - agy views hold a refresh-capable account login;
+    /// - Claude views hold refresh-capable MCP OAuth tokens; leaving them in
+    ///   finished run-* directories leaves hundreds of stale copies on disk.
+    ///
+    /// Never remove a Claude view's credentials if it holds an unsaved native
+    /// Claude account login.
     fn drop(&mut self) {
         if self.provider == Provider::Agy {
             let _ = fs::remove_file(self.path.join(crate::agy::AUTH_FILE));
+        } else if self.provider == Provider::Claude && !self.unsaved_login {
+            let auth_path = self.path.join(Provider::Claude.auth_file());
+            if let Ok(seen) = store::json_read::<Value>(&auth_path)
+                && !provider::native_login(Provider::Claude, &seen)
+            {
+                let _storage_lock =
+                    acquire_claude_storage_write_lock(&self.path, Duration::from_millis(50));
+                let _ = fs::remove_file(&auth_path);
+            }
         }
     }
 }
@@ -879,6 +1173,10 @@ impl View {
             managed: BTreeSet::new(),
             stamps: BTreeMap::new(),
             auth_stamp: None,
+            view_auth_stamp: None,
+            mcp_stamp: None,
+            home_auth_stamp: None,
+            unsaved_login: false,
             kept_logins: BTreeMap::new(),
             reported_logins: BTreeSet::new(),
             unsettled_login: None,
@@ -892,23 +1190,31 @@ impl View {
             let src = view.home.join(&name);
             let dst = view.path.join(&name);
             if link(&src) {
-                snapshot(&src, &dst, 0)?;
-                view.managed.insert(name);
-            } else {
+                // Never copy or link a dangling symlink into a launch view.
+                if src.exists() {
+                    snapshot(&src, &dst, 0)?;
+                    view.managed.insert(name);
+                }
+            } else if exists(&src) {
                 if let Some(stamp) = stamp(&src) {
                     view.stamps.insert(name.clone(), stamp);
                 }
                 symlink(&src, &dst).safe("cannot link shared provider state")?;
             }
         }
-        let _lock = store.lock()?;
-        if view.provider == Provider::Claude {
-            view.baseline = shared_config(&read_config(&view.config_path)?);
+        let mcp_pushed = {
+            let _lock = store.lock()?;
+            if view.provider == Provider::Claude {
+                view.baseline = shared_config(&read_config(&view.config_path)?);
+            }
+            view.select_locked(store, account)?
+        };
+        if let Some(record) = mcp_pushed {
+            hand_out_mcp(store, &record, Some(&view.path));
         }
-        view.select_locked(store, account)?;
         Ok(view)
     }
-    fn select_locked(&mut self, store: &Store, account: &Account) -> Result<()> {
+    fn select_locked(&mut self, store: &Store, account: &Account) -> Result<Option<Value>> {
         let profile = store.profile(account.provider, &account.label)?;
         let observed = stamp(&profile.join(account.provider.auth_file()));
         let auth = store::read_private(&profile.join(account.provider.auth_file()))?;
@@ -921,9 +1227,19 @@ impl View {
         // Switch the view and its account label together: a hand-out for the
         // previous account that arrives after this sees the new label.
         let lock = view_lock(&self.path, true)?;
+        let _storage_lock = if account.provider == Provider::Claude {
+            acquire_claude_storage_write_lock(&self.path, Duration::from_secs(2))
+        } else {
+            None
+        };
+        let mut mcp_pushed = None;
         if account.provider == Provider::Claude {
             let seen = store::json_read::<Value>(&auth_path).ok();
-            auth = with_mcp(auth, &self.merge_mcp(store, seen.as_ref())?);
+            let (record, changed) = self.merge_mcp(store, seen.as_ref())?;
+            auth = with_mcp(auth, &record);
+            if changed {
+                mcp_pushed = Some(record);
+            }
         }
         let auth = serde_json::to_vec(&auth).safe("cannot encode launch auth")?;
         // The mark first (see hand_to), so a failed mark never leaves the
@@ -931,6 +1247,12 @@ impl View {
         mark_auth_written(&self.path)?;
         store::atomic(&auth_path, &auth)?;
         carry(&lock, account)?;
+        self.view_auth_stamp = stamp(&auth_path);
+        if account.provider == Provider::Claude {
+            self.mcp_stamp = stamp(&store.mcp_auth(Provider::Claude));
+            self.home_auth_stamp = stamp(&self.home.join(Provider::Claude.auth_file()));
+        }
+        drop(_storage_lock);
         drop(lock);
         self.auth_stamp = observed;
         if account.provider == Provider::Claude {
@@ -959,22 +1281,25 @@ impl View {
             // aswap's own config write vouches for nothing: mark after it.
             mark_auth_written(&self.path)?;
         }
-        Ok(())
+        Ok(mcp_pushed)
     }
     /// Merge this view's native MCP OAuth edits into the user's record and
-    /// return the record the view should carry now. An unreadable or MCP-less
-    /// view (mid-write, or not launched yet) deletes nothing.
-    fn merge_mcp(&mut self, store: &Store, seen: Option<&Value>) -> Result<Value> {
-        let mut record = mcp_record(store)?;
+    /// return `(record, changed)` where `changed` indicates that the store-wide
+    /// record was updated and should be handed out to other live Claude views.
+    /// An unreadable or MCP-less view (mid-write, or not launched yet) deletes
+    /// nothing.
+    fn merge_mcp(&mut self, store: &Store, seen: Option<&Value>) -> Result<(Value, bool)> {
+        let (mut record, mut changed) = mcp_record(store, &self.home)?;
         if let Some(native) = seen.and_then(|auth| auth.get(MCP_OAUTH)) {
             let before = record.clone();
-            merge_changes(&self.mcp_baseline, native, &mut record);
+            merge_mcp_record(&self.mcp_baseline, native, &mut record);
             if record != before {
                 store::json_write(&store.mcp_auth(Provider::Claude), &record)?;
+                changed = true;
             }
         }
         self.mcp_baseline = record.clone();
-        Ok(record)
+        Ok((record, changed))
     }
     /// Whether the account's canonical auth changed since this view last
     /// copied it. One stat and no store lock, so a run can ask every tick and
@@ -984,22 +1309,48 @@ impl View {
             .profile(account.provider, &account.label)
             .is_ok_and(|p| stamp(&p.join(account.provider.auth_file())) != self.auth_stamp)
     }
-    pub fn select(&mut self, store: &Store, account: &Account) -> Result<()> {
-        let _lock = store.lock()?;
-        // A login made in this view for the account it carried is saved
-        // (or backed up) before the switch replaces it.
-        if let Some(previous) = carried(&self.path) {
-            let previous = Account {
-                provider: self.provider,
-                label: previous,
-            };
-            if self.save_native_login(store, &previous, true)? == Hold::Unsaved {
-                return Err(Error(
-                    "this run's login is neither saved nor backed up; not switching accounts",
-                ));
-            }
+    /// Whether this view should sync now (no store lock, stat-only):
+    /// - the account's canonical profile auth changed, OR
+    /// - for Claude, either this view's own `.credentials.json` changed (e.g.
+    ///   native MCP OAuth login/refresh/clear) or the store-wide MCP OAuth
+    ///   record changed (updated by another session).
+    pub fn needs_sync(&self, store: &Store, account: &Account) -> bool {
+        if self.auth_changed(store, account) {
+            return true;
         }
-        self.select_locked(store, account)
+        if self.provider == Provider::Claude {
+            let view_changed =
+                stamp(&self.path.join(self.provider.auth_file())) != self.view_auth_stamp;
+            let mcp_changed = stamp(&store.mcp_auth(Provider::Claude)) != self.mcp_stamp;
+            let home_changed =
+                stamp(&self.home.join(Provider::Claude.auth_file())) != self.home_auth_stamp;
+            return view_changed || mcp_changed || home_changed;
+        }
+        false
+    }
+    pub fn select(&mut self, store: &Store, account: &Account) -> Result<()> {
+        let mcp_pushed = {
+            let _lock = store.lock()?;
+            // A login made in this view for the account it carried is saved
+            // (or backed up) before the switch replaces it.
+            if let Some(previous) = carried(&self.path) {
+                let previous = Account {
+                    provider: self.provider,
+                    label: previous,
+                };
+                if self.save_native_login(store, &previous, true)? == Hold::Unsaved {
+                    self.unsaved_login = true;
+                    return Err(Error(
+                        "this run's login is neither saved nor backed up; not switching accounts",
+                    ));
+                }
+            }
+            self.select_locked(store, account)?
+        };
+        if let Some(record) = mcp_pushed {
+            hand_out_mcp(store, &record, Some(&self.path));
+        }
+        Ok(())
     }
     /// A provider login made in this view (`claude auth login`, `codex
     /// login`): saved to the profile when it is provably the same account,
@@ -1134,149 +1485,179 @@ impl View {
         self.sync_with(store, account, false)
     }
     fn sync_with(&mut self, store: &Store, account: &Account, last: bool) -> Result<()> {
-        let _lock = store.lock()?;
-        let profile = store.profile(account.provider, &account.label)?;
-        // A login made inside the run is saved first (it hands the new login
-        // to every view, this one included, so no view lock is held), or
-        // kept in the view until it can be.
-        let keep_login = self.save_native_login(store, account, last)? != Hold::Free;
-        // Read the profile and write the view under the view's lock, so a
-        // hand-out cannot land in between and be rolled back to the old token.
-        let held = view_lock(&self.path, true)?;
-        // Launch views never own refresh tokens. Re-read the authority rather than
-        // letting a stale/late native write roll canonical credentials backwards.
-        // Stamp before reading: a write after the read shows up as a change.
-        let mut observed = stamp(&profile.join(account.provider.auth_file()));
-        let mut canonical: Value = store::json_read(&profile.join(account.provider.auth_file()))?;
-        let auth_path = self.path.join(account.provider.auth_file());
-        // agy rewrites its login in place: a torn read is None and waits a tick.
-        let seen = store::json_read::<Value>(&auth_path).ok();
-        // agy refreshes its own login in the view. Adopt a newer one into
-        // the profile under the profile's refresh lock, rather than roll the
-        // view back to the older login.
-        // Under the store lock the refresh lock is only tried (lock order):
-        // while it is busy the view keeps its newer login for the next sync.
-        let mut agy_busy = false;
-        if self.provider == Provider::Agy
-            && let Some(view) = seen.as_ref()
-            && crate::agy::newer_view_login(view, &canonical).is_some()
+        let mut mcp_pushed = None;
         {
-            if let Some(_refresh) = store.try_refresh_lock(account)? {
-                let path = profile.join(account.provider.auth_file());
-                let current: Value = store::json_read(&path)?;
-                if let Some(newer) = crate::agy::newer_view_login(view, &current) {
-                    store::json_write(&path, &newer)?;
-                    canonical = newer;
-                    observed = stamp(&path);
-                } else {
-                    canonical = current;
-                }
+            let _lock = store.lock()?;
+            let profile = store.profile(account.provider, &account.label)?;
+            // A login made inside the run is saved first (it hands the new login
+            // to every view, this one included, so no view lock is held), or
+            // kept in the view until it can be.
+            let hold = self.save_native_login(store, account, last)?;
+            self.unsaved_login = hold == Hold::Unsaved;
+            let keep_login = hold != Hold::Free;
+            // Read the profile and write the view under the view's lock, so a
+            // hand-out cannot land in between and be rolled back to the old token.
+            let held = view_lock(&self.path, true)?;
+            // Coordinate with Claude Code's `.storage-write.lock` so we never
+            // read or overwrite `.credentials.json` mid-mutation.
+            let storage_lock = if self.provider == Provider::Claude {
+                acquire_claude_storage_write_lock(&self.path, Duration::from_millis(150))
             } else {
-                agy_busy = true;
+                None
+            };
+            let claude_busy = self.provider == Provider::Claude && storage_lock.is_none();
+            if !claude_busy {
+                // Launch views never own refresh tokens. Re-read the authority rather than
+                // letting a stale/late native write roll canonical credentials backwards.
+                // Stamp before reading: a write after the read shows up as a change.
+                let mut observed = stamp(&profile.join(account.provider.auth_file()));
+                let mut canonical: Value =
+                    store::json_read(&profile.join(account.provider.auth_file()))?;
+                let auth_path = self.path.join(account.provider.auth_file());
+                // agy rewrites its login in place: a torn read is None and waits a tick.
+                let seen = store::json_read::<Value>(&auth_path).ok();
+                // agy refreshes its own login in the view. Adopt a newer one into
+                // the profile under the profile's refresh lock, rather than roll the
+                // view back to the older login.
+                // Under the store lock the refresh lock is only tried (lock order):
+                // while it is busy the view keeps its newer login for the next sync.
+                let mut agy_busy = false;
+                if self.provider == Provider::Agy
+                    && let Some(view) = seen.as_ref()
+                    && crate::agy::newer_view_login(view, &canonical).is_some()
+                {
+                    if let Some(_refresh) = store.try_refresh_lock(account)? {
+                        let path = profile.join(account.provider.auth_file());
+                        let current: Value = store::json_read(&path)?;
+                        if let Some(newer) = crate::agy::newer_view_login(view, &current) {
+                            store::json_write(&path, &newer)?;
+                            canonical = newer;
+                            observed = stamp(&path);
+                        } else {
+                            canonical = current;
+                        }
+                    } else {
+                        agy_busy = true;
+                    }
+                }
+                let mut auth = crate::refresh::launch_auth(account.provider, &canonical);
+                if self.provider == Provider::Claude {
+                    let (record, changed) = self.merge_mcp(store, seen.as_ref())?;
+                    auth = with_mcp(auth, &record);
+                    if changed {
+                        mcp_pushed = Some(record);
+                    }
+                }
+                // Rewrite only on change, and never over a native write that landed
+                // after the read above: that edit merges on the next pass instead.
+                // An unreadable agy login is mid-write by agy itself: never write
+                // over it; the next tick sees the finished file.
+                let mid_write =
+                    (self.provider == Provider::Agy && seen.is_none()) || keep_login || agy_busy;
+                if !mid_write && seen.as_ref() != Some(&auth) {
+                    if store::json_read::<Value>(&auth_path).ok() == seen {
+                        mark_auth_written(&self.path)?;
+                        store::json_write(&auth_path, &auth)?;
+                        self.auth_stamp = observed;
+                        self.view_auth_stamp = stamp(&auth_path);
+                    } else if let Some(native) = seen.as_ref().and_then(|s| s.get(MCP_OAUTH)) {
+                        // Leave the stamps: the next tick retries the canonical copy.
+                        self.mcp_baseline = native.clone();
+                    }
+                } else if !mid_write {
+                    self.auth_stamp = observed;
+                    self.view_auth_stamp = stamp(&auth_path);
+                }
+                if self.provider == Provider::Claude {
+                    self.mcp_stamp = stamp(&store.mcp_auth(Provider::Claude));
+                    self.home_auth_stamp = stamp(&self.home.join(Provider::Claude.auth_file()));
+                }
             }
-        }
-        let mut auth = crate::refresh::launch_auth(account.provider, &canonical);
-        if self.provider == Provider::Claude {
-            auth = with_mcp(auth, &self.merge_mcp(store, seen.as_ref())?);
-        }
-        // Rewrite only on change, and never over a native write that landed
-        // after the read above: that edit merges on the next pass instead.
-        // An unreadable agy login is mid-write by agy itself: never write
-        // over it; the next tick sees the finished file.
-        let mid_write =
-            (self.provider == Provider::Agy && seen.is_none()) || keep_login || agy_busy;
-        if !mid_write && seen.as_ref() != Some(&auth) {
-            if store::json_read::<Value>(&auth_path).ok() == seen {
-                mark_auth_written(&self.path)?;
-                store::json_write(&auth_path, &auth)?;
-                self.auth_stamp = observed;
-            } else if let Some(native) = seen.as_ref().and_then(|s| s.get(MCP_OAUTH)) {
-                // Leave the stamp: the next tick retries the canonical copy.
-                self.mcp_baseline = native.clone();
+            drop(storage_lock);
+            drop(held);
+            if self.provider == Provider::Claude {
+                let config: Value = store::json_read(&self.path.join(".claude.json"))?;
+                if !crate::coordination::follower(store)? {
+                    let after = account_config(&config);
+                    let own = profile.join(".claude.json");
+                    let mut current = if own.exists() {
+                        store::json_read(&own)?
+                    } else {
+                        json!({})
+                    };
+                    // The account fields merge back only while the view names
+                    // the profile's own account: a logout (no account) or a
+                    // login of another account inside the run never changes
+                    // the account the profile records.
+                    let identity =
+                        |c: &Value| crate::identity::account_key(Provider::Claude, &json!({}), c);
+                    let own_account =
+                        identity(&after).is_some() && identity(&after) == identity(&current);
+                    if own_account {
+                        merge_changes(&self.account_baseline, &after, &mut current);
+                        store::json_write(&own, &current)?;
+                        self.account_baseline = after;
+                    }
+                }
+                let after = shared_config(&config);
+                let mut current = read_config(&self.config_path)?;
+                let before = current.clone();
+                // Only shared keys enter the diff; home-owned account and process
+                // state stays untouched, even when the run adds or removes it.
+                merge_changes(&self.baseline, &after, &mut current);
+                if current != before && store::no_links(&self.config_path).is_ok() {
+                    store::json_write(&self.config_path, &current)?;
+                }
+                self.baseline = after;
             }
-        } else if !mid_write {
-            self.auth_stamp = observed;
-        }
-        drop(held);
-        if self.provider == Provider::Claude {
-            let config: Value = store::json_read(&self.path.join(".claude.json"))?;
-            if !crate::coordination::follower(store)? {
-                let after = account_config(&config);
-                let own = profile.join(".claude.json");
-                let mut current = if own.exists() {
-                    store::json_read(&own)?
+            if self.provider == Provider::Agy {
+                // Everything an agy view shares is a link; the rest is its own.
+                return Ok(());
+            }
+            for path in entries(&self.path)? {
+                let name = path.file_name().unwrap();
+                if private(self.provider, name) || self.managed.contains(name) || link(&path) {
+                    continue;
+                }
+                let dest = self.home.join(name);
+                if link(&dest) {
+                    continue;
+                }
+                // Providers may atomically replace a launch-view symlink. Only
+                // publish ordinary configuration files when the source is unchanged.
+                let configurable = matches!(
+                    name.to_str(),
+                    Some("settings.json" | "config.toml" | "CLAUDE.md" | "keybindings.json")
+                );
+                if configurable
+                    && path.is_file()
+                    && self
+                        .stamps
+                        .get(name)
+                        .is_some_and(|before| stamp(&dest).as_ref() == Some(before))
+                {
+                    let mut temp = tempfile::NamedTempFile::new_in(&self.home)
+                        .safe("cannot prepare shared config")?;
+                    std::io::copy(
+                        &mut File::open(&path).safe("cannot read launch config")?,
+                        &mut temp,
+                    )
+                    .safe("cannot copy launch config")?;
+                    temp.flush().safe("cannot flush shared config")?;
+                    temp.as_file()
+                        .sync_all()
+                        .safe("cannot sync shared config")?;
+                    temp.persist(&dest).safe("cannot publish shared config")?;
+                    if let Some(stamp) = stamp(&dest) {
+                        self.stamps.insert(name.to_owned(), stamp);
+                    }
                 } else {
-                    json!({})
-                };
-                // The account fields merge back only while the view names
-                // the profile's own account: a logout (no account) or a
-                // login of another account inside the run never changes
-                // the account the profile records.
-                let identity =
-                    |c: &Value| crate::identity::account_key(Provider::Claude, &json!({}), c);
-                let own_account =
-                    identity(&after).is_some() && identity(&after) == identity(&current);
-                if own_account {
-                    merge_changes(&self.account_baseline, &after, &mut current);
-                    store::json_write(&own, &current)?;
-                    self.account_baseline = after;
+                    merge_new(&path, &dest)?;
                 }
             }
-            let after = shared_config(&config);
-            let mut current = read_config(&self.config_path)?;
-            let before = current.clone();
-            // Only shared keys enter the diff; home-owned account and process
-            // state stays untouched, even when the run adds or removes it.
-            merge_changes(&self.baseline, &after, &mut current);
-            if current != before && store::no_links(&self.config_path).is_ok() {
-                store::json_write(&self.config_path, &current)?;
-            }
-            self.baseline = after;
         }
-        if self.provider == Provider::Agy {
-            // Everything an agy view shares is a link; the rest is its own.
-            return Ok(());
-        }
-        for path in entries(&self.path)? {
-            let name = path.file_name().unwrap();
-            if private(self.provider, name) || self.managed.contains(name) || link(&path) {
-                continue;
-            }
-            let dest = self.home.join(name);
-            if link(&dest) {
-                continue;
-            }
-            // Providers may atomically replace a launch-view symlink. Only
-            // publish ordinary configuration files when the source is unchanged.
-            let configurable = matches!(
-                name.to_str(),
-                Some("settings.json" | "config.toml" | "CLAUDE.md" | "keybindings.json")
-            );
-            if configurable
-                && path.is_file()
-                && self
-                    .stamps
-                    .get(name)
-                    .is_some_and(|before| stamp(&dest).as_ref() == Some(before))
-            {
-                let mut temp = tempfile::NamedTempFile::new_in(&self.home)
-                    .safe("cannot prepare shared config")?;
-                std::io::copy(
-                    &mut File::open(&path).safe("cannot read launch config")?,
-                    &mut temp,
-                )
-                .safe("cannot copy launch config")?;
-                temp.flush().safe("cannot flush shared config")?;
-                temp.as_file()
-                    .sync_all()
-                    .safe("cannot sync shared config")?;
-                temp.persist(&dest).safe("cannot publish shared config")?;
-                if let Some(stamp) = stamp(&dest) {
-                    self.stamps.insert(name.to_owned(), stamp);
-                }
-            } else {
-                merge_new(&path, &dest)?;
-            }
+        if let Some(record) = mcp_pushed {
+            hand_out_mcp(store, &record, Some(&self.path));
         }
         Ok(())
     }
@@ -1328,6 +1709,191 @@ mod config_tests {
             merge_changes(&base, &after, &mut current);
             assert_eq!(current, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_and_lock_tests {
+    use super::*;
+
+    #[test]
+    fn lock_entries_are_classified_as_private() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for name in [
+                ".storage-write",
+                ".storage-write.lock",
+                "mcp-refresh-plugin_hm_macro_bb2248a532036671.lock",
+                "mcp-refresh-plugin_hm_macro_bb2248a532036671.lock.lock",
+                ".oauth_refresh.lock",
+                ".oauth_refresh.lock.owner",
+                "daemon.lock",
+                "scheduled_tasks.lock",
+                "history.jsonl.lock",
+                ".claude.json.lock",
+                "custom.lockfile",
+            ] {
+                assert!(
+                    private(provider, OsStr::new(name)),
+                    "expected {name} to be private for {provider}"
+                );
+            }
+            for shared in [
+                "projects",
+                "sessions",
+                "settings.json",
+                "history.jsonl",
+                "mcp-needs-auth-cache.json",
+                "skills",
+                "plugins",
+                "CLAUDE.md",
+            ] {
+                assert!(
+                    !private(provider, OsStr::new(shared)),
+                    "expected {shared} to remain shared for {provider}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_mcp_record_reauth_beats_concurrent_clear_and_never_reverts() {
+        let t1 = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t1",
+                "refreshToken": "synthetic-r1",
+                "expiresAt": 1000,
+                "clientId": "synthetic-c1"
+            }
+        });
+        // Session A cleared tokens on invalid_grant -> empty accessToken, no refreshToken.
+        let mut current = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "",
+                "discoveryState": {"oauthMetadataFound": true}
+            }
+        });
+        // Session B (still at baseline t1) re-authenticated with brand new grant t3.
+        let t3 = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t3",
+                "refreshToken": "synthetic-r3",
+                "expiresAt": 5000,
+                "clientId": "synthetic-c3"
+            }
+        });
+        merge_mcp_record(&t1, &t3, &mut current);
+        assert_eq!(current["macro|1"], t3["macro|1"]);
+
+        // Same when Session A removed the entry completely from current.
+        let mut removed = json!({});
+        merge_mcp_record(&t1, &t3, &mut removed);
+        assert_eq!(removed["macro|1"], t3["macro|1"]);
+    }
+
+    #[test]
+    fn merge_mcp_record_stale_wipe_never_clobbers_newer_rotation() {
+        let t1 = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t1",
+                "refreshToken": "synthetic-r1",
+                "expiresAt": 1000
+            }
+        });
+        // Session A already rotated to t2.
+        let t2 = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t2",
+                "refreshToken": "synthetic-r2",
+                "expiresAt": 2000
+            }
+        });
+        // Session B hit invalid_grant on t1 and cleared its tokens.
+        let wiped = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "",
+                "discoveryState": {"oauthMetadataFound": true}
+            }
+        });
+        let mut current = t2.clone();
+        merge_mcp_record(&t1, &wiped, &mut current);
+        assert_eq!(current, t2);
+
+        // A stale full removal from Session B also must not delete t2.
+        let mut current2 = t2.clone();
+        merge_mcp_record(&t1, &json!({}), &mut current2);
+        assert_eq!(current2, t2);
+    }
+
+    #[test]
+    fn merge_mcp_record_replaces_grants_atomically_without_frankentokens() {
+        let base = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t1",
+                "refreshToken": "synthetic-r1",
+                "expiresAt": 1000,
+                "clientId": "synthetic-c1",
+                "scope": "old"
+            }
+        });
+        // Concurrent rotation A (expires 2000, client c1).
+        let mut current = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t2",
+                "refreshToken": "synthetic-r2",
+                "expiresAt": 2000,
+                "clientId": "synthetic-c1",
+                "scope": "old"
+            }
+        });
+        // Concurrent fresh re-auth B (expires 5000, new DCR client c2, no scope field).
+        let native = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t3",
+                "refreshToken": "synthetic-r3",
+                "expiresAt": 5000,
+                "clientId": "synthetic-c2"
+            }
+        });
+        merge_mcp_record(&base, &native, &mut current);
+        assert_eq!(current["macro|1"], native["macro|1"]);
+        assert!(current["macro|1"].get("scope").is_none());
+    }
+
+    #[test]
+    fn merge_mcp_record_honors_uncontended_clear_authentication() {
+        let t1 = json!({
+            "macro|1": {
+                "serverName": "macro",
+                "accessToken": "synthetic-t1",
+                "refreshToken": "synthetic-r1",
+                "expiresAt": 1000
+            },
+            "linear|1": {
+                "serverName": "linear",
+                "accessToken": "synthetic-l1",
+                "expiresAt": 9000
+            }
+        });
+        let after_clear = json!({
+            "linear|1": {
+                "serverName": "linear",
+                "accessToken": "synthetic-l1",
+                "expiresAt": 9000
+            }
+        });
+        let mut current = t1.clone();
+        merge_mcp_record(&t1, &after_clear, &mut current);
+        assert!(current.get("macro|1").is_none());
+        assert_eq!(current["linear|1"]["accessToken"], "synthetic-l1");
     }
 }
 

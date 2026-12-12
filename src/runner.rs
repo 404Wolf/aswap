@@ -426,8 +426,9 @@ pub fn run(
                 }
             }
             // A refresh hands the new token to this view at once; this tick
-            // covers what a hand-out skips (an older owner, a missed view).
-            if view.auth_changed(store, &account) {
+            // also catches missed hand-outs and native/shared MCP OAuth edits
+            // within 250ms instead of waiting for the 30s sync interval.
+            if view.needs_sync(store, &account) {
                 let _ = view.sync(store, &account);
             }
             if let Some(tracker) = &mut tracker {
