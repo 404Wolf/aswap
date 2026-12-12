@@ -169,10 +169,35 @@ pub(crate) fn views(store: &Store, a: &Account) -> Vec<PathBuf> {
     let (Ok(dir), Ok(current_boot)) = (directory(store, a), boot()) else {
         return Vec::new();
     };
-    if store::no_links(&dir).is_err() {
+    views_in_dir(&dir, &current_boot)
+}
+
+/// All live launch views for a provider across every account. Reads only: no
+/// store lock, and stale records are left for `count` to collect.
+pub(crate) fn provider_views(store: &Store, provider: crate::provider::Provider) -> Vec<PathBuf> {
+    let Ok(current_boot) = boot() else {
+        return Vec::new();
+    };
+    let root = store.root.join("live").join(provider.as_str());
+    if store::no_links(&root).is_err() {
         return Vec::new();
     }
-    let Ok(entries) = fs::read_dir(&dir) else {
+    let Ok(labels) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in labels.flatten() {
+        let dir = entry.path();
+        out.extend(views_in_dir(&dir, &current_boot));
+    }
+    out
+}
+
+fn views_in_dir(dir: &Path, current_boot: &str) -> Vec<PathBuf> {
+    if store::no_links(dir).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
