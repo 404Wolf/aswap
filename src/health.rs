@@ -218,8 +218,15 @@ pub fn check(store: &Store, provider: Option<Provider>, at: u64) -> Result<Repor
             let gate = store
                 .root
                 .join(format!("{}-{key}.refresh-backoff.json", account.provider));
+            // One failed attempt is routine (a network blip, retried within
+            // minutes); it is a problem once it repeats or the token is
+            // about to run out while refresh fails.
+            let near_expiry =
+                expires_at.is_none_or(|e| e <= at.saturating_add(crate::refresh::MARGIN));
             if let Ok(backoff) = store::json_read::<Value>(&gate)
-                && let Some(failures) = backoff["failures"].as_u64().filter(|f| *f > 0)
+                && let Some(failures) = backoff["failures"]
+                    .as_u64()
+                    .filter(|f| *f >= 2 || (*f >= 1 && near_expiry))
             {
                 push(
                     "refresh-failing",

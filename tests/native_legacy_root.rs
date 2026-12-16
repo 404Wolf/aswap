@@ -386,6 +386,35 @@ fn health_child() {
     assert_eq!(problems(&report), [("one", "auth-rejected", None)]);
     fs::remove_file(profile.join("usage-cache.json")).unwrap();
 
+    // One failed refresh is a blip; a second in a row is a problem.
+    let fail = |at| {
+        let _lock = native.lock().unwrap();
+        refresh::refresh_with(&native, &one, at, true, |_, _| {
+            Err(aswap::usage::Failure {
+                kind: "network",
+                status: None,
+                retry_after: 0,
+            })
+        })
+        .unwrap_err();
+    };
+    let now = aswap::now();
+    fail(now);
+    let report = health::check(&native, None, now).unwrap();
+    assert!(report.healthy, "{}", report.text());
+    fail(now + 3600);
+    let report = health::check(&native, None, now + 3600).unwrap();
+    assert_eq!(problems(&report), [("one", "refresh-failing", None)]);
+    let succeed = {
+        let _lock = native.lock().unwrap();
+        refresh::refresh_with(&native, &one, now + 7200, true, |_, _| {
+            Ok(json!({"access_token":"synthetic-one-new","refresh_token":"synthetic-one-rotated","expires_in":28800}))
+        })
+        .unwrap()
+    };
+    assert!(succeed);
+    assert!(health::check(&native, None, now + 7200).unwrap().healthy);
+
     // The owner's profile must keep its real refresh token.
     let mut auth = profile_auth(&native, &one);
     auth["claudeAiOauth"]["refreshToken"] = json!(refresh::OWNER_MANAGED);
@@ -434,7 +463,9 @@ fn declaration_child() {
         err.contains("ASWAP_AGY_LEGACY_FENCE must be on or off"),
         "{err}"
     );
-    // Without a separate Agy store there is nothing to declare.
+    // Without a separate Agy store there is nothing to declare: the
+    // variable alone (a child that dropped ASWAP_AGY_HOME) opens standalone,
+    // while the setting in config.toml without a root is refused.
     let (ok, err) = stderr(
         Command::new(bin)
             .args(["list"])
@@ -442,11 +473,26 @@ fn declaration_child() {
             .env_remove("ASWAP_AGY_PRIVATE_ROOT")
             .env("ASWAP_AGY_LEGACY_FENCE", "off"),
     );
+    assert!(ok, "{err}");
+    let config_dir = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("aswap");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[stores.agy]\nlegacy_fence = false\n",
+    )
+    .unwrap();
+    let (ok, err) = stderr(
+        Command::new(bin)
+            .args(["list"])
+            .env_remove("ASWAP_AGY_HOME")
+            .env_remove("ASWAP_AGY_PRIVATE_ROOT"),
+    );
     assert!(!ok);
     assert!(
         err.contains("legacy_fence requires a separate agy store root"),
         "{err}"
     );
+    fs::remove_file(config_dir.join("config.toml")).unwrap();
 
     // `[stores.agy] legacy_fence = false` is the same declaration, and the
     // environment overrides it either way.

@@ -557,7 +557,8 @@ impl StoreView {
     pub fn from_env() -> Result<Self> {
         let legacy = Store::root_from_env()?;
         let configured = store_config()?.stores.agy.unwrap_or_default();
-        let fence = legacy_fence_from_env()?.or(configured.legacy_fence);
+        let from_env = legacy_fence_from_env()?;
+        let fence = from_env.or(configured.legacy_fence);
         let private = std::env::var_os("ASWAP_AGY_PRIVATE_ROOT")
             .map(PathBuf::from)
             .or(configured.private_root);
@@ -597,7 +598,9 @@ impl StoreView {
                     "agy private_root and program require a separate agy store root",
                 ));
             }
-            None if fence.is_some() => {
+            // The environment variable travels with ASWAP_AGY_HOME; a child
+            // that dropped the store routing but kept it opens standalone.
+            None if configured.legacy_fence.is_some() => {
                 return Err(Error("agy legacy_fence requires a separate agy store root"));
             }
             None => None,
