@@ -199,3 +199,73 @@ fn real_transport_round_trip_diagnoses_owner_role_and_preserves_duplicate_aliase
         assert!(!output.contains("alice@example.com") && !output.contains("synthetic-transport"));
     }
 }
+
+#[test]
+fn same_host_sync_retains_follower_history_through_ssh_failure_and_recovery() {
+    use aswap::{
+        coordination,
+        store::{self, Store},
+    };
+
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let store = Store::open(data.join("aswap")).unwrap();
+    let state = store.root.join("coordination.json");
+    let enrolled = coordination::Settings {
+        host: Some("synthetic-owner".into()),
+        last_sync: 100,
+        last_attempt: 120,
+        failures: 2,
+        last_issued: 200,
+        watch_next: 300,
+        watch_failures: 4,
+        ..Default::default()
+    };
+    store::json_write(&state, &enrolled).unwrap();
+    let ssh = t.path().join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+read -r request
+[ -n "$ISSUED" ] || exit 255
+printf '{"protocol":1,"issued_at":%s,"profiles":[]}\n' "$ISSUED"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let sync = |issued: &str| {
+        Command::new(env!("CARGO_BIN_EXE_aswap"))
+            .args(["sync", "--", "synthetic-owner"])
+            .env_clear()
+            .env("PATH", t.path())
+            .env("HOME", t.path())
+            .env("XDG_DATA_HOME", &data)
+            .env("ISSUED", issued)
+            .output()
+            .unwrap()
+            .status
+    };
+
+    assert!(!sync("").success());
+    let failed = coordination::settings(&store).unwrap();
+    assert_eq!(failed.host, enrolled.host);
+    assert_eq!(failed.last_sync, enrolled.last_sync);
+    assert_eq!(failed.last_issued, enrolled.last_issued);
+    assert_eq!(failed.failures, enrolled.failures + 1);
+    assert!(failed.last_attempt > enrolled.last_attempt);
+    assert_eq!(failed.watch_next, enrolled.watch_next);
+    assert_eq!(failed.watch_failures, enrolled.watch_failures);
+
+    // Explicit retries bypass backoff, but an older reply cannot roll back the packet.
+    assert!(sync("199").success());
+    let stale = coordination::settings(&store).unwrap();
+    assert_eq!(stale.last_issued, enrolled.last_issued);
+    assert_eq!(stale.failures, 0);
+    assert!(sync("201").success());
+    let recovered = coordination::settings(&store).unwrap();
+    assert_eq!(recovered.last_issued, 201);
+    assert!(recovered.last_sync > enrolled.last_sync);
+    assert_eq!(recovered.failures, 0);
+    assert_eq!(recovered.watch_next, enrolled.watch_next);
+    assert_eq!(recovered.watch_failures, enrolled.watch_failures);
+}

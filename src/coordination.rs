@@ -276,19 +276,23 @@ pub fn configure(store: &Store, host: &str) -> Result<usize> {
                 "sync: owner-role-conflict; use sync --off before becoming a follower",
             ));
         }
-        let _idle = if current.host.is_none() {
-            idle_profiles(store)?
-        } else {
-            Vec::new()
-        };
-        store::json_write(
-            &store.root.join("coordination.json"),
-            &Settings {
-                owner: false,
-                host: Some(host.into()),
-                ..Settings::default()
-            },
-        )?;
+        // Repeating the same alias is an explicit poll. Keep its retry history
+        // and packet ordering even if the exchange fails.
+        if current.host.as_deref() != Some(host) {
+            let _idle = if current.host.is_none() {
+                idle_profiles(store)?
+            } else {
+                Vec::new()
+            };
+            store::json_write(
+                &store.root.join("coordination.json"),
+                &Settings {
+                    owner: false,
+                    host: Some(host.into()),
+                    ..Settings::default()
+                },
+            )?;
+        }
     }
     poll(store, None, true)
 }
