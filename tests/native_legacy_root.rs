@@ -386,10 +386,16 @@ fn health_child() {
     assert_eq!(problems(&report), [("one", "auth-rejected", None)]);
     fs::remove_file(profile.join("usage-cache.json")).unwrap();
 
-    // One failed refresh is a blip; a second in a row is a problem.
-    let fail = |at| {
+    // One failed refresh is a blip, even on the scheduled (unforced)
+    // attempt near expiry; a second in a row is a problem.
+    let now = aswap::now();
+    let near = (now + 600) * 1000;
+    let mut auth = profile_auth(&native, &one);
+    auth["claudeAiOauth"]["expiresAt"] = json!(near);
+    store::json_write(&profile.join(".credentials.json"), &auth).unwrap();
+    let fail = |at, force| {
         let _lock = native.lock().unwrap();
-        refresh::refresh_with(&native, &one, at, true, |_, _| {
+        refresh::refresh_with(&native, &one, at, force, |_, _| {
             Err(aswap::usage::Failure {
                 kind: "network",
                 status: None,
@@ -398,22 +404,21 @@ fn health_child() {
         })
         .unwrap_err();
     };
-    let now = aswap::now();
-    fail(now);
+    fail(now, false);
     let report = health::check(&native, None, now).unwrap();
     assert!(report.healthy, "{}", report.text());
-    fail(now + 3600);
-    let report = health::check(&native, None, now + 3600).unwrap();
+    fail(now + 300, true);
+    let report = health::check(&native, None, now + 300).unwrap();
     assert_eq!(problems(&report), [("one", "refresh-failing", None)]);
     let succeed = {
         let _lock = native.lock().unwrap();
-        refresh::refresh_with(&native, &one, now + 7200, true, |_, _| {
+        refresh::refresh_with(&native, &one, now + 400, true, |_, _| {
             Ok(json!({"access_token":"synthetic-one-new","refresh_token":"synthetic-one-rotated","expires_in":28800}))
         })
         .unwrap()
     };
     assert!(succeed);
-    assert!(health::check(&native, None, now + 7200).unwrap().healthy);
+    assert!(health::check(&native, None, now + 400).unwrap().healthy);
 
     // The owner's profile must keep its real refresh token.
     let mut auth = profile_auth(&native, &one);
