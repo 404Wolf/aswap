@@ -46,6 +46,7 @@ pub mod shared;
 pub mod session;
 
 pub mod coordination;
+pub mod health;
 pub mod refresh;
 
 pub mod live;

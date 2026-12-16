@@ -18,7 +18,7 @@ use std::{
     name = "aswap",
     version = env!("ASWAP_VERSION"),
     about = "Private account profiles for Claude Code, Codex CLI, and Antigravity CLI",
-    after_long_help = "To reuse a separate Antigravity store, set [stores.agy] in the aswap config.toml. Set root to the absolute account store path, including its final /aswap component when migrating a standalone store. Set private_root to its private state directory (defaults to ~/.local/state/agy-private). ASWAP_AGY_HOME and ASWAP_AGY_PRIVATE_ROOT override those paths. Optional program pins the absolute native agy binary for that store."
+    after_long_help = "To reuse a separate Antigravity store, set [stores.agy] in the aswap config.toml. Set root to the absolute account store path, including its final /aswap component when migrating a standalone store. Set private_root to its private state directory (defaults to ~/.local/state/agy-private). ASWAP_AGY_HOME and ASWAP_AGY_PRIVATE_ROOT override those paths. Optional program pins the absolute native agy binary for that store. legacy_fence = false (or ASWAP_AGY_LEGACY_FENCE=off) declares that no pre-Agy aswap shares the Claude/Codex root, so it is not fenced and refresh runs there."
 )]
 struct Cli {
     #[arg(
@@ -137,6 +137,10 @@ enum Action {
     },
     /// Show all profiles and quota windows, refreshing through cache/backoff.
     Status { provider: Option<Provider> },
+    /// Check that Claude/Codex logins are kept usable here: no 401/403,
+    /// no expired access token, refresh running on the owner. Local files
+    /// only; exits 1 when unhealthy.
+    Health { provider: Option<Provider> },
     /// Configure one refresh owner, or pull access-only profiles/cache over SSH.
     Sync {
         host: Option<String>,
@@ -1104,6 +1108,12 @@ fn execute(cli: Cli) -> Result<i32> {
                     format!("Synced {count} profiles from refresh owner (access-only credentials)"),
                 )?;
             }
+        }
+        Action::Health { provider } => {
+            let report = aswap::health::check(&view.legacy()?, provider, now())?;
+            let value = serde_json::to_value(&report).safe("cannot encode health report")?;
+            output(&value, cli.json, report.text())?;
+            return Ok(i32::from(!report.healthy));
         }
         Action::Waybar { once, interval } => loop {
             let stores = view.stores(None)?;

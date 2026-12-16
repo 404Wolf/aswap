@@ -182,6 +182,18 @@ there. Existing legacy supervisors can continue using their original
 Claude/Codex state. Stores without the marker or a separate Agy
 configuration keep the standalone behavior.
 
+The fence assumes an older supervisor still refreshes the shared
+Claude/Codex logins. Once every aswap using that root is a native build,
+declare it with `legacy_fence = false` under `[stores.agy]` (or
+`ASWAP_AGY_LEGACY_FENCE=off`, which overrides the file): the root then opens
+unfenced beside the separate Agy store, so the refresh owner refreshes Claude
+and Codex tokens and hands them to running sessions again. Set it wherever
+the Agy store is configured. An existing marker is left in place and ignored
+by these invocations; any process that opened the root fenced stays fenced.
+Retire the older supervisors before declaring it: two refreshers of one
+login revoke each other's tokens. `aswap health` exits non-zero (and says
+`refresh-disabled-by-legacy-fence`) when a refresh owner's root is fenced.
+
 - **Only personal sign-ins.** An API key, application-default credentials
   or a Cloud project login is refused: those are billed. A launch also
   refuses settings with `useG1Credits` on (paid credits once quota runs

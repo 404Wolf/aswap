@@ -381,6 +381,10 @@ pub struct Store {
 enum StoreScope {
     Standalone,
     Legacy,
+    /// The legacy root beside a separate Agy store, declared shared with no
+    /// pre-Agy binary (`legacy_fence = false`): no fence, and a marker left
+    /// by an earlier fenced invocation is ignored, so native refresh runs.
+    Native,
     Agy {
         private_root: PathBuf,
         program: Option<PathBuf>,
@@ -410,6 +414,9 @@ fn legacy_marker(root: &Path) -> Result<bool> {
 pub struct StoreView {
     legacy: PathBuf,
     agy: Option<AgyStore>,
+    /// Whether the legacy root is fenced for older binaries while a
+    /// separate Agy store is configured (the default).
+    fence: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -493,6 +500,22 @@ struct AgyConfig {
     root: Option<PathBuf>,
     private_root: Option<PathBuf>,
     program: Option<PathBuf>,
+    /// false declares that no pre-Agy aswap shares the legacy root.
+    legacy_fence: Option<bool>,
+}
+
+/// `ASWAP_AGY_LEGACY_FENCE` overrides `[stores.agy] legacy_fence`.
+fn legacy_fence_from_env() -> Result<Option<bool>> {
+    match std::env::var_os("ASWAP_AGY_LEGACY_FENCE") {
+        None => Ok(None),
+        Some(value) => match value.to_str() {
+            Some("1" | "on" | "true") => Ok(Some(true)),
+            Some("0" | "off" | "false") => Ok(Some(false)),
+            _ => Err(Error(
+                "ASWAP_AGY_LEGACY_FENCE must be on or off (1/0, true/false)",
+            )),
+        },
+    }
 }
 
 struct AgyStore {
@@ -534,6 +557,7 @@ impl StoreView {
     pub fn from_env() -> Result<Self> {
         let legacy = Store::root_from_env()?;
         let configured = store_config()?.stores.agy.unwrap_or_default();
+        let fence = legacy_fence_from_env()?.or(configured.legacy_fence);
         let private = std::env::var_os("ASWAP_AGY_PRIVATE_ROOT")
             .map(PathBuf::from)
             .or(configured.private_root);
@@ -573,16 +597,29 @@ impl StoreView {
                     "agy private_root and program require a separate agy store root",
                 ));
             }
+            None if fence.is_some() => {
+                return Err(Error("agy legacy_fence requires a separate agy store root"));
+            }
             None => None,
         };
-        Ok(Self { legacy, agy })
+        Ok(Self {
+            legacy,
+            agy,
+            fence: fence.unwrap_or(true),
+        })
+    }
+
+    /// Whether the legacy root is fenced for pre-Agy binaries: a separate
+    /// Agy store is configured and `legacy_fence` was not turned off.
+    pub fn legacy_fenced(&self) -> bool {
+        self.agy.is_some() && self.fence
     }
 
     pub fn legacy(&self) -> Result<Store> {
-        let scope = if self.agy.is_some() {
-            StoreScope::Legacy
-        } else {
-            StoreScope::Standalone
+        let scope = match (&self.agy, self.fence) {
+            (Some(_), true) => StoreScope::Legacy,
+            (Some(_), false) => StoreScope::Native,
+            (None, _) => StoreScope::Standalone,
         };
         let store = Store::open_scoped(self.legacy.clone(), scope)?;
         if store.legacy_compatibility() {
@@ -907,11 +944,16 @@ impl Store {
         if root.ancestors().any(|p| p.join(".git").exists()) {
             return Err(Error("account stores must live outside a Git checkout"));
         }
+        // The marker is still validated for a Native view, which ignores it:
+        // an unreadable marker means the root is not in a known state.
         let scope = if legacy_marker(&root)? {
-            if matches!(scope, StoreScope::Agy { .. }) {
-                return Err(Error("a fenced legacy store cannot be used for agy"));
+            match scope {
+                StoreScope::Agy { .. } => {
+                    return Err(Error("a fenced legacy store cannot be used for agy"));
+                }
+                StoreScope::Native => StoreScope::Native,
+                _ => StoreScope::Legacy,
             }
-            StoreScope::Legacy
         } else {
             scope
         };
@@ -957,9 +999,16 @@ impl Store {
 
     /// This root is shared with Claude/Codex binaries predating agy support.
     pub fn legacy_compatibility(&self) -> bool {
-        matches!(self.scope, StoreScope::Legacy)
-            // A standalone handle can outlive admission of this root.
-            || !matches!(legacy_marker(&self.root), Ok(false))
+        match self.scope {
+            StoreScope::Legacy => true,
+            // Declared free of pre-Agy binaries: a marker that older fenced
+            // invocations keep only fences those invocations.
+            StoreScope::Native => false,
+            StoreScope::Agy { .. } | StoreScope::Standalone => {
+                // A standalone handle can outlive admission of this root.
+                !matches!(legacy_marker(&self.root), Ok(false))
+            }
+        }
     }
 
     /// The provider's own home: for agy the user's `~/.gemini`, whose
@@ -1000,7 +1049,8 @@ impl Store {
             ));
         }
         match (&self.scope, provider) {
-            (StoreScope::Agy { .. }, Provider::Claude | Provider::Codex) => {
+            (StoreScope::Agy { .. }, Provider::Claude | Provider::Codex)
+            | (StoreScope::Native, Provider::Agy) => {
                 Err(Error("account provider is assigned to a different store"))
             }
             _ => Ok(()),
