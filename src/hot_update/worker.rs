@@ -176,12 +176,21 @@ mod tests {
     fn partial_or_stalled_handshake_does_not_activate() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("fixture");
-        for script in ["printf wrong", "printf aswap; exec /bin/sleep 20"] {
+        // The owner sends nothing until the entire greeting arrives. A shell
+        // builtin keeps the partial greeting open even on minimal systems.
+        for (script, stalls) in [
+            ("printf wrong", false),
+            ("printf aswap; IFS= read -r line", true),
+        ] {
             fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             let start = Instant::now();
             assert!(Worker::start(&path, "fixture".into()).is_err());
-            assert!(start.elapsed() < Duration::from_secs(5));
+            let elapsed = start.elapsed();
+            if stalls {
+                assert!(elapsed >= Duration::from_millis(900));
+            }
+            assert!(elapsed < Duration::from_secs(5));
         }
     }
 }
