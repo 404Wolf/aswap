@@ -5,6 +5,7 @@ private worker exits before readiness. With only OLD and NEW, exercise pin
 rejection but skip the incompatible worker case.
 """
 import contextlib
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -119,7 +120,7 @@ def report(env, mode="status", success=True):
     return hosts
 
 
-@contextlib.contextmanager
+@contextmanager
 def running(env, args, terminal=sp.DEVNULL):
     with sp.Popen([env.get("ASWAP_UPDATE_BIN", pin_path(env)), *args], cwd=env["HOME"], env=env,
                   stdin=terminal, stdout=terminal, stderr=sp.DEVNULL) as child:
