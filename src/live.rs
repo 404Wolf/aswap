@@ -27,6 +27,12 @@ struct Record {
     #[serde(default)]
     view: Option<PathBuf>,
 }
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+use darwin::{alive, boot, process};
+
+#[cfg(not(target_os = "macos"))]
 fn process(pid: u32) -> Option<Process> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, tail) = text.rsplit_once(')')?;
@@ -39,6 +45,7 @@ fn process(pid: u32) -> Option<Process> {
         start: fields.get(19)?.parse().ok()?,
     })
 }
+#[cfg(not(target_os = "macos"))]
 fn alive(p: &Process) -> bool {
     if let Some(current) = process(p.pid) {
         return p.start == current.start;
@@ -49,6 +56,7 @@ fn alive(p: &Process) -> bool {
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
+#[cfg(not(target_os = "macos"))]
 fn boot() -> Result<String> {
     fs::read_to_string("/proc/sys/kernel/random/boot_id").safe("cannot identify system boot")
 }
@@ -80,7 +88,11 @@ impl Lease {
     }
     fn record_child(&self, pid: u32, history_only: bool) -> Result<()> {
         self.update(|record| {
-            record.child = process(pid);
+            #[cfg(not(target_os = "macos"))]
+            let child = process(pid);
+            #[cfg(target_os = "macos")]
+            let child = darwin::child(pid);
+            record.child = child;
             record.history_only = history_only;
         })
     }
@@ -292,7 +304,9 @@ pub fn sessions(store: &Store) -> Result<Vec<serde_json::Value>> {
             let path = entry.safe("cannot inspect live session")?.path();
             let record: Record = store::json_read(&path)?;
             if !record.history_only {
-                let terminal = record.terminal.or_else(|| {
+                let terminal = record.terminal;
+                #[cfg(not(target_os = "macos"))]
+                let terminal = terminal.or_else(|| {
                     let bytes = fs::read(format!("/proc/{}/environ", record.parent.pid)).ok()?;
                     bytes.split(|b| *b == 0).find_map(|entry| {
                         entry
