@@ -314,18 +314,20 @@ fn sandbox_in(parent: Option<&Path>) -> Result<tempfile::TempDir> {
     }
     Ok(temporary)
 }
-/// A sandboxed agy is killed if aswap dies, so a killed aswap never leaves
-/// it running (with a whole login, for a renewal) or orphaned.
+/// Linux kills the sandboxed agy if aswap dies. On macOS the parent check
+/// only covers startup. Abrupt termination later can orphan a renewal
+/// process with its login.
 fn die_with_parent(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: getpid and prctl are async-signal-safe; nothing is allocated.
     let parent = unsafe { libc::getpid() };
     unsafe {
         command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // aswap may have died before prctl took effect.
+            // aswap may already have died during startup.
             if libc::getppid() != parent {
                 libc::_exit(1);
             }

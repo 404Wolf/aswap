@@ -265,6 +265,8 @@ fn sandboxed_command(
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            // On macOS, abrupt parent death after this hook can leave the CLI running.
+            #[cfg(target_os = "linux")]
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
             }

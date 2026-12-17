@@ -1068,10 +1068,9 @@ fn send_prompt(
     run_bounded(&mut command, root, SEND_DEADLINE)
 }
 
-/// The prompt's process: its own process group, so a deadline kills
-/// whatever agy started too, and killed with the thread that runs it, so
-/// an aswap killed mid-prompt (a systemd timeout, the OOM killer) can't
-/// leave agy running.
+/// Give the prompt its own process group for cleanup on exit or timeout.
+/// Linux also kills agy if the parent thread dies. On macOS an abrupt
+/// parent exit after the startup check can leave the prompt running.
 fn guarded(command: &mut Command) -> &mut Command {
     use std::os::unix::process::CommandExt;
     // SAFETY: getpid is async-signal-safe and called before the fork.
@@ -1081,10 +1080,11 @@ fn guarded(command: &mut Command) -> &mut Command {
     // async-signal-safe, between fork and exec.
     unsafe {
         command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // The parent died before prctl took effect: don't run at all.
+            // Do not start if the parent already died.
             if libc::getppid() != parent {
                 libc::_exit(1);
             }
