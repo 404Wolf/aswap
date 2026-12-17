@@ -382,6 +382,17 @@ impl Cached {
             serde_json::json!({"class":class,"http_status":status,"retry_after_seconds":self.retry_after,"source":if error.starts_with("refresh-"){"oauth-refresh"}else if error.starts_with("codex-"){"codex-app-server"}else if error.starts_with("claude-cli-"){"claude-cli"}else{"usage"}}),
         )
     }
+    /// Whether this account is known to be exhausted or unusable right now
+    /// (exhausted quota, unverified limit, live `provider-limit` from a running
+    /// session, or expired/rejected `http-401` credentials).
+    pub fn is_exhausted_or_unusable(&self, at: u64) -> bool {
+        !self.unverified_limits.is_empty()
+            || self.used(at).is_some_and(|v| v >= 100.0)
+            || self.error.as_deref() == Some("provider-limit")
+            || self.error.as_deref() == Some("http-401")
+            || self.http_status == Some(401)
+    }
+
     pub fn used(&self, at: u64) -> Option<f64> {
         if self.error.is_some() || !self.unverified_limits.is_empty() || self.stale(at) {
             None
@@ -1176,6 +1187,9 @@ fn usage_wait(c: &Cached, at: u64) -> bool {
 /// which only lowers it). None for any other row.
 pub fn rate_limited_last_known(c: &Cached, at: u64) -> Option<f64> {
     if !usage_rate_limited(c)
+        || c.error.as_deref() == Some("provider-limit")
+        || c.error.as_deref() == Some("http-401")
+        || c.http_status == Some(401)
         || c.fetched_at == 0
         || !c.unverified_limits.is_empty()
         || c.usage.ordinary_usage == OrdinaryUsage::Denied
@@ -1763,8 +1777,7 @@ pub fn choose<'a>(
     let used = current_cache.used(at);
     let exhausted = limited
         || !settings.allows(current, pinned)
-        || !current_cache.unverified_limits.is_empty()
-        || used.is_some_and(|v| v >= 100.0);
+        || current_cache.is_exhausted_or_unusable(at);
     if !exhausted
         && (pinned == Some(current)
             || used.is_none_or(|v| v < threshold || at.saturating_sub(settings.last_switch) < 300))
@@ -1871,6 +1884,7 @@ pub fn mark_limited(store: &Store, account: &Account) -> Result<()> {
         entry.http_status = None;
         entry.retry_after = None;
     }
+    entry.last_attempt = now();
     entry.next_poll_at = entry.next_poll_at.max(now().saturating_add(TTL));
     store::json_write(&path, &entry)
 }
