@@ -302,7 +302,9 @@ fn live(dir: &Path, pin: &str) -> Option<Record> {
     private(dir).ok()?;
     let lock = open(&dir.join("live")).ok()?;
     let s: Record = read(&dir.join("status")).ok()?;
-    if lock.try_lock_exclusive().err()?.kind() != std::io::ErrorKind::WouldBlock
+    // Only an owner's exclusive lock indicates liveness. Concurrent scanners
+    // must be able to probe the same stale registration together.
+    if FileExt::try_lock_shared(&lock).err()?.kind() != std::io::ErrorKind::WouldBlock
         || s.pin != pin
         || !valid_rev(&s.status.owner_rev)
         || s.status
@@ -469,6 +471,11 @@ mod tests {
         record.status.role = "monitor".into();
         write(dir, "status", &record).unwrap();
         FileExt::unlock(&lock).unwrap();
+        assert!(live(dir, &key).is_none());
+
+        // Keep a second scanner's shared probe open throughout discovery.
+        let scanner = open(&dir.join("live")).unwrap();
+        FileExt::try_lock_shared(&scanner).unwrap();
         assert!(live(dir, &key).is_none());
     }
 
