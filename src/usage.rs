@@ -1736,20 +1736,16 @@ pub(crate) fn refresh_warranted(
             .and_then(|auth| crate::refresh::expires_at(provider, &auth))
             .is_some_and(|expiry| expiry <= at)
 }
-/// Ranks two eligible accounts: soonest weekly reset first under
-/// `WeeklyReset` (unknown resets last), then most headroom.
-fn rank(prefer: Prefer, a: &Cached, b: &Cached, at: u64) -> std::cmp::Ordering {
-    let by_reset = match prefer {
-        Prefer::Headroom => std::cmp::Ordering::Equal,
-        Prefer::WeeklyReset => match (a.usage.weekly_reset(at), b.usage.weekly_reset(at)) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        },
-    };
-    by_reset.then_with(|| a.used(at).unwrap().total_cmp(&b.used(at).unwrap()))
+use crate::hot_update::policy::{Candidate, Decision as Policy};
+
+fn candidate(cache: &Cached, at: u64) -> Candidate {
+    Candidate {
+        used: cache.used(at),
+        last_known: rate_limited_last_known(cache, at),
+        weekly: cache.usage.weekly_reset(at),
+    }
 }
+
 /// Prefer fresh quotas below the threshold with hysteresis and cooldown.
 /// An exhausted account may use remaining quota above the soft threshold.
 pub fn choose<'a>(
@@ -1767,48 +1763,22 @@ pub fn choose<'a>(
         || !settings.allows(current, pinned)
         || !current_cache.unverified_limits.is_empty()
         || used.is_some_and(|v| v >= 100.0);
-    if !exhausted
-        && (pinned == Some(current)
-            || used.is_none_or(|v| v < threshold || at.saturating_sub(settings.last_switch) < 300))
-    {
-        return None;
+    let eligible: Vec<_> = entries
+        .iter()
+        .filter(|(a, _)| a.label != current && settings.allows(&a.label, pinned))
+        .collect();
+    let choice = Policy::Select {
+        candidates: eligible.iter().map(|(_, c)| candidate(c, at)).collect(),
+        threshold,
+        prefer: settings.prefer,
+        exhausted,
+        current: used,
+        cooling: pinned == Some(current) || at.saturating_sub(settings.last_switch) < 300,
     }
-    let eligible = |ceiling: f64, forced: bool, preference: Prefer| {
-        entries
-            .iter()
-            .filter(|(a, c)| {
-                a.label != current
-                    && settings.allows(&a.label, pinned)
-                    && c.used(at).is_some_and(|v| {
-                        v < ceiling && (forced || used.is_some_and(|u| u - v >= 10.0))
-                    })
-            })
-            .min_by(|(_, a), (_, b)| rank(preference, a, b, at))
-            .map(|(a, _)| a)
-    };
-    // Every known account is at or over the threshold: one whose usage
-    // check is only rate-limited, last known under it in this weekly
-    // window, is the better bet (lowest first). If it is spent after all,
-    // its session's limit notice takes the usual path.
-    let rate_limited = || {
-        entries
-            .iter()
-            .filter(|(a, _)| a.label != current && settings.allows(&a.label, pinned))
-            .filter_map(|(a, c)| {
-                rate_limited_last_known(c, at)
-                    .filter(|v| *v < threshold)
-                    .map(|v| (a, v))
-            })
-            .min_by(|(_, x), (_, y)| x.total_cmp(y))
-            .map(|(a, _)| a)
-    };
-    eligible(threshold, exhausted, settings.prefer)
-        .or_else(|| exhausted.then(rate_limited).flatten())
-        .or_else(|| {
-            exhausted
-                .then(|| eligible(100.0, true, Prefer::Headroom))
-                .flatten()
-        })
+    .decide();
+    eligible
+        .get(choice.checked_sub(1)? as usize)
+        .map(|(a, _)| a)
 }
 /// A switch that is not forced by quota: with `WeeklyReset`, a new launch (or
 /// the selection monitor) moves to an eligible account whose weekly window
@@ -1825,18 +1795,22 @@ pub fn prefer_at_launch<'a>(
         return None;
     }
     let (_, mine) = entries.iter().find(|(a, _)| a.label == current)?;
-    let best = entries
+    let eligible: Vec<_> = entries
         .iter()
         .filter(|(a, c)| {
-            settings.allows(&a.label, None) && c.used(at).is_some_and(|v| v < settings.threshold)
+            a.label != current
+                && settings.allows(&a.label, None)
+                && c.used(at).is_some_and(|v| v < settings.threshold)
         })
-        .min_by(|(_, a), (_, b)| rank(prefer, a, b, at))?;
-    let sooner = match (best.1.usage.weekly_reset(at), mine.usage.weekly_reset(at)) {
-        (Some(x), Some(y)) => x < y,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    (best.0.label != current && sooner).then_some(&best.0)
+        .collect();
+    let choice = Policy::EarlierReset {
+        candidates: eligible.iter().map(|(_, c)| candidate(c, at)).collect(),
+        current_reset: mine.usage.weekly_reset(at),
+    }
+    .decide();
+    eligible
+        .get(choice.checked_sub(1)? as usize)
+        .map(|(a, _)| a)
 }
 
 /// A provider rejected this session's credentials; preserve quota as last-known.

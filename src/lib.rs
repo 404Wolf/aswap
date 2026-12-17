@@ -53,6 +53,7 @@ pub mod live;
 
 pub mod models;
 
+pub mod hot_update;
 pub mod reset;
 pub mod retention;
 pub mod switch_gate;

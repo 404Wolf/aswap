@@ -1566,7 +1566,11 @@ pub fn verify_due(store: &Store, provider: Provider) -> Option<u64> {
 /// less when a post-reset re-read is due sooner.
 pub fn monitor_wait(store: &Store, provider: Provider, at: u64) -> u64 {
     let interval = store.poll_interval_seconds();
-    verify_due(store, provider).map_or(interval, |due| due.saturating_sub(at).clamp(1, interval))
+    crate::hot_update::policy::Decision::Monitor {
+        interval,
+        verify_in: verify_due(store, provider).map(|due| due.saturating_sub(at)),
+    }
+    .decide()
 }
 
 pub fn log_path(store: &Store) -> PathBuf {

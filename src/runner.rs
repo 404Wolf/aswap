@@ -83,6 +83,7 @@ pub fn run(
     args: &[String],
     auto: bool,
 ) -> Result<i32> {
+    let mut policy = crate::hot_update::Host::new("supervisor")?;
     let checked_args = (provider == Provider::Agy)
         .then(|| crate::agy::check_args(args))
         .transpose()?;
@@ -396,6 +397,7 @@ pub fn run(
                     }
                 }
             }
+            policy.checkpoint();
             // The owner exchange runs off this thread so a slow owner never
             // freezes the terminal; apply its profiles once it lands.
             if syncing.as_ref().is_some_and(|s| s.is_finished())
@@ -405,7 +407,8 @@ pub fn run(
                 let _ = view.sync(store, &account);
             }
             if syncing.is_none() && now() >= next_sync {
-                next_sync = now().saturating_add(30);
+                next_sync =
+                    now().saturating_add(crate::hot_update::policy::Decision::Sync.decide());
                 syncing = background_poll(store);
                 if syncing.is_none() {
                     let _ = crate::refresh::for_run(store, &account);
@@ -869,6 +872,7 @@ pub fn run(
         let mut reset_now = true;
         let (next, next_lease, fallback) = loop {
             while quota_wait && (target.is_none() || restarts.capped()) {
+                policy.checkpoint();
                 wake.poke(&mut reset_log, store, provider);
                 if reset_now && target.is_none() {
                     reset_now = false;
@@ -1933,12 +1937,21 @@ impl Wake {
             .chain(hold)
             .filter(|when| *when > at)
             .min()
-            .unwrap_or(at.saturating_add(300))
-            .min(at.saturating_add(300));
-        self.next = next.saturating_add(self.stagger);
+            .map(|when| when - at);
+        let delay = crate::hot_update::policy::Decision::Wake {
+            until: next,
+            stagger: self.stagger,
+        }
+        .decide();
+        self.next = at.saturating_add(delay);
     }
     fn retry(&mut self, at: u64) {
-        self.next = at.saturating_add(6 + self.stagger % 5);
+        self.next = at.saturating_add(
+            crate::hot_update::policy::Decision::Retry {
+                stagger: self.stagger,
+            }
+            .decide(),
+        );
     }
     /// Check now: the Codex reset log changed (a reset may have been
     /// redeemed), so waiting for the next scheduled check would only delay

@@ -32,6 +32,15 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Update opted-in run/watch policy workers. The resource owner stays on its original build.
+    HotUpdate {
+        /// List registered owners and their policy workers.
+        #[arg(long, conflicts_with = "dry_run")]
+        status: bool,
+        /// Preview the owners targeted by this pinned installation.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Preview retention of finished runtime views.
     Gc {
         /// Remove eligible views and preserve their transcripts.
@@ -553,9 +562,15 @@ fn execute(cli: Cli) -> Result<i32> {
         output(&value, cli.json, report.text())?;
         return Ok(i32::from(report.incomplete()));
     }
+    if let Action::HotUpdate { status, dry_run } = cli.command {
+        let report = aswap::hot_update::command(status, dry_run)?;
+        let value = serde_json::to_value(&report).safe("cannot encode hot-update report")?;
+        output(&value, cli.json, report.text())?;
+        return Ok(i32::from(!report.success));
+    }
     let view = StoreView::from_env()?;
     match cli.command {
-        Action::Gc { .. } => unreachable!(),
+        Action::Gc { .. } | Action::HotUpdate { .. } => unreachable!(),
         Action::Sessions { provider } => {
             let mut rows = Vec::new();
             for store in view.stores(provider)? {
@@ -1010,6 +1025,9 @@ fn execute(cli: Cli) -> Result<i32> {
                     )?;
                 }
                 AutoAction::Once | AutoAction::Watch => {
+                    let mut host = matches!(action, AutoAction::Watch)
+                        .then(|| aswap::hot_update::Host::new("monitor"))
+                        .transpose()?;
                     if matches!(action, AutoAction::Watch) {
                         // The monitor keeps the owner's push stream open and
                         // polls every 30s while no stream delivers, whatever
@@ -1017,6 +1035,9 @@ fn execute(cli: Cli) -> Result<i32> {
                         aswap::coordination::spawn_sync(&store);
                     }
                     loop {
+                        if let Some(host) = &mut host {
+                            host.checkpoint();
+                        }
                         // A reset first, so this tick's selection can use it.
                         let reset = match aswap::reset::tick(&store, provider) {
                             Ok(step) => step,
@@ -1035,12 +1056,14 @@ fn execute(cli: Cli) -> Result<i32> {
                             Ok(selected) => selected,
                             // The monitor outlives store trouble (a full disk, a
                             // busy lock): report it and try again next tick.
-                            Err(err) if matches!(action, AutoAction::Watch) => {
+                            Err(err) => {
+                                let Some(host) = &mut host else {
+                                    return Err(err);
+                                };
                                 eprintln!("aswap: monitor tick failed ({err}); retrying");
-                                std::thread::sleep(Duration::from_secs(usage::TTL.min(60)));
+                                host.sleep(Duration::from_secs(usage::TTL.min(60)));
                                 continue;
                             }
-                            Err(err) => return Err(err),
                         };
                         let mut report = json!({"provider":provider,"selected":selected});
                         if let Some(step) = &reset {
@@ -1053,12 +1076,12 @@ fn execute(cli: Cli) -> Result<i32> {
                                 .map(|s| format!("Selected {provider}:{s}"))
                                 .unwrap_or("No switch".into()),
                         )?;
-                        if matches!(action, AutoAction::Once) {
+                        let Some(host) = &mut host else {
                             break;
-                        }
+                        };
                         // A post-reset re-read due sooner wakes the monitor for it.
                         let wait = aswap::reset::monitor_wait(&store, provider, now());
-                        std::thread::sleep(Duration::from_secs(wait));
+                        host.sleep(Duration::from_secs(wait));
                     }
                 }
             }
@@ -1125,6 +1148,10 @@ fn execute(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__policy-v1")) {
+        let _ = aswap::hot_update::serve();
+        return;
+    }
     let cli = Cli::parse();
     let structured = cli.json;
     let code = match execute(cli) {

@@ -510,6 +510,62 @@ added under `schema_version` 1. For each account:
 The JSON never carries tokens, emails or paths; the plain-text output shows
 identity hints, so don't parse it.
 
+## Updating policy in running sessions (Linux and macOS)
+
+Opt in **before** starting `aswap run` or `aswap auto PROVIDER watch`.
+Set the same absolute installation path and data home for the owner and
+the update command. For example, in each shell or service environment:
+
+```sh
+export ASWAP_UPDATE_BIN="$HOME/.local/bin/aswap"
+"$ASWAP_UPDATE_BIN" hot-update --status
+```
+
+Launch the supervisor or monitor through that path. After installing a
+compatible new build there, preview and apply the update:
+
+```sh
+"$ASWAP_UPDATE_BIN" hot-update --dry-run
+"$ASWAP_UPDATE_BIN" hot-update --json
+"$ASWAP_UPDATE_BIN" hot-update --status
+```
+
+**The original process stays on its original build.** A persistent child
+from the new build makes future automatic account choices, including
+weekly-reset ranking, threshold and cooldown decisions, quota fallback and
+recovery ranking. It also schedules supervisor sync, retry and quota wakes
+and the next monitor tick. A tick already in progress finishes first.
+The owner enforces eligibility and timing bounds, applies changes and keeps
+the PTY, provider child, conversation tracker, leases and sync threads.
+Changes to those parts, provider polling, reset execution, authentication
+or the worker protocol require a fresh launch. Older or unregistered
+processes cannot be retrofitted.
+
+Use a trusted installation. Prefer switching a symlink atomically between
+immutable versioned executables, such as Nix store paths. Atomic replacement
+of a regular file also works. Never modify a running binary in place.
+The executable and its path must be owned by the current user or root and
+protected from other writers. A private directory under a sticky system
+temporary directory is supported. Root and processes running as your user
+are trusted. Workers start with an empty environment and private standard
+I/O. Their versioned protocol carries only numeric observations, flags and
+policy enums. No terminal, credentials or account labels cross it.
+
+The command targets all live registrations for the same pin under
+`$XDG_DATA_HOME/aswap-hot-update-v1` (default `~/.local/share/aswap-hot-update-v1`).
+Status and dry-run are read-only. Apply requests a specific executable
+digest and waits up to five seconds for acknowledgments. It exits nonzero
+for zero targets or any unconfirmed update. Each owner updates independently.
+`embedded` means the original policy is running. `active` identifies the
+worker PID and revision alongside the original owner. `failed` retains
+the previous policy on a rejected update or reverts to embedded policy if
+a worker dies or gives an invalid response. `pending` means acknowledgment
+was missing at timeout, for example during a long tick. Check status and
+retry after the owner is idle. Expired requests cannot activate a worker.
+Linux requires support for `close_range` with `CLOSE_RANGE_CLOEXEC` to
+isolate the worker. If descriptor isolation fails, the owner keeps its
+existing policy.
+
 ## How it works
 
 - Each account's login is stored privately under `~/.local/share/aswap/`
