@@ -455,7 +455,6 @@ mod tests {
             ack: None,
         };
         write(dir, "status", &record).unwrap();
-        assert!(live(dir, &key).is_none());
         lock.try_lock_exclusive().unwrap();
         assert!(live(dir, &key).is_some());
         assert!(live(dir, "different-installation").is_none());
@@ -463,6 +462,13 @@ mod tests {
         write(dir, "status", &record).unwrap();
         assert!(live(dir, &key).is_none());
         write(dir, "status", &"invalid").unwrap();
+        assert!(live(dir, &key).is_none());
+
+        // Probe the unlocked record last. A concurrent fork can inherit the
+        // probe's lock until exec, making an immediate reacquisition race.
+        record.status.role = "monitor".into();
+        write(dir, "status", &record).unwrap();
+        FileExt::unlock(&lock).unwrap();
         assert!(live(dir, &key).is_none());
     }
 

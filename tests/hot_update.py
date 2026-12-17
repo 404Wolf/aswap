@@ -70,9 +70,11 @@ def build(root):
         }
     """))
     target = root / "target"
+    # Run from the checkout so the incompatible copy uses Nix’s vendored Cargo config too.
     for rev, source in [("hot-old", ROOT), ("hot-new", ROOT), ("hot-reject", broken)]:
         sp.run(["cargo", "build", "--locked", "--offline", "--bin", "aswap",
-                "--target-dir", target], cwd=source, check=True,
+                "--manifest-path", source / "Cargo.toml", "--target-dir", target],
+               cwd=ROOT, check=True,
                env=dict(os.environ, ASWAP_SOURCE_REV=rev, CARGO_PROFILE_DEV_DEBUG="0"))
         yield Path(shutil.copyfile(target / "debug/aswap", root / rev))
 
