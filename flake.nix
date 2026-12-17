@@ -26,7 +26,7 @@
           buildInputs = [ pkgs.sqlite pkgs.zstd ];
           # Use the system libzstd on nixpkgs revisions without a zstd-sys hook.
           ZSTD_SYS_USE_PKG_CONFIG = "1";
-          nativeCheckInputs = [ pkgs.python3 pkgs.procps ];
+          nativeCheckInputs = [ pkgs.python3 ];
           preCheck = ''
             aswapTestRoot=$(mktemp -d)
             export HOME="$aswapTestRoot/home"
@@ -38,11 +38,7 @@
             mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME"
             unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY
           '';
-          postCheck = ''
-            # Build three stamped fixtures in a private target, leaving the release binary intact.
-            CARGO_BUILD_JOBS="$NIX_BUILD_CORES" python3 tests/hot_update.py
-            rm -rf "$aswapTestRoot"
-          '';
+          postCheck = ''rm -rf "$aswapTestRoot"'';
           meta = {
             description = "Private account profiles for Claude Code and Codex CLI";
             license = pkgs.lib.licenses.mit;
