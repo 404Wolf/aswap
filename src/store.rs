@@ -418,6 +418,8 @@ struct Config {
     stores: ProviderStores,
     #[serde(default)]
     polling: Polling,
+    #[serde(default)]
+    update: crate::update::UpdateConfig,
 }
 
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 900;
@@ -528,6 +530,16 @@ fn store_config() -> Result<Config> {
         return Err(Error("aswap configuration exceeds size limit"));
     }
     toml::from_str(&text).safe("invalid aswap store configuration")
+}
+
+/// Load the declarative `[update]` section from `config.toml`.
+pub fn update_config() -> Result<crate::update::UpdateConfig> {
+    Ok(store_config()?.update)
+}
+
+/// Directory for auto-update lock and state files.
+pub fn update_state_dir() -> Result<PathBuf> {
+    Ok(Store::root_from_env()?.join("update"))
 }
 
 impl StoreView {
