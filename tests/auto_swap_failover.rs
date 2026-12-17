@@ -156,3 +156,27 @@ fn adopt_refresh_owner_live_while_profile_is_running() {
     assert_eq!(settings.host.as_deref(), Some("synthetic-owner"));
     assert!(!settings.owner);
 }
+
+#[test]
+fn choose_switches_away_from_four_day_stale_account_to_fresh_healthy_account() {
+    let at = 1_800_000_000;
+    let resets_at = at + 86_400;
+    let settings = Auto {
+        enabled: true,
+        threshold: 90.0,
+        ..Default::default()
+    };
+
+    // Active account has a 4-day-stale cache (e.g. bigbox-2 before sync).
+    let four_days = 4 * 86_400;
+    let stale_current = fresh_cache(20.0, at - four_days, resets_at);
+    assert_eq!(stale_current.health(at), usage::AccountHealth::Stale);
+
+    let fresh_backup = fresh_cache(11.0, at - 60, resets_at + 3_600);
+    assert_eq!(fresh_backup.health(at), usage::AccountHealth::Healthy);
+
+    let entries = vec![(account("stale"), stale_current), (account("fresh"), fresh_backup)];
+    let picked = usage::choose("stale", &entries, &settings, at, false, None)
+        .expect("expected failover from 4d-stale account to fresh healthy account");
+    assert_eq!(picked.label, "fresh");
+}

@@ -315,6 +315,22 @@ impl UnverifiedLimit {
     }
 }
 
+/// Explicit health state for an account's cached quota/auth observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountHealth {
+    /// Fresh reading below the configured switch threshold.
+    Healthy,
+    /// Fresh reading at or above 100%, or live `provider-limit` / unverified limit.
+    Exhausted,
+    /// Credentials expired or rejected (`http-401`).
+    AuthExpired,
+    /// Usage endpoint rate-limited (`http-429`) without a live provider limit.
+    RateLimited,
+    /// Cached reading is stale (e.g. multi-day stale cache) or has another fetch error.
+    Stale,
+}
+
 impl Cached {
     fn stale(&self, at: u64) -> bool {
         at > self
@@ -382,15 +398,34 @@ impl Cached {
             serde_json::json!({"class":class,"http_status":status,"retry_after_seconds":self.retry_after,"source":if error.starts_with("refresh-"){"oauth-refresh"}else if error.starts_with("codex-"){"codex-app-server"}else if error.starts_with("claude-cli-"){"claude-cli"}else{"usage"}}),
         )
     }
+    /// Classify this account's health at `at` for selection and observability.
+    pub fn health(&self, at: u64) -> AccountHealth {
+        if self.error.as_deref() == Some("http-401") || self.http_status == Some(401) {
+            return AccountHealth::AuthExpired;
+        }
+        if !self.unverified_limits.is_empty()
+            || self.error.as_deref() == Some("provider-limit")
+            || self.used(at).is_some_and(|v| v >= 100.0)
+        {
+            return AccountHealth::Exhausted;
+        }
+        if usage_rate_limited(self) {
+            return AccountHealth::RateLimited;
+        }
+        if self.error.is_some() || self.stale(at) || self.used(at).is_none() {
+            return AccountHealth::Stale;
+        }
+        AccountHealth::Healthy
+    }
+
     /// Whether this account is known to be exhausted or unusable right now
     /// (exhausted quota, unverified limit, live `provider-limit` from a running
     /// session, or expired/rejected `http-401` credentials).
     pub fn is_exhausted_or_unusable(&self, at: u64) -> bool {
-        !self.unverified_limits.is_empty()
-            || self.used(at).is_some_and(|v| v >= 100.0)
-            || self.error.as_deref() == Some("provider-limit")
-            || self.error.as_deref() == Some("http-401")
-            || self.http_status == Some(401)
+        matches!(
+            self.health(at),
+            AccountHealth::Exhausted | AccountHealth::AuthExpired
+        )
     }
 
     pub fn used(&self, at: u64) -> Option<f64> {
@@ -1775,10 +1810,14 @@ pub fn choose<'a>(
     let threshold = settings.threshold;
     let (_, current_cache) = entries.iter().find(|(a, _)| a.label == current)?;
     let used = current_cache.used(at);
+    let current_health = current_cache.health(at);
     let exhausted = limited
         || !settings.allows(current, pinned)
         || current_cache.is_exhausted_or_unusable(at);
+    let stale_unpinned =
+        current_health == AccountHealth::Stale && pinned != Some(current) && current_cache.fetched_at > 0;
     if !exhausted
+        && !stale_unpinned
         && (pinned == Some(current)
             || used.is_none_or(|v| v < threshold || at.saturating_sub(settings.last_switch) < 300))
     {
@@ -1813,7 +1852,7 @@ pub fn choose<'a>(
             .min_by(|(_, x), (_, y)| x.total_cmp(y))
             .map(|(a, _)| a)
     };
-    eligible(threshold, exhausted, settings.prefer)
+    eligible(threshold, exhausted || stale_unpinned, settings.prefer)
         .or_else(|| exhausted.then(rate_limited).flatten())
         .or_else(|| {
             exhausted
