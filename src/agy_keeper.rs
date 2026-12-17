@@ -1114,18 +1114,9 @@ fn run_bounded(command: &mut Command, root: &Path, deadline: Duration) -> Sent {
     // Wait without reaping (WNOWAIT): while agy is an unreaped zombie its
     // process group id can't be reused, so killing the group below reaches
     // only what agy started.
-    let exited = || {
-        // SAFETY: siginfo_t is plain data; waitid only writes it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        // SAFETY: waits for our own child by its pid, without reaping it.
-        let done = unsafe { libc::waitid(libc::P_PID, group as libc::id_t, &mut info, flags) };
-        // SAFETY: si_pid is set by waitid for an exited child, zero otherwise.
-        done == 0 && unsafe { info.si_pid() } != 0
-    };
     let finished = group > 0
         && loop {
-            if exited() {
+            if crate::child_process::exited_unreaped(&child).unwrap_or(false) {
                 break true;
             }
             if Instant::now() >= end {

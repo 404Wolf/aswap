@@ -56,7 +56,9 @@ impl Drop for Running {
                 // kill what is left of it while the leader is still unreaped
                 // (so its group id can't have been reused).
                 let deadline = Instant::now() + PASS_STOP_GRACE;
-                while !exited_unreaped(pid) && Instant::now() < deadline {
+                while !crate::child_process::exited_unreaped(&self.0).unwrap_or(false)
+                    && Instant::now() < deadline
+                {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 // SAFETY: as above; the leader is not reaped yet.
@@ -71,21 +73,6 @@ impl Drop for Running {
 }
 /// How long a stopped pass-through provider gets to end on TERM.
 const PASS_STOP_GRACE: Duration = Duration::from_secs(2);
-/// Whether our child `pid` has exited, without reaping it.
-fn exited_unreaped(pid: libc::pid_t) -> bool {
-    // SAFETY: waitid writes the zeroed siginfo; WNOWAIT leaves the child
-    // to be reaped by its owner.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) == 0
-            && info.si_pid() != 0
-    }
-}
 
 /// Every run has its own live lease and access-only authentication view.
 /// Auto sessions keep a stable history directory while changing credentials.

@@ -851,7 +851,9 @@ fn run_refresh(
     // Wait for the leader without reaping it (WNOWAIT): while it is a
     // zombie its pid, and so the group id, cannot be reused, so killing the
     // group afterwards only ever reaches this renewal's processes.
-    while !exited_unreaped(pid) && Instant::now() < deadline {
+    while !crate::child_process::exited_unreaped(&child).unwrap_or(false)
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
     // At the deadline, or helpers the leader left behind after it exited.
@@ -862,22 +864,6 @@ fn run_refresh(
     let renewed = read_settled(&gemini.join(AUTH_FILE)).ok();
     let refused = log_mentions(&log, INVALID_GRANT);
     Some((renewed, refused))
-}
-
-/// Whether the child `pid` has exited, leaving it unreaped.
-fn exited_unreaped(pid: libc::pid_t) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: info is a valid siginfo_t; WNOWAIT leaves the child waitable.
-    let done = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    // SAFETY: si_pid is set when waitid reported a child.
-    done == 0 && unsafe { info.si_pid() } == pid
 }
 
 fn log_mentions(path: &Path, needle: &[u8]) -> bool {

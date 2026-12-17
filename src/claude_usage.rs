@@ -82,30 +82,11 @@ impl ProcessGroup {
         if self.reaped {
             return Ok(None);
         }
-        let pid = libc::id_t::from(self.child.id());
-        // SAFETY: `siginfo_t` is POD and zero-initialized before `waitid`.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `pid` is our unreaped child; `WNOWAIT` inspects exit state
-        // without reaping so `pgid` cannot be recycled before `kill_pgid()`.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        // SAFETY: `si_pid()` is valid after `waitid` succeeds; 0 means still running.
-        let exited_pid = unsafe { info.si_pid() };
-        if exited_pid == 0 {
-            return Ok(None);
+        match crate::child_process::exited_unreaped(&self.child) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => return Ok(None),
+            Err(err) => return Err(err),
         }
         // Leader is a zombie (PGID pinned): terminate any surviving grandchildren
         // in the process group before reaping the leader.
