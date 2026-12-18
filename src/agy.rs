@@ -971,6 +971,14 @@ pub fn prepare_view(view: &Path, home: &Path) -> Result<()> {
             symlink(&source, view.join(name)).safe("cannot link shared agy state")?;
         }
     }
+    if view.join("skills").symlink_metadata().is_err() {
+        if let Some(agents_skills) = home.parent().map(|p| p.join(".agents").join("skills")) {
+            if agents_skills.exists() {
+                symlink(&agents_skills, view.join("skills"))
+                    .safe("cannot link shared ~/.agents/skills")?;
+            }
+        }
+    }
     let app = view.join(APP);
     store::private_dir(&app)?;
     for name in SHARED_APP {
@@ -2501,5 +2509,38 @@ esac
         assert!(names_session(&args(&["--conversation=x"])));
         assert!(names_session(&args(&["-c"])));
         assert!(!names_session(&args(&["--model", "m"])));
+    }
+
+    #[test]
+    fn prepare_view_symlinks_agents_skills_when_gemini_skills_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let user_home = t.path();
+        let gemini_home = user_home.join(".gemini");
+        let agents_skills = user_home.join(".agents").join("skills");
+        std::fs::create_dir_all(&gemini_home).unwrap();
+        std::fs::create_dir_all(&agents_skills).unwrap();
+        let view = user_home.join("view");
+        std::fs::create_dir_all(&view).unwrap();
+
+        prepare_view(&view, &gemini_home).unwrap();
+
+        assert_eq!(std::fs::read_link(view.join("skills")).unwrap(), agents_skills);
+    }
+
+    #[test]
+    fn prepare_view_prefers_gemini_skills_over_agents_skills() {
+        let t = tempfile::tempdir().unwrap();
+        let user_home = t.path();
+        let gemini_home = user_home.join(".gemini");
+        let gemini_skills = gemini_home.join("skills");
+        let agents_skills = user_home.join(".agents").join("skills");
+        std::fs::create_dir_all(&gemini_skills).unwrap();
+        std::fs::create_dir_all(&agents_skills).unwrap();
+        let view = user_home.join("view");
+        std::fs::create_dir_all(&view).unwrap();
+
+        prepare_view(&view, &gemini_home).unwrap();
+
+        assert_eq!(std::fs::read_link(view.join("skills")).unwrap(), gemini_skills);
     }
 }
