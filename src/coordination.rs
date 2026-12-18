@@ -276,11 +276,11 @@ pub fn configure(store: &Store, host: &str) -> Result<usize> {
                 "sync: owner-role-conflict; use sync --off before becoming a follower",
             ));
         }
-        let _idle = if current.host.is_none() {
-            idle_profiles(store)?
-        } else {
-            Vec::new()
-        };
+        // Becoming a follower needs no idle profiles: every refresh and every
+        // poll re-reads this file, so running sessions (older releases too)
+        // stop refreshing and start polling the owner as soon as it is
+        // written, and the owner's packets carry no refresh token. Leaving
+        // follower mode (owner, off) still waits for idle profiles.
         store::json_write(
             &store.root.join("coordination.json"),
             &Settings {
