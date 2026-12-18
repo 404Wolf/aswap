@@ -2730,26 +2730,29 @@ mod wake_tests {
         ];
         assert_eq!(pick(&entries), Some("untested".into()));
         assert_eq!(pick(&entries[..3]), None, "only spent or revoked ones");
-        // Not known to be out: an unread default with room left, or one
-        // whose spent window has since reset, is kept (no read at launch).
-        // A window resetting exactly now has reset (as Cached::used says).
+        // Stale defaults fail over to a fresh healthy account (AccountHealth::Stale),
+        // but stay put when no fresh healthy alternative is available.
         for (used, reset) in [(40.0, ahead), (100.0, AT - 1), (100.0, AT)] {
             let entries = [unread("default", used, reset, None), fresh("room", 10.0)];
-            assert_eq!(pick(&entries), None, "{used} {reset}");
+            assert_eq!(pick(&entries), Some("room".into()), "{used} {reset}");
+            let no_fresh = [
+                unread("default", used, reset, None),
+                unread("other", 10.0, ahead, None),
+            ];
+            assert_eq!(pick(&no_fresh), None, "no fresh backup: {used} {reset}");
         }
-        // Its own session's limit notice marked it (provider-limit) and its
-        // next read isn't due yet: out, whatever its last reading showed.
+        // Its own session's limit notice marked it (provider-limit): fails over
+        // to a fresh healthy account whether next_poll_at is ahead or due.
         let mut marked = unread("default", 40.0, ahead, Some("provider-limit"));
         marked.1.next_poll_at = AT + 60;
         assert_eq!(
             pick(&[marked.clone(), fresh("room", 10.0)]),
             Some("room".into())
         );
-        // Once that read is due, the mark alone no longer decides.
         marked.1.next_poll_at = AT;
-        assert_eq!(pick(&[marked, fresh("room", 10.0)]), None);
-        // Only agy: a Claude or Codex default's unusable reading never
-        // counts as out at launch.
+        assert_eq!(pick(&[marked, fresh("room", 10.0)]), Some("room".into()));
+        // Claude and Codex also fail over from stale caches when a fresh healthy
+        // alternative is available (AccountHealth::Stale).
         for provider in [Provider::Claude, Provider::Codex] {
             let (account, mut cache) =
                 entry(provider, "default", 100.0, Some(ahead), AT - 2 * usage::TTL);
@@ -2765,7 +2768,7 @@ mod wake_tests {
             assert_eq!(
                 launch_choice(provider, "default", &entries, &settings, AT, None, None)
                     .map(|a| a.label.clone()),
-                None,
+                Some("room".into()),
                 "{provider}"
             );
         }
