@@ -266,6 +266,43 @@ in {
         description = "When the renewal pass runs (systemd OnCalendar). Keep it under 20 minutes apart so every idle login stays live.";
       };
     };
+    storage = {
+      backend = mkOption {
+        type = types.enum [ "fs" "postgres" ];
+        default = "fs";
+        description = ''
+          Where account data is persisted. "fs" (the default) is the private
+          file layout under $XDG_DATA_HOME/aswap. "postgres" makes a local
+          Postgres database (see the flake's nixosModules.postgres) the
+          durable copy, with credentials AES-256-GCM encrypted at rest. Only
+          the refresh owner may use postgres; followers keep "fs" and sync
+          access-only logins over SSH. Run `aswap storage migrate --to
+          postgres` before switching an existing store.
+        '';
+      };
+      url = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "host=/run/postgresql dbname=aswap";
+        description = "Postgres connection string. Prefer peer authentication over the unix socket; it may only name a unix socket, loopback or a Tailscale address, and must not embed a password (it lands in the Nix store).";
+      };
+      keyFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/secrets/aswap-storage-key";
+        description = "Absolute path of the 256-bit storage key (64 hex digits, base64 or 32 raw bytes), owned by this user with mode 0600 or 0400, for example a sops-nix secret. aswap refuses to start without it.";
+      };
+      host = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Name recorded as the single refresh owner (default: the hostname).";
+      };
+      namespace = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Row namespace inside the database (default: main, and agy for a separate agy store).";
+      };
+    };
     autoUpdate = {
       enable = mkEnableOption ''
         zero-downtime self-update settings in aswap's config.toml. Off by
@@ -302,6 +339,10 @@ in {
   config = mkIf cfg.enable {
     assertions = [
       { assertion = !(cfg.refreshOwner == true && cfg.syncHost != null); message = "aswap refreshOwner and syncHost are mutually exclusive"; }
+      { assertion = cfg.storage.backend == "fs" || (cfg.storage.url != null && cfg.storage.keyFile != null); message = "aswap storage.backend = \"postgres\" needs storage.url and storage.keyFile"; }
+      { assertion = cfg.storage.backend == "fs" || (cfg.refreshOwner == true && cfg.syncHost == null); message = "aswap storage.backend = \"postgres\" is only for the single refresh owner (refreshOwner = true); followers keep the file store and sync over SSH"; }
+      { assertion = cfg.storage.url == null || builtins.match ".*(password=|://[^/@]*:[^/@]*@).*" cfg.storage.url == null; message = "aswap storage.url must not embed a password (it would be world-readable in the Nix store); use peer authentication or a PGPASSFILE"; }
+      { assertion = cfg.storage.keyFile == null || lib.hasPrefix "/" cfg.storage.keyFile; message = "aswap storage.keyFile must be an absolute path"; }
       { assertion = cfg.autoswitch.claude.autoReset == "off"; message = "aswap autoswitch.claude.autoReset: usage-limit resets are only supported for Codex"; }
       { assertion = cfg.autoswitch.codex.autoReset == "off" || cfg.autoswitch.codex.enable; message = "aswap autoswitch.codex.autoReset needs autoswitch.codex.enable: the monitor sets the reset mode"; }
       { assertion = cfg.agyKeepWeekly.mode == "off" || cfg.agyKeepWeekly.host != null; message = "aswap agyKeepWeekly.mode needs agyKeepWeekly.host: the one host whose keeper may send"; }
@@ -312,9 +353,13 @@ in {
     xdg.configFile."aswap/sync-policy.json" = mkIf (cfg.syncProfiles != null) {
       text = builtins.toJSON cfg.syncProfiles;
     };
-    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null || cfg.autoUpdate.enable) {
+    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null || cfg.autoUpdate.enable || cfg.storage.backend != "fs") {
       source = (pkgs.formats.toml {}).generate "aswap-config.toml" (lib.optionalAttrs (cfg.pollIntervalSeconds != null) {
         polling.interval_seconds = cfg.pollIntervalSeconds;
+      } // lib.optionalAttrs (cfg.storage.backend != "fs") {
+        storage = { backend = cfg.storage.backend; url = cfg.storage.url; key_file = cfg.storage.keyFile; }
+          // lib.optionalAttrs (cfg.storage.host != null) { host = cfg.storage.host; }
+          // lib.optionalAttrs (cfg.storage.namespace != null) { namespace = cfg.storage.namespace; };
       } // lib.optionalAttrs cfg.autoUpdate.enable {
         update = {
           enabled = true;

@@ -700,3 +700,77 @@ machines remain outside this coordination protocol.
 Session liveness guards are local to each machine's store. Owner label
 administration still requires coordinating affected sessions on other machines;
 an SSH pull does not grant the owner authority to terminate remote processes.
+
+## Storage backends
+
+`src/storage/` separates where the store is *persisted* from the local
+working copy. `StorageBackend` exposes records (`state`, `coordination`,
+`switch_gate`, per-profile `usage` caches, per-profile `credential` files and
+`mcp_auth` records), atomic multi-record `apply`, a bounded read-modify-write
+`update`, named exclusive locks, and the refresh-owner record.
+
+`FsBackend` (the default) is the original layout byte for byte: the same
+0600 files, the same paths, the same `flock`s. `Store::open(root)` always uses
+it, so tests and helpers on arbitrary roots can never reach a shared
+database; only `StoreView` (every CLI command) honors `[storage]`.
+
+`PostgresBackend` uses synchronous `postgres` 0.19 with a small per-process
+pool. Every connection gets a statement timeout, every lock wait is bounded,
+and connection failures read "cannot ..." so the store's retry treats them as
+transient. aswap speaks no TLS to Postgres, so it accepts only a unix
+socket, loopback, or a Tailscale address (100.64.0.0/10, fd7a:115c:a1e0::/48,
+`*.ts.net`) and refuses anything else before connecting. The schema is
+versioned (`aswap_schema`), migrated in one transaction under an advisory
+lock, and a newer schema than the binary understands is refused.
+
+Credentials are sealed with AES-256-GCM (ring): a fresh random 96-bit nonce
+per write, the key's public id stored beside the ciphertext, and AAD binding
+the blob to `namespace`, `provider:label` and file name, so a row moved to
+another account, file or namespace fails to open. The 256-bit key comes from
+`--key-file`, `ASWAP_STORAGE_KEY_FILE`, `ASWAP_STORAGE_KEY` or `[storage]
+key_file`, in that order; a key file must be a regular file owned by the
+user with only owner read/write bits (symlinks such as sops-nix's are
+followed and the target checked). Any failure is fatal: there is no
+plaintext fallback. Non-secret documents carry a SHA-256 that is checked on
+every read.
+
+The working copy stays on disk because provider CLIs read credential files
+and runtime views link to them. `Store::lock` takes the file lock, then the
+matching `pg_advisory_lock`, then (once per process) hydrates: the remote
+state replaces `state.json`, and tracked files missing locally are restored
+from the database. Local files that exist are never overwritten, since a
+write that crashed before its commit is newer. Dropping the store guard
+commits every tracked file whose SHA-256 changed, and removes records of
+accounts no longer in the state, in one transaction, then releases the
+advisory lock and the file lock. Every writer already holds the store lock,
+so this covers all credential writers (refresh rotation, add, rename,
+follower installs) without touching them. `Store::save` writes the state to
+the backend first and then to disk; `Store::load` reads the backend and
+refuses (rather than starting empty) when the backend has no state while the
+local store does. Refresh locks take a second advisory lock keyed like the
+refresh lock file. The switch gate becomes a row updated under a
+transaction-scoped advisory lock with the same 250 ms bound.
+
+Single refresh owner: `aswap_refresh_owner` has one row per namespace. The
+first host to claim it (`sync --owner`, `storage migrate` on an owner, or the
+first refresh) records its name (`[storage] host`, `ASWAP_STORAGE_HOST`, else
+the hostname) under a transaction advisory lock; any other host gets an
+owner-conflict error and `refresh_inner` reports `refresh-owner-required`
+before reading a token. `sync HOST` (becoming a follower) is refused on a
+Postgres-backed store, `storage migrate` is refused on a follower, and the
+Home Manager module asserts that `storage.backend = "postgres"` implies
+`refreshOwner = true`. Handing ownership to another host is an explicit
+operator action (`DELETE FROM aswap_refresh_owner`), never automatic.
+
+`storage migrate` copies from the file layout under the file lock, refuses
+differing destination records unless `--force`, writes everything in one
+transaction, re-reads every record through the destination's decryption and
+compares SHA-256, and never touches the source. `storage verify` compares
+both copies record by record and also reports records only in Postgres and
+rows that fail to decrypt. Reports show record names and digests of
+non-secret records only.
+
+Not covered: a store persisted in Postgres is still one machine's working
+copy. Pointing two machines' stores at one namespace is refused for refresh
+but would make their state race; followers use SSH sync as before.
+

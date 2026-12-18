@@ -233,6 +233,9 @@ fn idle_profiles(store: &Store) -> Result<Vec<store::Guard>> {
         .collect()
 }
 pub fn owner(store: &Store) -> Result<()> {
+    // Claim the shared owner record first: a second host must fail here,
+    // before it records itself as an owner locally.
+    store.require_refresh_owner()?;
     let _lock = store.lock()?;
     let _idle = if settings(store)?.host.is_some() {
         idle_profiles(store)?
@@ -267,6 +270,11 @@ fn valid_host(host: &str) -> bool {
 pub fn configure(store: &Store, host: &str) -> Result<usize> {
     if !valid_host(host) {
         return Err(Error("sync requires a plain SSH host alias"));
+    }
+    if store.storage_backend().kind() != crate::storage::BackendKind::Fs {
+        return Err(Error(
+            "sync: a postgres-backed store belongs to the refresh owner; followers keep a file store and sync over SSH",
+        ));
     }
     {
         let _lock = store.lock()?;

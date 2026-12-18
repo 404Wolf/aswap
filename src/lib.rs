@@ -3,6 +3,7 @@ pub mod agy;
 pub mod agy_keeper;
 pub mod claude_usage;
 pub mod provider;
+pub mod storage;
 pub mod store;
 
 pub type Result<T> = std::result::Result<T, Error>;

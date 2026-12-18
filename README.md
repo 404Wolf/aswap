@@ -528,6 +528,62 @@ identity hints, so don't parse it.
 
 [DESIGN.md](DESIGN.md) has the details.
 
+## Postgres storage (optional, refresh owner only)
+
+By default every account lives in private files under
+`~/.local/share/aswap/`. The refresh owner can instead persist its store in a
+local Postgres database, so the database (and its backups) is the durable
+copy and a rebuilt disk recovers from it. Followers never use Postgres: they
+keep the file store and receive access-only logins over SSH, and aswap
+refuses a second refresh-owner host in the database.
+
+Credentials are encrypted with AES-256-GCM before they leave aswap, under a
+256-bit key that never enters the database. Make a key and keep it in your
+secret store (for example a sops-nix secret owned by your user, mode 0400):
+
+```sh
+head -c32 /dev/urandom | base64 > aswap-storage.key && chmod 600 aswap-storage.key
+```
+
+aswap refuses to start if the key is missing, unreadable, not yours, or
+readable by anyone else (any mode other than 0600, 0400 or 0200).
+
+On NixOS, `nixosModules.postgres` sets up the database (`services.aswap-postgres`:
+peer authentication over the unix socket, no other role or database access,
+optional Tailscale-only TCP). Then move the existing store over and check it:
+
+```sh
+aswap storage migrate --to postgres --url 'host=/run/postgresql dbname=aswap' \
+  --key-file /run/secrets/aswap-storage-key --dry-run
+aswap storage migrate --to postgres --url 'host=/run/postgresql dbname=aswap' \
+  --key-file /run/secrets/aswap-storage-key
+aswap storage verify --url 'host=/run/postgresql dbname=aswap' \
+  --key-file /run/secrets/aswap-storage-key
+```
+
+`migrate` copies state, every profile's credential files, usage caches, MCP
+logins and the coordination record in one transaction, reads each one back,
+and compares SHA-256 digests. It never changes or deletes the file store, and
+it refuses to overwrite different data already in Postgres unless you pass
+`--force`. Then switch, in `~/.config/aswap/config.toml`:
+
+```toml
+[storage]
+backend = "postgres"
+url = "host=/run/postgresql dbname=aswap"
+key_file = "/run/secrets/aswap-storage-key"
+```
+
+or in Home Manager, `programs.aswap.storage = { backend = "postgres"; url = ...; keyFile = ...; };`
+(this needs `refreshOwner = true`). `ASWAP_STORAGE_URL`, `ASWAP_STORAGE_KEY_FILE`
+and `ASWAP_STORAGE_KEY` override the file. `aswap storage status` shows the
+backend, schema, key id, record counts and the recorded refresh owner.
+
+Provider CLIs still read credentials from local files, and runtime views, run
+locks and live symlinks stay on disk. The database is written whenever the
+store lock is released, so anything changed under it reaches Postgres before
+the next writer starts.
+
 ## Usage polling
 
 Ordinary usage checks default to once every **15 minutes per account**. Every

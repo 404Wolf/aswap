@@ -157,11 +157,55 @@ enum Action {
         #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u64).range(30..=3600))]
         interval: u64,
     },
+    /// Inspect, migrate or verify where account data is persisted.
+    Storage {
+        #[command(subcommand)]
+        action: StorageAction,
+    },
     /// Zero-downtime self-update management (atomic swap, healthcheck, rollback).
     Update {
         #[command(subcommand)]
         action: UpdateAction,
     },
+}
+#[derive(Subcommand)]
+enum StorageAction {
+    /// Show the configured backend, schema, key id, record counts and refresh owner.
+    Status,
+    /// Copy every profile credential, state, usage cache and coordination
+    /// record from the local file store into Postgres, verifying each by
+    /// SHA-256. The file store is never modified or deleted.
+    Migrate {
+        /// The destination backend.
+        #[arg(long, value_enum)]
+        to: StorageTarget,
+        /// Postgres connection string (default: ASWAP_STORAGE_URL or [storage] url).
+        #[arg(long)]
+        url: Option<String>,
+        /// Absolute path of the 0600 encryption key file (default:
+        /// ASWAP_STORAGE_KEY_FILE, ASWAP_STORAGE_KEY or [storage] key_file).
+        #[arg(long)]
+        key_file: Option<std::path::PathBuf>,
+        /// Report what would be copied without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite Postgres records whose contents differ from the files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Compare the local file store with Postgres record by record (read-only).
+    Verify {
+        /// Postgres connection string (default: ASWAP_STORAGE_URL or [storage] url).
+        #[arg(long)]
+        url: Option<String>,
+        /// Absolute path of the 0600 encryption key file.
+        #[arg(long)]
+        key_file: Option<std::path::PathBuf>,
+    },
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum StorageTarget {
+    Postgres,
 }
 #[derive(Subcommand)]
 enum UpdateAction {
@@ -1060,8 +1104,9 @@ fn execute(cli: Cli) -> Result<i32> {
                         aswap::coordination::spawn_sync(&store);
                         let update_cfg = store::update_config().unwrap_or_default();
                         if update_cfg.auto_reexec {
-                            aswap::update::BinaryWatch::current_exe()
-                                .map(|w| (w, Duration::from_secs(update_cfg.healthcheck_timeout_secs)))
+                            aswap::update::BinaryWatch::current_exe().map(|w| {
+                                (w, Duration::from_secs(update_cfg.healthcheck_timeout_secs))
+                            })
                         } else {
                             None
                         }
@@ -1176,18 +1221,39 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             std::thread::sleep(Duration::from_secs(interval));
         },
+        Action::Storage { action } => {
+            use aswap::storage::commands;
+            let outcome = match action {
+                StorageAction::Status => commands::status(view)?,
+                StorageAction::Migrate {
+                    to: StorageTarget::Postgres,
+                    url,
+                    key_file,
+                    dry_run,
+                    force,
+                } => commands::migrate(view, &commands::Target { url, key_file }, dry_run, force)?,
+                StorageAction::Verify { url, key_file } => {
+                    commands::verify(view, &commands::Target { url, key_file })?
+                }
+            };
+            output(&outcome.json, cli.json, outcome.text)?;
+            if !outcome.ok {
+                return Ok(1);
+            }
+        }
         Action::Update { action } => {
             let cfg = store::update_config()?;
             let state_dir = store::update_state_dir()?;
-            let resolve_target = |override_path: Option<std::path::PathBuf>| -> Result<std::path::PathBuf> {
-                if let Some(p) = override_path {
-                    return Ok(p);
-                }
-                if let Some(p) = cfg.target_path.clone() {
-                    return Ok(p);
-                }
-                std::env::current_exe().safe("cannot determine current executable path")
-            };
+            let resolve_target =
+                |override_path: Option<std::path::PathBuf>| -> Result<std::path::PathBuf> {
+                    if let Some(p) = override_path {
+                        return Ok(p);
+                    }
+                    if let Some(p) = cfg.target_path.clone() {
+                        return Ok(p);
+                    }
+                    std::env::current_exe().safe("cannot determine current executable path")
+                };
             match action {
                 UpdateAction::Healthcheck => {
                     output(

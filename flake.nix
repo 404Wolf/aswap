@@ -63,6 +63,8 @@
         };
       });
       homeManagerModules.default = import ./nix/home-manager.nix { inherit self; };
+      # Postgres for the single refresh owner (see nix/nixos-postgres.nix).
+      nixosModules.postgres = import ./nix/nixos-postgres.nix;
       checks = eachSystem (system:
         let
           pkgs = pkgsFor system;
@@ -107,6 +109,50 @@
               };
             } ];
           };
+          hmStorage = home-manager.lib.homeManagerConfiguration {
+            inherit pkgs;
+            modules = [ self.homeManagerModules.default {
+              home.username = "synthetic";
+              home.homeDirectory = "/home/synthetic";
+              home.stateVersion = "26.05";
+              programs.aswap = {
+                enable = true;
+                refreshOwner = true;
+                storage = {
+                  backend = "postgres";
+                  url = "host=/run/postgresql dbname=aswap";
+                  keyFile = "/run/secrets/aswap-storage-key";
+                  host = "instantfill-vm";
+                };
+              };
+            } ];
+          };
+          vm = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [ self.nixosModules.postgres {
+              boot.loader.grub.enable = false;
+              fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+              system.stateVersion = "26.05";
+              users.users.synthetic = { isNormalUser = true; };
+              services.tailscale.enable = true;
+              services.aswap-postgres = {
+                enable = true;
+                user = "synthetic";
+                keyFile = "/run/secrets/aswap-storage-key";
+                tailscale = { enable = true; address = "100.101.102.103"; allowedCidrs = [ "100.90.1.2/32" ]; };
+              };
+            } ];
+          };
+          vmLocal = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [ self.nixosModules.postgres {
+              boot.loader.grub.enable = false;
+              fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+              system.stateVersion = "26.05";
+              users.users.synthetic = { isNormalUser = true; };
+              services.aswap-postgres = { enable = true; user = "synthetic"; keyFile = "/run/secrets/aswap-storage-key"; };
+            } ];
+          };
           hmPolicyOnly = home-manager.lib.homeManagerConfiguration {
             inherit pkgs;
             modules = [ self.homeManagerModules.default {
@@ -139,6 +185,29 @@
             gitleaks dir --redact --no-banner .
             touch $out
           '';
+          nixos-postgres =
+            let
+              pgCfg = vm.config.services.postgresql;
+              hba = pgCfg.authentication;
+              storageToml = builtins.fromTOML (builtins.readFile hmStorage.config.xdg.configFile."aswap/config.toml".source);
+            in
+            assert pgCfg.enable;
+            assert pgCfg.settings.listen_addresses == "localhost,100.101.102.103";
+            assert vmLocal.config.services.postgresql.settings.listen_addresses == "";
+            assert vm.config.networking.firewall.interfaces.tailscale0.allowedTCPPorts == [ 5432 ];
+            assert vmLocal.config.networking.firewall.interfaces.tailscale0.allowedTCPPorts == [ ];
+            assert pkgs.lib.hasInfix "local aswap synthetic peer" hba;
+            assert pkgs.lib.hasInfix "local aswap all reject" hba;
+            assert pkgs.lib.hasInfix "host aswap synthetic 100.90.1.2/32 scram-sha-256" hba;
+            assert pkgs.lib.hasInfix "host aswap all 0.0.0.0/0 reject" hba;
+            assert builtins.elem "aswap" pgCfg.ensureDatabases;
+            assert pkgs.lib.hasInfix "REVOKE ALL ON DATABASE" vm.config.systemd.services.aswap-postgres-setup.script;
+            assert pkgs.lib.hasInfix "require 0600 or 0400" vm.config.systemd.services.aswap-storage-key-check.script;
+            assert storageToml.storage == {
+              backend = "postgres"; url = "host=/run/postgresql dbname=aswap";
+              key_file = "/run/secrets/aswap-storage-key"; host = "instantfill-vm";
+            };
+            pkgs.runCommand "aswap-nixos-postgres" { } "touch $out";
           home-manager = assert builtins.elem package hm.config.home.packages;
             assert !(hm.config.xdg.configFile ? "aswap/sync-policy.json");
             assert !(hm.config.xdg.configFile ? "aswap/config.toml");

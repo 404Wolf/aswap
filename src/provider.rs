@@ -31,6 +31,12 @@ impl Provider {
             Self::Agy => "agy",
         }
     }
+    /// The provider named by [`Self::as_str`], if this release knows it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Claude, Self::Codex, Self::Agy]
+            .into_iter()
+            .find(|provider| provider.as_str() == name)
+    }
     pub fn auth_file(self) -> &'static str {
         match self {
             Self::Claude => ".credentials.json",

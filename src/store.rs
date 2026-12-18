@@ -1,4 +1,8 @@
 use crate::provider::Provider;
+use crate::storage::{
+    self, BackendKind, BackendLock, Key as StorageKey, Selection, StorageBackend, StorageConfig,
+    mirror::Mirror,
+};
 use crate::{Error, Result, Safe};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -9,6 +13,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -376,6 +381,31 @@ pub struct Store {
     pub(crate) sync_policy_path: PathBuf,
     pub(crate) polling: Polling,
     scope: StoreScope,
+    storage: Storage,
+}
+/// Where this store's data is persisted (see `crate::storage`). The file
+/// backend has no mirror: its records are the local files themselves.
+#[derive(Clone)]
+struct Storage {
+    backend: Arc<dyn StorageBackend>,
+    mirror: Option<Arc<Mirror>>,
+    selection: Selection,
+}
+/// How long a store-lock holder waits for the matching Postgres advisory
+/// lock. Every local holder takes the file lock first, so on the owner this
+/// is uncontended; a longer wait means another host is using the store.
+const BACKEND_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+impl Storage {
+    fn open(selection: &Selection, root: &Path, scope: &'static str) -> Result<Self> {
+        let backend = storage::open(selection, root, scope, None)?;
+        let mirror =
+            (backend.kind() != BackendKind::Fs).then(|| storage::mirror::shared(&backend, root));
+        Ok(Self {
+            backend,
+            mirror,
+            selection: selection.clone(),
+        })
+    }
 }
 #[derive(Clone)]
 enum StoreScope {
@@ -410,12 +440,15 @@ fn legacy_marker(root: &Path) -> Result<bool> {
 pub struct StoreView {
     legacy: PathBuf,
     agy: Option<AgyStore>,
+    storage: Selection,
 }
 
 #[derive(Default, Deserialize)]
 struct Config {
     #[serde(default)]
     stores: ProviderStores,
+    #[serde(default)]
+    storage: StorageConfig,
     #[serde(default)]
     polling: Polling,
     #[serde(default)]
@@ -545,7 +578,9 @@ pub fn update_state_dir() -> Result<PathBuf> {
 impl StoreView {
     pub fn from_env() -> Result<Self> {
         let legacy = Store::root_from_env()?;
-        let configured = store_config()?.stores.agy.unwrap_or_default();
+        let config = store_config()?;
+        let storage = Selection::resolve(&config.storage)?;
+        let configured = config.stores.agy.unwrap_or_default();
         let private = std::env::var_os("ASWAP_AGY_PRIVATE_ROOT")
             .map(PathBuf::from)
             .or(configured.private_root);
@@ -587,7 +622,23 @@ impl StoreView {
             }
             None => None,
         };
-        Ok(Self { legacy, agy })
+        Ok(Self {
+            legacy,
+            agy,
+            storage,
+        })
+    }
+
+    /// The same stores persisted through `selection` instead of the
+    /// configured backend (`aswap storage migrate` reads the file layout).
+    pub fn with_storage(mut self, selection: Selection) -> Self {
+        self.storage = selection;
+        self
+    }
+
+    /// The configured storage selection.
+    pub fn storage(&self) -> &Selection {
+        &self.storage
     }
 
     pub fn legacy(&self) -> Result<Store> {
@@ -596,7 +647,7 @@ impl StoreView {
         } else {
             StoreScope::Standalone
         };
-        let store = Store::open_scoped(self.legacy.clone(), scope)?;
+        let store = Store::open_scoped(self.legacy.clone(), scope, &self.storage)?;
         if store.legacy_compatibility() {
             // First admission excludes an unfenced refresh until the marker
             // is durable. Do not wait for this lock while holding store.lock.
@@ -622,7 +673,7 @@ impl StoreView {
         if provider == Provider::Agy
             && let Some(agy) = &self.agy
         {
-            let store = Self::open_agy(agy)?;
+            let store = self.open_agy(agy)?;
             // Even an Agy-only invocation enables the fence for later
             // invocations that share the legacy root with another binary.
             self.legacy()?;
@@ -639,26 +690,46 @@ impl StoreView {
         }
         let mut stores = vec![self.legacy()?];
         if let Some(agy) = &self.agy {
-            stores.push(Self::open_agy(agy)?);
+            stores.push(self.open_agy(agy)?);
         }
         Ok(stores)
     }
 
-    fn open_agy(agy: &AgyStore) -> Result<Store> {
+    fn open_agy(&self, agy: &AgyStore) -> Result<Store> {
         Store::open_scoped(
             agy.root.clone(),
             StoreScope::Agy {
                 private_root: agy.private_root.clone(),
                 program: agy.program.clone(),
             },
+            &self.storage,
         )
     }
 }
-/// A held file lock; `.1` marks the store lock, counted in `HELD`.
-pub struct Guard(File, bool);
+/// A held file lock; `.1` marks the store lock, counted in `HELD`; `.2`
+/// is the matching backend lock, if the store is persisted remotely.
+pub struct Guard(File, bool, Option<Remote>);
+/// The backend half of a held lock. A store lock also commits the store's
+/// changed files to the backend before anything is released.
+struct Remote {
+    commit: Option<Arc<Mirror>>,
+    lock: Option<BackendLock>,
+}
 pub use crate::live::Lease;
 impl Drop for Guard {
     fn drop(&mut self) {
+        if let Some(mut remote) = self.2.take() {
+            if let Some(mirror) = remote.commit.take()
+                && let Err(err) = mirror.commit()
+                && report_due()
+            {
+                eprintln!(
+                    "aswap: cannot persist store changes to {} ({err}); retrying at the next unlock",
+                    mirror.backend().describe()
+                );
+            }
+            drop(remote.lock.take());
+        }
         let _ = FileExt::unlock(&self.0);
         if self.1 {
             HELD.with(|held| held.set(held.get().saturating_sub(1)));
@@ -909,10 +980,17 @@ impl Store {
     pub fn from_env() -> Result<Self> {
         StoreView::from_env()?.legacy()
     }
+    /// A standalone handle on the file layout at `root`. It never uses a
+    /// configured remote backend (use [`StoreView`] for that), so tests
+    /// and helpers on arbitrary roots can never touch a shared database.
     pub fn open(root: PathBuf) -> Result<Self> {
-        Self::open_scoped(root, StoreScope::Standalone)
+        Self::open_scoped(root, StoreScope::Standalone, &Selection::fs())
     }
-    fn open_scoped(root: PathBuf, scope: StoreScope) -> Result<Self> {
+    /// A standalone handle persisted through an explicit selection.
+    pub fn open_with_storage(root: PathBuf, selection: &Selection) -> Result<Self> {
+        Self::open_scoped(root, StoreScope::Standalone, selection)
+    }
+    fn open_scoped(root: PathBuf, scope: StoreScope, selection: &Selection) -> Result<Self> {
         let polling = store_config()?.polling;
         no_links(&root)?;
         // Public checkout must never become an account store, even by accident.
@@ -940,12 +1018,65 @@ impl Store {
             Self::config_dir()?.join("sync-policy.json")
         };
         private_dir(&root)?;
+        let storage = Storage::open(
+            selection,
+            &root,
+            if matches!(scope, StoreScope::Agy { .. }) {
+                "agy"
+            } else {
+                "main"
+            },
+        )?;
         Ok(Self {
             root,
             sync_policy_path,
             polling,
             scope,
+            storage,
         })
+    }
+
+    /// The backend persisting this store.
+    pub fn storage_backend(&self) -> &Arc<dyn StorageBackend> {
+        &self.storage.backend
+    }
+
+    /// The storage namespace of this store (`main` or `agy`, unless
+    /// configured otherwise).
+    pub fn storage_namespace(&self) -> String {
+        self.storage.selection.namespace_for(self.storage_scope())
+    }
+
+    /// `main` for the Claude/Codex store, `agy` for a separate agy store.
+    pub fn storage_scope(&self) -> &'static str {
+        if matches!(self.scope, StoreScope::Agy { .. }) {
+            "agy"
+        } else {
+            "main"
+        }
+    }
+
+    /// The name this machine claims refresh ownership under.
+    pub fn storage_host(&self) -> Result<String> {
+        self.storage.selection.host_name()
+    }
+
+    /// Refuse unless this host is (or now becomes) the single recorded
+    /// refresh owner of a remotely persisted store. File stores have no
+    /// shared record, so ownership stays `coordination.json`.
+    pub fn require_refresh_owner(&self) -> Result<()> {
+        match &self.storage.mirror {
+            Some(mirror) => mirror.require_owner(&self.storage_host()?),
+            None => Ok(()),
+        }
+    }
+
+    /// Take the backend lock `name` for a remotely persisted store.
+    fn backend_lock(&self, name: &str, wait: std::time::Duration) -> Result<Option<BackendLock>> {
+        if self.storage.mirror.is_none() {
+            return Ok(None);
+        }
+        self.storage.backend.lock(name, wait)
     }
 
     /// Usage polling cadence loaded from config.toml when the store opens.
@@ -1043,7 +1174,7 @@ impl Store {
     pub fn lock(&self) -> Result<Guard> {
         let path = self.root.join("store.lock");
         no_links(&path)?;
-        let guard = retry("locking the account store", || {
+        let mut guard = retry("locking the account store", || {
             let f = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -1067,8 +1198,19 @@ impl Store {
             }
             f.lock_exclusive().safe("cannot lock account store")?;
             HELD.with(|held| held.set(held.get() + 1));
-            Ok(Guard(f, true))
+            Ok(Guard(f, true, None))
         })?;
+        if let Some(mirror) = &self.storage.mirror {
+            let lock = retry("locking postgres storage", || {
+                self.backend_lock("store", BACKEND_LOCK_WAIT)?
+                    .ok_or(Error("cannot lock postgres storage: held elsewhere"))
+            })?;
+            mirror.hydrate()?;
+            guard.2 = Some(Remote {
+                commit: Some(mirror.clone()),
+                lock: Some(lock),
+            });
+        }
         crate::rename::recover(self)?;
         Ok(guard)
     }
@@ -1099,17 +1241,17 @@ impl Store {
             FileExt::try_lock_shared(&file)
         };
         match locked {
-            Ok(()) => Ok(Some(Guard(file, false))),
+            Ok(()) => Ok(Some(Guard(file, false, None))),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(_) => Err(Error("cannot lock legacy store admission")),
         }
     }
     pub fn load(&self) -> Result<State> {
-        let p = self.root.join("state.json");
-        let state: State = if p.exists() {
-            json_read(&p)?
-        } else {
-            State::default()
+        let state: State = match self.read_state()? {
+            Some(bytes) => {
+                serde_json::from_slice(&bytes).safe("invalid private JSON; contents redacted")?
+            }
+            None => State::default(),
         };
         self.check_state(&state)?;
         for a in &state.accounts {
@@ -1128,7 +1270,28 @@ impl Store {
     }
     pub fn save(&self, state: &State) -> Result<()> {
         self.check_state(state)?;
-        json_write(&self.root.join("state.json"), state)
+        let bytes = serde_json::to_vec_pretty(state).safe("cannot encode private state")?;
+        // The backend is authoritative; a remote store also keeps the
+        // local file current for readers of the working copy.
+        self.storage.backend.write(&StorageKey::State, &bytes)?;
+        if let Some(mirror) = &self.storage.mirror {
+            atomic(&self.root.join("state.json"), &bytes)?;
+            mirror.record(&StorageKey::State, &bytes);
+        }
+        Ok(())
+    }
+    /// The persisted state bytes. A remote backend with no state while the
+    /// local store has one has not been migrated: refuse rather than start
+    /// from an empty account list.
+    fn read_state(&self) -> Result<Option<Vec<u8>>> {
+        let bytes = self.storage.backend.read(&StorageKey::State)?;
+        if bytes.is_none()
+            && self.storage.mirror.is_some()
+            && storage::fs::read_optional(&self.root.join("state.json"))?.is_some()
+        {
+            return Err(Error(storage::NOT_MIGRATED));
+        }
+        Ok(bytes)
     }
     pub fn profile(&self, provider: Provider, name: &str) -> Result<PathBuf> {
         self.check_provider(provider)?;
@@ -1187,10 +1350,25 @@ impl Store {
     /// lock order is refresh lock, then store lock), and on None drops the
     /// store lock and tries again.
     pub(crate) fn try_refresh_lock(&self, account: &Account) -> Result<Option<Guard>> {
-        let (f, _) = self.refresh_lock_file(account)?;
-        Ok(f.try_lock_exclusive().is_ok().then_some(Guard(f, false)))
+        let (f, name) = self.refresh_lock_file(account)?;
+        if f.try_lock_exclusive().is_err() {
+            return Ok(None);
+        }
+        let mut guard = Guard(f, false, None);
+        if self.storage.mirror.is_some() {
+            let Some(lock) = self.backend_lock(&name, std::time::Duration::ZERO)? else {
+                return Ok(None);
+            };
+            guard.2 = Some(Remote {
+                commit: None,
+                lock: Some(lock),
+            });
+        }
+        Ok(Some(guard))
     }
-    fn refresh_lock_file(&self, account: &Account) -> Result<(File, ())> {
+    /// The account's refresh lock file and its backend lock name, keyed by
+    /// login identity so aliases of one login share it.
+    fn refresh_lock_file(&self, account: &Account) -> Result<(File, String)> {
         let identity = crate::identity::read(
             account.provider,
             &self.profile(account.provider, &account.label)?,
@@ -1209,29 +1387,24 @@ impl Store {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .safe("cannot open refresh lock")?;
-        Ok((f, ()))
+        Ok((f, format!("refresh:{}:{key}", account.provider)))
     }
     pub(crate) fn refresh_lock(&self, account: &Account) -> Result<Guard> {
-        let identity = crate::identity::read(
-            account.provider,
-            &self.profile(account.provider, &account.label)?,
-        )
-        .unwrap_or_default();
-        let key = identity.lock_key().unwrap_or_else(|| account.label.clone());
-        let path = self
-            .root
-            .join(format!("{}-{key}.refresh.lock", account.provider));
-        no_links(&path)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .safe("cannot open refresh lock")?;
+        let (f, name) = self.refresh_lock_file(account)?;
         f.lock_exclusive().safe("cannot lock credential refresh")?;
-        Ok(Guard(f, false))
+        let mut guard = Guard(f, false, None);
+        if self.storage.mirror.is_some() {
+            let lock = retry("locking postgres credential refresh", || {
+                self.backend_lock(&name, BACKEND_LOCK_WAIT)?.ok_or(Error(
+                    "cannot lock postgres credential refresh: held elsewhere",
+                ))
+            })?;
+            guard.2 = Some(Remote {
+                commit: None,
+                lock: Some(lock),
+            });
+        }
+        Ok(guard)
     }
     pub(crate) fn lease_label(&self, account: &Account) -> Result<Guard> {
         if self.live_count(account)? > 0 {
@@ -1254,7 +1427,9 @@ impl Store {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .safe("cannot open sync watch lock")?;
-        Ok(f.try_lock_exclusive().is_ok().then_some(Guard(f, false)))
+        Ok(f.try_lock_exclusive()
+            .is_ok()
+            .then_some(Guard(f, false, None)))
     }
     /// One agy login renewal per store at a time (crate::agy::renew), so a
     /// pool of stale accounts renews strictly in sequence. None while
@@ -1270,7 +1445,9 @@ impl Store {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .safe("cannot open agy renew lock")?;
-        Ok(f.try_lock_exclusive().is_ok().then_some(Guard(f, false)))
+        Ok(f.try_lock_exclusive()
+            .is_ok()
+            .then_some(Guard(f, false, None)))
     }
     /// One usage fetch per login at a time, taken without the store lock
     /// so no supervisor waits on the network. None while another process
@@ -1303,7 +1480,7 @@ impl Store {
         let start = std::time::Instant::now();
         loop {
             if f.try_lock_exclusive().is_ok() {
-                return Ok(Some(Guard(f, false)));
+                return Ok(Some(Guard(f, false, None)));
             }
             if start.elapsed() >= wait {
                 return Ok(None);
@@ -1326,7 +1503,7 @@ impl Store {
             .safe("cannot open profile lock")?;
         f.try_lock_exclusive()
             .safe("legacy refresh-capable session is still running")?;
-        Ok(Guard(f, false))
+        Ok(Guard(f, false, None))
     }
 }
 pub fn threshold(value: f64) -> Result<()> {

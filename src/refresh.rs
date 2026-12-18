@@ -206,6 +206,7 @@ where
     // with its own locks, cooldown and newer-only write-back. Running
     // sessions never come here (may_be_due is false for agy).
     if account.provider == Provider::Agy {
+        require_storage_owner(store)?;
         return match crate::agy::renew_held(store, account, at) {
             crate::agy::Renewal::Renewed { .. } => Ok(true),
             crate::agy::Renewal::Skipped(_) => Ok(false),
@@ -236,6 +237,7 @@ where
     {
         return Ok(false);
     }
+    require_storage_owner(store)?;
     // Exclude refresh-capable clients from the previous aswap release during upgrade.
     let Ok(_legacy) = store.legacy_lock(account) else {
         return Ok(false);
@@ -384,6 +386,19 @@ where
         std::fs::remove_file(&gate).map_err(|_| Failure::new("usage-unavailable"))?;
     }
     Ok(true)
+}
+/// A store persisted in Postgres has exactly one refresh owner host. Called
+/// only once this host is about to refresh (so a host with refresh turned
+/// off never claims), and before any token is read: any other host (a
+/// misconfigured follower) can never rotate the owner's refresh chain.
+fn require_storage_owner(store: &Store) -> std::result::Result<(), Failure> {
+    store.require_refresh_owner().map_err(|err| {
+        Failure::new(if err.0 == crate::storage::OWNER_CONFLICT {
+            "refresh-owner-required"
+        } else {
+            "usage-unavailable"
+        })
+    })
 }
 /// `<auth file>.pending` beside the login: private by name
 /// (shared::private), never linked into a view.

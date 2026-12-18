@@ -293,8 +293,60 @@ impl Shelf for FileShelf {
     }
 }
 
+/// The switch gate record in a remote storage backend (a Postgres row,
+/// read-modified-written under a transaction-scoped advisory lock with the
+/// same [`LOCK_WAIT`] bound).
+pub struct BackendShelf(std::sync::Arc<dyn crate::storage::StorageBackend>);
+impl BackendShelf {
+    pub fn new(backend: std::sync::Arc<dyn crate::storage::StorageBackend>) -> Self {
+        Self(backend)
+    }
+}
+impl Shelf for BackendShelf {
+    fn update<R>(&self, change: impl FnOnce(&mut Shared) -> (R, bool)) -> Result<R> {
+        let mut change = Some(change);
+        let mut result = None;
+        let outcome = self
+            .0
+            .update(&crate::storage::Key::SwitchGate, LOCK_WAIT, &mut |bytes| {
+                let mut shared = bytes
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_default();
+                let Some(change) = change.take() else {
+                    return Ok(None);
+                };
+                let (value, changed) = change(&mut shared);
+                result = Some(value);
+                if !changed {
+                    return Ok(None);
+                }
+                serde_json::to_vec(&shared)
+                    .safe("cannot encode the switch gate")
+                    .map(Some)
+            });
+        match outcome {
+            Err(err) if err.0 == crate::storage::UPDATE_BUSY => Err(crate::Error(LOCK_BUSY)),
+            Err(err) => Err(err),
+            Ok(()) => result.ok_or(crate::Error("cannot update the switch gate")),
+        }
+    }
+}
+/// The shelf a store's gate uses: its file, or its remote backend.
+pub enum StoreShelf {
+    File(FileShelf),
+    Backend(BackendShelf),
+}
+impl Shelf for StoreShelf {
+    fn update<R>(&self, change: impl FnOnce(&mut Shared) -> (R, bool)) -> Result<R> {
+        match self {
+            Self::File(shelf) => shelf.update(change),
+            Self::Backend(shelf) => shelf.update(change),
+        }
+    }
+}
+
 /// One supervisor's place in the machine-wide switch queue.
-pub struct SwitchGate<S: Shelf = FileShelf, C: Clock = SystemClock> {
+pub struct SwitchGate<S: Shelf = StoreShelf, C: Clock = SystemClock> {
     shelf: S,
     clock: C,
     id: String,
@@ -304,8 +356,14 @@ impl SwitchGate {
     /// The gate shared by every supervisor using this store. No I/O yet.
     pub fn open(store: &crate::store::Store) -> Self {
         let random = std::collections::hash_map::RandomState::new().hash_one(SystemClock.now_ms());
+        let backend = store.storage_backend();
+        let shelf = if backend.kind() == crate::storage::BackendKind::Fs {
+            StoreShelf::File(FileShelf::new(&store.root))
+        } else {
+            StoreShelf::Backend(BackendShelf::new(backend.clone()))
+        };
         Self::new(
-            FileShelf::new(&store.root),
+            shelf,
             SystemClock,
             format!("{}-{random:016x}", std::process::id()),
         )
