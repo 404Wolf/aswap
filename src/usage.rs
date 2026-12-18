@@ -400,7 +400,9 @@ impl Cached {
     }
     /// Classify this account's health at `at` for selection and observability.
     pub fn health(&self, at: u64) -> AccountHealth {
-        if self.error.as_deref() == Some("http-401") || self.http_status == Some(401) {
+        if self.error.as_deref() == Some("http-401")
+            || (self.error.is_some() && self.http_status == Some(401))
+        {
             return AccountHealth::AuthExpired;
         }
         if !self.unverified_limits.is_empty()
