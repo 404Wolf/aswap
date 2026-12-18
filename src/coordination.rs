@@ -278,12 +278,9 @@ pub fn configure(store: &Store, host: &str) -> Result<usize> {
         }
         // Repeating the same alias is an explicit poll. Keep its retry history
         // and packet ordering even if the exchange fails.
+        // Adopting a refresh owner from an unconfigured/off state only pulls
+        // access-only tokens atomically and is safe while profiles are running.
         if current.host.as_deref() != Some(host) {
-            let _idle = if current.host.is_none() {
-                idle_profiles(store)?
-            } else {
-                Vec::new()
-            };
             store::json_write(
                 &store.root.join("coordination.json"),
                 &Settings {
