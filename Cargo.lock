@@ -105,6 +105,13 @@ version = "0.2.2-preview.agy.12"
 [[package]]
 name = "aswap-proto"
 version = "0.2.2-preview.agy.12"
+dependencies = [
+ "aswap-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "aswap-pty"

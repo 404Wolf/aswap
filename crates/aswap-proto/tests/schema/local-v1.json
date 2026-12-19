@@ -1,0 +1,511 @@
+{
+  "AccountState": [
+    "active",
+    "login",
+    "needs-login",
+    "disabled"
+  ],
+  "AgentReply": [
+    {
+      "reply": "ok"
+    },
+    {
+      "code": "no-such-run",
+      "reply": "error"
+    },
+    {
+      "hold": true,
+      "hub": 9,
+      "link": "version-mismatch",
+      "reply": "status",
+      "rev": "rev-1"
+    },
+    {
+      "reply": "sessions",
+      "rows": [
+        {
+          "host": "dev-host",
+          "state": {
+            "account": "acct-a",
+            "constraints": {
+              "family": "family-y",
+              "model": "model-x"
+            },
+            "generation": 4,
+            "kind": "fake",
+            "last_switch_at": 1900000000,
+            "mode": "pinned-auto",
+            "phase": "idle",
+            "pinned": "acct-a",
+            "rejected": [
+              "acct-c"
+            ],
+            "restarts_last_hour": 2,
+            "rev": "rev-1",
+            "run": "run-1",
+            "session": "session-1"
+          },
+          "unreachable": true
+        }
+      ]
+    },
+    {
+      "assignment": "wait",
+      "reply": "assigned"
+    },
+    {
+      "reply": "polled",
+      "usage": [
+        {
+          "account": "acct-a",
+          "cached": {
+            "error": "timeout",
+            "fetched_at": 1900000000,
+            "fresh_until": 1900000900,
+            "unverified_limits": [
+              {
+                "observed_at": 1899999000,
+                "window": {
+                  "duration_minutes": 10080,
+                  "name": "weekly",
+                  "resets_at": 1900100000,
+                  "used_percent": 42.5
+                }
+              }
+            ],
+            "usage": {
+              "available_resets": 1,
+              "credits": {
+                "balance": "12",
+                "unlimited": false
+              },
+              "reset_credits": [
+                {
+                  "description": "description",
+                  "expires_at": 1900200000,
+                  "id": "credit-1",
+                  "status": "available",
+                  "title": "title"
+                }
+              ],
+              "windows": [
+                {
+                  "duration_minutes": 10080,
+                  "name": "weekly",
+                  "resets_at": 1900100000,
+                  "used_percent": 42.5
+                }
+              ]
+            }
+          },
+          "version": 9
+        }
+      ]
+    },
+    {
+      "body": {
+        "account": "acct-a",
+        "constraints": {
+          "family": "family-y",
+          "model": "model-x"
+        },
+        "generation": 4,
+        "kind": "fake",
+        "last_switch_at": 1900000000,
+        "mode": "pinned-auto",
+        "phase": "idle",
+        "pinned": "acct-a",
+        "rejected": [
+          "acct-c"
+        ],
+        "reply": "state",
+        "restarts_last_hour": 2,
+        "rev": "rev-1",
+        "run": "run-1",
+        "session": "session-1"
+      },
+      "reply": "run"
+    }
+  ],
+  "AgentRequest": [
+    {
+      "request": "status"
+    },
+    {
+      "all": true,
+      "request": "sessions"
+    },
+    {
+      "constraints": {
+        "family": "family-y",
+        "model": "model-x"
+      },
+      "kind": "fake",
+      "mode": "pinned",
+      "pinned": "acct-a",
+      "rejected": [
+        "acct-c"
+      ],
+      "request": "assign-request",
+      "run": "run-1"
+    },
+    {
+      "accounts": [
+        "acct-a"
+      ],
+      "request": "poll-request"
+    },
+    {
+      "request": "set-settings",
+      "values": {
+        "switch-interval": 5
+      }
+    },
+    {
+      "exe": "/nix/store/x/bin/aswap",
+      "request": "upgrade"
+    },
+    {
+      "hold": true,
+      "request": "hold"
+    },
+    {
+      "body": {
+        "request": "state"
+      },
+      "request": "run",
+      "run": "run-1"
+    }
+  ],
+  "Assignment": [
+    {
+      "account": "acct-b",
+      "assignment": "account",
+      "generation": 2
+    },
+    {
+      "assignment": "wait"
+    }
+  ],
+  "BlockReason": [
+    "limit",
+    "needs-login"
+  ],
+  "CreditStatus": [
+    "available",
+    "redeeming",
+    "redeemed",
+    "unknown"
+  ],
+  "ErrorCode": [
+    "no-such-run",
+    "run-gone",
+    "timeout",
+    "hub-unavailable",
+    "not-admin",
+    "invalid",
+    "unsupported"
+  ],
+  "EvidenceClass": [
+    "limit",
+    "auth-rejected",
+    "model-rejected"
+  ],
+  "EvidenceSource": [
+    "transcript",
+    "screen"
+  ],
+  "FromAgent": [
+    {
+      "deadline": 1900000600,
+      "generation": 2,
+      "run": "run-1",
+      "to_account": "acct-b",
+      "type": "switch-order",
+      "when": "at-idle"
+    },
+    {
+      "account": "acct-a",
+      "generation": 5,
+      "run": "run-1",
+      "type": "reload"
+    },
+    {
+      "position": 2,
+      "run": "run-1",
+      "type": "queued"
+    },
+    {
+      "account": "acct-a",
+      "generation": 5,
+      "run": "run-1",
+      "type": "rotated"
+    },
+    {
+      "account": "acct-a",
+      "cached": {
+        "error": "timeout",
+        "fetched_at": 1900000000,
+        "fresh_until": 1900000900,
+        "unverified_limits": [
+          {
+            "observed_at": 1899999000,
+            "window": {
+              "duration_minutes": 10080,
+              "name": "weekly",
+              "resets_at": 1900100000,
+              "used_percent": 42.5
+            }
+          }
+        ],
+        "usage": {
+          "available_resets": 1,
+          "credits": {
+            "balance": "12",
+            "unlimited": false
+          },
+          "reset_credits": [
+            {
+              "description": "description",
+              "expires_at": 1900200000,
+              "id": "credit-1",
+              "status": "available",
+              "title": "title"
+            }
+          ],
+          "windows": [
+            {
+              "duration_minutes": 10080,
+              "name": "weekly",
+              "resets_at": 1900100000,
+              "used_percent": 42.5
+            }
+          ]
+        }
+      },
+      "type": "usage",
+      "version": 9
+    },
+    {
+      "type": "settings",
+      "values": {
+        "threshold": 90
+      },
+      "version": 3
+    },
+    {
+      "accounts": [
+        {
+          "id": "acct-a",
+          "identity": "sha256:0123abcd",
+          "kind": "fake",
+          "label": "label",
+          "reserved": true,
+          "state": "needs-login"
+        }
+      ],
+      "type": "accounts",
+      "version": 5
+    },
+    {
+      "account": "acct-a",
+      "reason": "limit",
+      "type": "block",
+      "until": 1900000700
+    },
+    {
+      "account": "acct-a",
+      "type": "unblock"
+    },
+    {
+      "exe": "/nix/store/x/bin/aswap",
+      "type": "upgrade-now"
+    },
+    {
+      "body": {
+        "request": "state"
+      },
+      "id": 3,
+      "type": "routed"
+    },
+    {
+      "body": {
+        "reply": "ok"
+      },
+      "id": 4,
+      "type": "reply"
+    }
+  ],
+  "HubLink": [
+    {
+      "link": "up"
+    },
+    {
+      "link": "down"
+    },
+    {
+      "hub": 9,
+      "link": "version-mismatch"
+    }
+  ],
+  "Outcome": [
+    {
+      "result": "ok"
+    },
+    {
+      "reason": "restart-cap",
+      "result": "refused"
+    }
+  ],
+  "ReadError": [
+    "needs-login",
+    "provider-limit",
+    "screen-unrecognized",
+    "timeout",
+    "harness-failed"
+  ],
+  "Refusal": [
+    "restart-cap",
+    "rejected",
+    "provider-exited"
+  ],
+  "RunMode": [
+    {
+      "mode": "auto"
+    },
+    {
+      "mode": "pinned",
+      "pinned": "acct-a"
+    },
+    {
+      "mode": "pinned-auto",
+      "pinned": "acct-a"
+    }
+  ],
+  "RunPhase": [
+    "launching",
+    "busy",
+    "idle",
+    "blocked",
+    "switching",
+    "degraded"
+  ],
+  "RunReply": [
+    {
+      "account": "acct-a",
+      "constraints": {
+        "family": "family-y",
+        "model": "model-x"
+      },
+      "generation": 4,
+      "kind": "fake",
+      "last_switch_at": 1900000000,
+      "mode": "pinned-auto",
+      "phase": "idle",
+      "pinned": "acct-a",
+      "rejected": [
+        "acct-c"
+      ],
+      "reply": "state",
+      "restarts_last_hour": 2,
+      "rev": "rev-1",
+      "run": "run-1",
+      "session": "session-1"
+    },
+    {
+      "code": "run-gone",
+      "reply": "error"
+    }
+  ],
+  "RunRequest": [
+    {
+      "request": "state"
+    }
+  ],
+  "ToAgent": [
+    {
+      "account": "acct-a",
+      "constraints": {
+        "family": "family-y",
+        "model": "model-x"
+      },
+      "generation": 4,
+      "kind": "fake",
+      "last_switch_at": 1900000000,
+      "mode": "pinned-auto",
+      "phase": "idle",
+      "pinned": "acct-a",
+      "rejected": [
+        "acct-c"
+      ],
+      "restarts_last_hour": 2,
+      "rev": "rev-1",
+      "run": "run-1",
+      "session": "session-1",
+      "type": "run-state"
+    },
+    {
+      "run": "run-1",
+      "type": "run-ended"
+    },
+    {
+      "account": "acct-a",
+      "blocked_until": 1900000500,
+      "class": "limit",
+      "kind": "fake",
+      "run": "run-1",
+      "source": "transcript",
+      "type": "evidence"
+    },
+    {
+      "run": "run-1",
+      "type": "ack"
+    },
+    {
+      "account": "acct-b",
+      "outcome": {
+        "reason": "rejected",
+        "result": "refused"
+      },
+      "run": "run-1",
+      "type": "done"
+    },
+    {
+      "body": {
+        "all": false,
+        "request": "sessions"
+      },
+      "id": 1,
+      "type": "request"
+    },
+    {
+      "body": {
+        "account": "acct-a",
+        "constraints": {
+          "family": "family-y",
+          "model": "model-x"
+        },
+        "generation": 4,
+        "kind": "fake",
+        "last_switch_at": 1900000000,
+        "mode": "pinned-auto",
+        "phase": "idle",
+        "pinned": "acct-a",
+        "rejected": [
+          "acct-c"
+        ],
+        "reply": "state",
+        "restarts_last_hour": 2,
+        "rev": "rev-1",
+        "run": "run-1",
+        "session": "session-1"
+      },
+      "id": 2,
+      "type": "reply"
+    }
+  ],
+  "When": [
+    "now",
+    "at-idle"
+  ]
+}

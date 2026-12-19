@@ -1,0 +1,49 @@
+{
+  "Role": [
+    {
+      "role": "supervisor",
+      "run": "run-1"
+    },
+    {
+      "role": "cli"
+    }
+  ],
+  "hub::Greeting": [
+    {
+      "hub_time": 1900000000,
+      "protocol": 7,
+      "rev": "rev-1",
+      "type": "welcome"
+    },
+    {
+      "protocol": 8,
+      "type": "version-mismatch"
+    }
+  ],
+  "hub::Hello": [
+    {
+      "host": "dev-host",
+      "protocol": 7,
+      "rev": "rev-1"
+    }
+  ],
+  "local::Greeting": [
+    {
+      "protocol": 7,
+      "rev": "rev-1",
+      "type": "welcome"
+    },
+    {
+      "protocol": 8,
+      "type": "version-mismatch"
+    }
+  ],
+  "local::Hello": [
+    {
+      "protocol": 7,
+      "rev": "rev-1",
+      "role": "supervisor",
+      "run": "run-1"
+    }
+  ]
+}
