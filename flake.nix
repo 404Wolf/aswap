@@ -30,7 +30,10 @@
           buildInputs = [ pkgs.sqlite pkgs.zstd ];
           # Use the system libzstd on nixpkgs revisions without a zstd-sys hook.
           ZSTD_SYS_USE_PKG_CONFIG = "1";
-          nativeCheckInputs = [ pkgs.python3 ];
+          # postgresql: aswap-testkit's TempPg (initdb + postgres on a unix
+          # socket); required here, so a missing Postgres fails the tests.
+          nativeCheckInputs = [ pkgs.python3 pkgs.postgresql ];
+          ASWAP_TEST_REQUIRE_PG = "1";
           preCheck = ''
             aswapTestRoot=$(mktemp -d)
             export HOME="$aswapTestRoot/home"
@@ -43,6 +46,8 @@
             unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY
           '';
           postCheck = ''rm -rf "$aswapTestRoot"'';
+          # fake-tui is aswap-testkit's test-only binary: never ship it.
+          postInstall = ''rm -f "$out/bin/fake-tui"'';
           meta = {
             description = "Private account profiles for Claude Code and Codex CLI";
             license = pkgs.lib.licenses.mit;
@@ -58,7 +63,7 @@
       });
       devShells = eachSystem (system: let pkgs = pkgsFor system; in {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc rustfmt clippy gitleaks pkg-config python3 ];
+          packages = with pkgs; [ cargo rustc rustfmt clippy gitleaks pkg-config python3 postgresql ];
           buildInputs = [ pkgs.zstd ];
           ZSTD_SYS_USE_PKG_CONFIG = "1";
           shellHook = ''
@@ -138,6 +143,7 @@
           binaries = pkgs.runCommand "aswap-binaries" { } ''
             ${package}/bin/aswap --version
             ${package}/bin/aswapd
+            test ! -e ${package}/bin/fake-tui
             touch $out
           '';
           clippy = package.overrideAttrs (old: {

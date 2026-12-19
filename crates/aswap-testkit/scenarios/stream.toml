@@ -1,0 +1,15 @@
+# Numbered output, for lost/duplicated byte checks across a handoff.
+name = "stream"
+start = "streaming"
+
+[stream]
+interval_ms = 2
+
+[states.streaming]
+screen = "streaming"
+stream = true
+on = [{ input = "/stop\r", goto = "stopped" }]
+
+[states.stopped]
+screen = "stopped\n> "
+on = [{ input = "/quit\r", effects = [{ kind = "exit", code = 0 }] }]

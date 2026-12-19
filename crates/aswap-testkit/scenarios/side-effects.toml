@@ -1,0 +1,27 @@
+# Credential rotation, logout, a limit notice and transcript limit entries.
+# Paths are relative to FAKE_TUI_HOME (or HOME). Transition effects run
+# before the marker output, so a test that sees the marker sees the effect.
+name = "side-effects"
+start = "idle"
+
+[states.idle]
+screen = "> (idle prompt)"
+on = [
+  { input = "/rotate\r", effects = [
+      { kind = "write", path = "auth/creds.json", contents = '{"token":"synthetic-{gen}","pid":{pid}}' },
+      { kind = "output", text = "[rotated {gen}]" },
+  ] },
+  { input = "/logout\r", effects = [{ kind = "remove", path = "auth/creds.json" }], goto = "logged-out" },
+  { input = "/work\r", effects = [
+      { kind = "append", path = "transcripts/session.jsonl", contents = '{"type":"limit","synthetic":true}' },
+      { kind = "append", path = "transcripts/session.jsonl", contents = "\n" },
+  ], goto = "limited" },
+]
+
+[states.limited]
+screen = "Synthetic limit reached. Try again at 9:00 AM.\n> "
+on = [{ input = "/back\r", goto = "idle" }]
+
+[states.logged-out]
+screen = "Not logged in. Run /login."
+on = [{ input = "/quit\r", effects = [{ kind = "exit", code = 0 }] }]

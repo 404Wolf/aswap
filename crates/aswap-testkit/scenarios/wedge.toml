@@ -1,0 +1,12 @@
+# Starts normally, then hangs: no input read, no output, SIGTERM ignored.
+name = "wedge"
+start = "ready"
+ignore_sigterm = true
+
+[states.ready]
+screen = "ready\n> "
+after = { ms = 50, goto = "wedged" }
+
+[states.wedged]
+screen = "wedged"
+wedge = true
