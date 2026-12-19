@@ -7,3 +7,9 @@ description = "aswap core types and pure policy (no I/O)"
 publish = false
 
 [dependencies]
+regex.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
