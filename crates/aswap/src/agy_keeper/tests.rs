@@ -1095,15 +1095,18 @@ fn a_deadline_kills_what_the_prompt_started_too() {
     // deadline can fire before the shell got that far. The pid file appears
     // atomically (written, then renamed), so a run without it was killed
     // before the child's pid was known; it is retried with a doubled
-    // deadline instead of being judged on a child that never ran.
+    // deadline instead of being judged on a child that never ran. The
+    // child sleeps far longer than any deadline or wait here, so only the
+    // kill can end it in time.
     let root = tempfile::tempdir().unwrap();
     let pid_file = root.path().join("grandchild");
+    let started = Instant::now();
     let mut deadline = Duration::from_millis(500);
     let pid = loop {
         let sent = run_bounded(
             Command::new("sh").args([
                 "-c",
-                "sleep 30 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+                "sleep 3600 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
                 "sh",
                 pid_file.to_str().unwrap(),
             ]),
@@ -1136,6 +1139,8 @@ fn a_deadline_kills_what_the_prompt_started_too() {
         !alive(),
         "the prompt's background child outlived the deadline"
     );
+    // Gone long before its own sleep could have ended: it was killed.
+    assert!(started.elapsed() < Duration::from_secs(600));
 }
 
 #[test]
