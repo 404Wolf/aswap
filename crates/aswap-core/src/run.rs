@@ -66,20 +66,38 @@ pub enum ScreenRead {
     Unrecognized,
 }
 
-/// Where a usage-limit observation came from. Screen observations other
-/// than [`LimitSource::Notice`] need corroboration by a fresh exhausted
-/// reading before they count (the supervisor's evidence rules).
+/// Where a usage-limit observation came from, which decides how aswapd
+/// handles it (docs/ASWAPD-DESIGN.md section 8, "Evidence and
+/// confirmation"): transcript evidence is trusted as confirmed; screen
+/// evidence (under the supervisor's redraw guards) is confirmed only by
+/// aswapd's usage showing the window exhausted, else by a poll now, and an
+/// unconfirmed one moves only that run and blocks no account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LimitSource {
-    /// The provider's own limit notice on screen.
+    /// Screen: the provider's own limit notice.
     Notice,
-    /// A failed automatic compaction blamed on the weekly limit.
+    /// Screen: a failed automatic compaction blamed on the weekly limit, as
+    /// drawn (the same failure recorded in the transcript is
+    /// [`LimitSource::Transcript`]).
     Compaction,
-    /// The provider's "what do you want to do" limit menu.
+    /// Screen: the provider's "what do you want to do" limit menu.
     Menu,
-    /// A limit entry the provider appended to the session transcript.
+    /// Transcript: a limit entry the provider appended to the session (or a
+    /// subagent) transcript since launch, including a weekly-limit
+    /// compaction failure.
     Transcript,
+}
+impl LimitSource {
+    /// Whether the evidence counts as a confirmed limit by itself
+    /// (transcript), rather than needing aswapd's usage to confirm it
+    /// (screen).
+    pub fn trusted(self) -> bool {
+        match self {
+            Self::Transcript => true,
+            Self::Notice | Self::Compaction | Self::Menu => false,
+        }
+    }
 }
 
 /// One thing a run's screen or transcript shows.
@@ -173,5 +191,13 @@ mod tests {
             serde_json::from_str(r#"{"outcome":"usage","usage":{"windows":[]}}"#).unwrap();
         assert_eq!(read, ScreenRead::Usage(Usage::default()));
         assert_eq!(KindError::RefusedArg.to_string(), "argument-refused");
+    }
+
+    #[test]
+    fn only_transcript_evidence_is_trusted() {
+        assert!(LimitSource::Transcript.trusted());
+        for screen in [LimitSource::Notice, LimitSource::Compaction, LimitSource::Menu] {
+            assert!(!screen.trusted(), "{screen:?}");
+        }
     }
 }
