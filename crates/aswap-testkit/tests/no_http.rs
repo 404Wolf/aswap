@@ -349,18 +349,52 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `crates/*/src` file, each as (path relative to the workspace,
-/// whole text, shipped text). Files only compiled under `cfg(test)` have an
-/// empty shipped text.
-fn sources() -> Vec<(String, String, String)> {
-    let root = workspace();
+/// Directories directly under a crate root that hold no shipped code: test
+/// targets, benches, examples, test data (as the structure guard defines
+/// it) and build output.
+fn unshipped_root_dir(name: &str) -> bool {
+    matches!(name, "tests" | "benches" | "examples" | "target")
+        || aswap_testkit::guards::TEST_DATA_DIRS.contains(&name)
+        || name.starts_with("golden")
+}
+
+/// Every shipped `.rs` file under `crates/*/`: `src/`, and any other layout
+/// (such as `aswap-kinds/kinds/`), but nothing under a directory that
+/// [`unshipped_root_dir`] names. Sorted.
+fn shipped_rust_files(crates: &Path) -> Vec<PathBuf> {
+    let mut crate_dirs: Vec<_> = fs::read_dir(crates)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
     let mut files = Vec::new();
-    for entry in fs::read_dir(root.join("crates")).unwrap() {
-        let src = entry.unwrap().path().join("src");
-        if src.is_dir() {
-            rust_files(&src, &mut files);
+    for dir in crate_dirs {
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if path.is_dir() {
+                if !unshipped_root_dir(&name) {
+                    rust_files(&path, &mut files);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
         }
     }
+    files
+}
+
+/// Every shipped `.rs` file (see [`shipped_rust_files`]), each as (path
+/// relative to the workspace, whole text, shipped text). Files only
+/// compiled under `cfg(test)` have an empty shipped text.
+fn sources() -> Vec<(String, String, String)> {
+    let root = workspace();
+    let files = shipped_rust_files(&root.join("crates"));
     assert!(
         files.len() > 8,
         "expected the workspace sources under {}",
@@ -551,6 +585,15 @@ struct Cases {
     address: Vec<AddressCase>,
     host: Vec<HostCase>,
     parse: ParseCase,
+    layout: LayoutCase,
+}
+
+/// Files created under a temporary `crates/`, and which of them the scan
+/// must list as shipped (sorted).
+#[derive(serde::Deserialize)]
+struct LayoutCase {
+    files: Vec<String>,
+    shipped: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -593,6 +636,20 @@ fn the_guard_recognizes_what_it_forbids() {
             case.claim_keys
         );
     }
+    // Shipped code outside `src/` is scanned; tests and test data are not.
+    let temp = tempfile::tempdir().unwrap();
+    let crates = temp.path().join("crates");
+    for file in &cases.layout.files {
+        let path = crates.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+    }
+    let listed: Vec<String> = shipped_rust_files(&crates)
+        .iter()
+        .map(|p| p.strip_prefix(&crates).unwrap().display().to_string())
+        .collect();
+    assert_eq!(listed, cases.layout.shipped);
+
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let file = dir.join("sample.rs");

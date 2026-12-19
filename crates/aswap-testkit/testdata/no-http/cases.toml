@@ -57,3 +57,27 @@ found = ["1api.openai.com"]
 [parse]
 shipped_addresses = ["https://claude.ai"]
 shipped_contains = "after"
+
+# shipped_rust_files: every crate's shipped Rust, `src/` or not (a kind's
+# code under `kinds/`), never tests, benches, examples, test data or target.
+[layout]
+files = [
+  "x/src/lib.rs",
+  "x/kinds/k/mod.rs",
+  "x/kinds/k/screen.rs",
+  "x/build.rs",
+  "x/tests/t.rs",
+  "x/benches/b.rs",
+  "x/examples/e.rs",
+  "x/testdata/d.rs",
+  "x/golden/g.rs",
+  "x/target/debug/build/o.rs",
+  "y/src/main.rs",
+]
+shipped = [
+  "x/build.rs",
+  "x/kinds/k/mod.rs",
+  "x/kinds/k/screen.rs",
+  "x/src/lib.rs",
+  "y/src/main.rs",
+]
