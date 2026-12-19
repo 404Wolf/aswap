@@ -371,6 +371,13 @@ pub(super) fn manifest(m: &Manifest) -> Checked {
         "run.switch_interval_s",
         "over 3600",
     )?;
+    if let Some(early) = r.early_notice_s {
+        check(
+            (1..=300).contains(&early),
+            "run.early_notice_s",
+            "must be 1 to 300",
+        )?;
+    }
     for (i, arg) in r.refuse_args.iter().enumerate() {
         check(
             arg.starts_with('-') && arg.len() > 1,

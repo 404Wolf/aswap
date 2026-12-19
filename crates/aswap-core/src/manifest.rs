@@ -163,6 +163,8 @@ pub enum ExpiryUnit {
     S,
     /// The pointer names a JWT; its `exp` claim (Unix seconds) is the expiry.
     JwtExp,
+    /// An RFC 3339 timestamp string.
+    Rfc3339,
 }
 
 /// How the provider TUI is run.
@@ -327,6 +329,17 @@ pub struct Run {
     /// Arguments a run may not pass (aswap sets them itself).
     #[serde(default)]
     pub refuse_args: Vec<String>,
+    /// The early-notice rule, for a kind whose resumed conversation redraws
+    /// its old limit notices: a screen limit notice within this many
+    /// seconds of launch (or resume) may be such a redraw. It counts at once
+    /// if this run already made a new turn since launch
+    /// ([`crate::RunEvent::Turn`]); otherwise it is held, and at launch +
+    /// this many seconds it counts only if no transcript progress
+    /// ([`crate::RunEvent::Progress`]) happened after the notice. The
+    /// provider exiting while a held notice is pending counts it. None: a
+    /// notice is judged by the other evidence rules alone. 1 to 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_notice_s: Option<u64>,
 }
 fn default_switch_interval() -> u64 {
     5

@@ -105,7 +105,14 @@ impl LimitSource {
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum RunEvent {
     /// The account hit a usage limit.
-    Limit { source: LimitSource },
+    Limit {
+        source: LimitSource,
+        /// Tells one notice from another when the provider numbers them
+        /// (a hash of the notice's error id, never its text): a redraw of
+        /// an already counted notice carries the same id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     /// The login expired or was revoked.
     LoginExpired,
     /// The provider rejected the model for this account.
@@ -113,6 +120,19 @@ pub enum RunEvent {
     /// The run waits at its prompt (the manifest's idle patterns); the
     /// supervisor adds the quiet time.
     Idle,
+    /// Transcript: a new user turn by this run, at `at_ms` (the entry's
+    /// time, Unix milliseconds). See `run.early_notice_s` in the manifest.
+    Turn { at_ms: u64 },
+    /// Transcript: the provider made progress (model output, a tool
+    /// result) at `at_ms` (the entry's time, Unix milliseconds). See
+    /// `run.early_notice_s` in the manifest.
+    Progress { at_ms: u64 },
+}
+impl RunEvent {
+    /// A limit from `source` without a notice id.
+    pub fn limit(source: LimitSource) -> Self {
+        Self::Limit { source, id: None }
+    }
 }
 
 /// What a launch's arguments ask of the account that runs it.
@@ -173,12 +193,25 @@ mod tests {
 
     #[test]
     fn events_and_reads_have_stable_json() {
-        let event = RunEvent::Limit {
-            source: LimitSource::Compaction,
-        };
+        let event = RunEvent::limit(LimitSource::Compaction);
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(json, r#"{"event":"limit","source":"compaction"}"#);
         assert_eq!(serde_json::from_str::<RunEvent>(&json).unwrap(), event);
+        let numbered = RunEvent::Limit {
+            source: LimitSource::Notice,
+            id: Some(42),
+        };
+        let json = serde_json::to_string(&numbered).unwrap();
+        assert_eq!(json, r#"{"event":"limit","source":"notice","id":42}"#);
+        assert_eq!(serde_json::from_str::<RunEvent>(&json).unwrap(), numbered);
+        assert_eq!(
+            serde_json::to_string(&RunEvent::Turn { at_ms: 7 }).unwrap(),
+            r#"{"event":"turn","at_ms":7}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RunEvent::Progress { at_ms: 8 }).unwrap(),
+            r#"{"event":"progress","at_ms":8}"#
+        );
         assert_eq!(
             serde_json::to_string(&RunEvent::LoginExpired).unwrap(),
             r#"{"event":"login-expired"}"#
@@ -196,7 +229,11 @@ mod tests {
     #[test]
     fn only_transcript_evidence_is_trusted() {
         assert!(LimitSource::Transcript.trusted());
-        for screen in [LimitSource::Notice, LimitSource::Compaction, LimitSource::Menu] {
+        for screen in [
+            LimitSource::Notice,
+            LimitSource::Compaction,
+            LimitSource::Menu,
+        ] {
             assert!(!screen.trusted(), "{screen:?}");
         }
     }

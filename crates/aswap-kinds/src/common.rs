@@ -46,6 +46,10 @@ pub fn expires_at(expiry: &Expiry, creds: &Value) -> Option<u64> {
         ExpiryUnit::Ms => value.as_u64().map(|ms| ms / 1000),
         ExpiryUnit::S => value.as_u64(),
         ExpiryUnit::JwtExp => jwt_claims(value.as_str()?)?.get("exp")?.as_u64(),
+        ExpiryUnit::Rfc3339 => {
+            let at = chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
+            u64::try_from(at.timestamp()).ok()
+        }
     }
 }
 
@@ -134,6 +138,7 @@ mod tests {
     #[test]
     fn expiry_follows_the_manifest_unit() {
         let creds = json!({"o": {"ms": 1_234_567u64, "s": 99u64,
+            "rfc": "2099-01-05T14:00:00.5+01:00", "early": "1960-01-01T00:00:00Z",
             "jwt": format!("h.{}.s", URL_SAFE_NO_PAD.encode(br#"{"exp":77}"#))}});
         let at = |pointer: &str, unit| {
             expires_at(
@@ -147,6 +152,9 @@ mod tests {
         assert_eq!(at("/o/ms", ExpiryUnit::Ms), Some(1234));
         assert_eq!(at("/o/s", ExpiryUnit::S), Some(99));
         assert_eq!(at("/o/jwt", ExpiryUnit::JwtExp), Some(77));
+        assert_eq!(at("/o/rfc", ExpiryUnit::Rfc3339), Some(4_071_301_200));
+        assert_eq!(at("/o/early", ExpiryUnit::Rfc3339), None);
+        assert_eq!(at("/o/s", ExpiryUnit::Rfc3339), None);
         assert_eq!(at("/o/none", ExpiryUnit::S), None);
         assert_eq!(at("/o/s", ExpiryUnit::JwtExp), None);
     }

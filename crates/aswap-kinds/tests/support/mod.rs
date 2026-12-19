@@ -119,6 +119,8 @@ fn event_outcome(event: &RunEvent) -> &'static str {
         RunEvent::LoginExpired => "login-expired",
         RunEvent::ModelRejected => "model-rejected",
         RunEvent::Idle => "idle",
+        RunEvent::Turn { .. } => "turn",
+        RunEvent::Progress { .. } => "progress",
     }
 }
 fn read_outcome(read: &ScreenRead) -> &'static str {

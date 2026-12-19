@@ -47,6 +47,20 @@ fn the_synthetic_manifests_parse_with_every_section() {
     );
     assert_eq!(m.usage.dismiss, [Key::Escape]);
     assert_eq!(m.run.switch_interval_s, 5);
+    assert_eq!(m.run.early_notice_s, None);
+    let early = FAKE.replace(
+        "switch_interval_s = 5",
+        "switch_interval_s = 5\nearly_notice_s = 15",
+    );
+    assert_eq!(
+        Manifest::parse(&early).unwrap().run.early_notice_s,
+        Some(15)
+    );
+    let rfc = FAKE.replace("unit = \"ms\"", "unit = \"rfc3339\"");
+    assert_eq!(
+        Manifest::parse(&rfc).unwrap().credentials.expiry.unit,
+        ExpiryUnit::Rfc3339
+    );
     assert_eq!(
         m.actions.keeper.as_ref().unwrap().window.as_deref(),
         Some("fake-weekly")
@@ -318,6 +332,18 @@ fn values_are_checked() {
             "switch_interval_s = 5",
             "switch_interval_s = 86400",
             "run.switch_interval_s",
+        ),
+        (
+            FAKE,
+            "switch_interval_s = 5",
+            "switch_interval_s = 5\nearly_notice_s = 0",
+            "run.early_notice_s",
+        ),
+        (
+            FAKE,
+            "switch_interval_s = 5",
+            "switch_interval_s = 5\nearly_notice_s = 301",
+            "run.early_notice_s",
         ),
         (
             FAKE,
