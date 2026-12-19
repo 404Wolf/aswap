@@ -266,38 +266,6 @@ in {
         description = "When the renewal pass runs (systemd OnCalendar). Keep it under 20 minutes apart so every idle login stays live.";
       };
     };
-    autoUpdate = {
-      enable = mkEnableOption ''
-        zero-downtime self-update settings in aswap's config.toml. Off by
-        default: Nix/Home Manager installs are managed declaratively in
-        /nix/store, so in-place self-updates are refused unless a mutable
-        standalone target_path is configured'';
-      autoReexec = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Allow long-running monitor daemons (aswap auto <provider> watch) to re-exec cleanly between poll cycles when the on-disk binary changes.";
-      };
-      targetPath = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = "Optional absolute path to a mutable standalone aswap binary managed by `aswap update apply`.";
-      };
-      publicKeyEd25519 = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = "Optional hex-encoded 32-byte Ed25519 public key required to verify candidate binaries before staging.";
-      };
-      healthcheckTimeoutSeconds = mkOption {
-        type = types.addCheck types.int (n: n >= 1 && n <= 120);
-        default = 10;
-        description = "Timeout in seconds for pre-swap and post-swap healthcheck gates.";
-      };
-      keepBackups = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Keep `<target>.aswap-prev` for instant rollback.";
-      };
-    };
   };
   config = mkIf cfg.enable {
     assertions = [
@@ -312,20 +280,9 @@ in {
     xdg.configFile."aswap/sync-policy.json" = mkIf (cfg.syncProfiles != null) {
       text = builtins.toJSON cfg.syncProfiles;
     };
-    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null || cfg.autoUpdate.enable) {
+    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null) {
       source = (pkgs.formats.toml {}).generate "aswap-config.toml" (lib.optionalAttrs (cfg.pollIntervalSeconds != null) {
         polling.interval_seconds = cfg.pollIntervalSeconds;
-      } // lib.optionalAttrs cfg.autoUpdate.enable {
-        update = {
-          enabled = true;
-          auto_reexec = cfg.autoUpdate.autoReexec;
-          healthcheck_timeout_secs = cfg.autoUpdate.healthcheckTimeoutSeconds;
-          keep_backups = cfg.autoUpdate.keepBackups;
-        } // lib.optionalAttrs (cfg.autoUpdate.targetPath != null) {
-          target_path = cfg.autoUpdate.targetPath;
-        } // lib.optionalAttrs (cfg.autoUpdate.publicKeyEd25519 != null) {
-          public_key_ed25519 = cfg.autoUpdate.publicKeyEd25519;
-        };
       } // lib.optionalAttrs cfg.retention.enable {
         retention = {
           enabled = true;

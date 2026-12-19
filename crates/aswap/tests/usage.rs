@@ -1256,31 +1256,6 @@ fn concurrent_reads_of_one_account_fetch_once() {
 }
 
 #[test]
-fn a_run_asks_about_a_refresh_without_the_store_lock_when_none_is_due() {
-    let (_t, store, a) = store_with_one();
-    let far = (aswap::now() + 86_400) * 1000;
-    aswap::store::json_write(
-        &store.profile(a.provider, &a.label).unwrap().join(a.provider.auth_file()),
-        &serde_json::json!({"claudeAiOauth":{"accessToken":"synthetic","refreshToken":"synthetic-r","expiresAt":far}}),
-    )
-    .unwrap();
-    let held = store.lock().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let root = store.root.clone();
-    let account = a.clone();
-    std::thread::spawn(move || {
-        let other = Store::open(root).unwrap();
-        tx.send(aswap::refresh::for_run(&other, &account).is_ok_and(|r| !r))
-            .unwrap();
-    });
-    assert!(
-        rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(),
-        "for_run waited on the store lock or refreshed"
-    );
-    drop(held);
-}
-
-#[test]
 fn a_fetch_never_recreates_an_account_removed_meanwhile() {
     let (_t, store, a) = store_with_one();
     let profile = store.profile(a.provider, &a.label).unwrap();

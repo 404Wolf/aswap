@@ -1949,7 +1949,6 @@ impl Port for StorePort<'_> {
         idempotency_key: &str,
         credit_id: &str,
     ) -> Result<Value> {
-        let _ = crate::refresh::refresh(self.store, account, crate::now(), false);
         let home = {
             let _lock = self.store.lock()?;
             let profile = self.store.profile(account.provider, &account.label)?;

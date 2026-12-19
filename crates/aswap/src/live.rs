@@ -392,7 +392,7 @@ mod hand_out_tests {
             label: "one".into(),
         };
         // A launch copy, as View::prepare writes it.
-        let old = json!({"claudeAiOauth":{"accessToken":"synthetic-old","refreshToken":crate::refresh::OWNER_MANAGED}});
+        let old = json!({"claudeAiOauth":{"accessToken":"synthetic-old","refreshToken":crate::creds::OWNER_MANAGED}});
         let view = |name: &str, lock: bool| {
             let path = store.root.join("runtimes/claude/one").join(name);
             store::json_write(&path.join(".credentials.json"), &old).unwrap();

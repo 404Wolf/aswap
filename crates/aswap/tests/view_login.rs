@@ -276,7 +276,7 @@ fn other_login_child() {
 fn a_login_held_by_a_busy_account_is_kept_until_it_is_saved() {
     let stderr = child("busy_login_child");
     assert!(
-        stderr.contains("isn't saved to claude:one yet (a token refresh"),
+        stderr.contains("isn't saved to claude:one yet (a credential write"),
         "{stderr}"
     );
 }
@@ -721,32 +721,6 @@ fn follower_child() {
 }
 
 #[test]
-fn a_login_is_held_while_a_rotation_is_pending() {
-    let stderr = child("pending_child");
-    assert!(stderr.contains("rotation pending"), "{stderr}");
-}
-#[test]
-fn pending_child() {
-    if !is_child("pending_child") {
-        return;
-    }
-    let store = Store::from_env().unwrap();
-    let one = claude_one(&store);
-    let before = claude_auth(&store, "one");
-    let profile = store.profile(Provider::Claude, "one").unwrap();
-    let mut view = View::prepare(&store, &one).unwrap();
-    view.set_login_settle(SETTLE);
-    store::json_write(&profile.join(".credentials.json.pending"), &json!({})).unwrap();
-    log_in(&view, &claude_login("new"), "synthetic-account-1");
-    synced(&mut view, &store, &one);
-    assert_eq!(claude_auth(&store, "one"), before);
-    assert_eq!(
-        view_auth(&view)["claudeAiOauth"],
-        claude_login("new")["claudeAiOauth"]
-    );
-}
-
-#[test]
 fn refused_logins_never_prune_a_held_one() {
     child("budget_child");
 }
@@ -804,18 +778,29 @@ fn held_last_child() {
     if !is_child("held_last_child") {
         return;
     }
+    use fs2::FileExt;
     let store = Store::from_env().unwrap();
     let one = claude_one(&store);
-    let before = claude_auth(&store, "one");
-    let profile = store.profile(Provider::Claude, "one").unwrap();
-    store::json_write(&profile.join(".credentials.json.pending"), &json!({})).unwrap();
     let mut view = View::prepare(&store, &one).unwrap();
     view.set_login_settle(SETTLE);
+    // A first login creates the account's refresh lock file; a credential
+    // write then holds it while a second login lands and the run ends.
+    log_in(&view, &claude_login("first"), "synthetic-account-1");
+    synced(&mut view, &store, &one);
+    let before = claude_auth(&store, "one");
+    let saved = backups(&store, "claude").len();
+    let lock = std::fs::read_dir(&store.root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".refresh.lock"))
+        .expect("the account's refresh lock");
+    let held = std::fs::File::open(&lock).unwrap();
+    held.lock_exclusive().unwrap();
     log_in(&view, &claude_login("new"), "synthetic-account-1");
     synced(&mut view, &store, &one);
     view.sync_last(&store, &one).unwrap();
     assert_eq!(claude_auth(&store, "one"), before);
-    assert_eq!(backups(&store, "claude").len(), 1);
+    assert_eq!(backups(&store, "claude").len(), saved + 1);
 }
 
 #[test]

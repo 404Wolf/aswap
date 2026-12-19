@@ -381,7 +381,7 @@ fn ctrl_c_during_the_login_leaves_it_to_the_login() {
 }
 
 #[test]
-fn reauth_keeps_settings_and_retry_after_and_clears_the_refresh_backoff() {
+fn reauth_keeps_settings_and_retry_after() {
     let t = Sandbox::new();
     t.claude_one();
     let config = t.profile("claude").join(".claude.json");
@@ -418,37 +418,6 @@ fn reauth_keeps_settings_and_retry_after_and_clears_the_refresh_backoff() {
         cache["next_poll_at"].as_u64().unwrap() >= retry,
         "no read before the Retry-After ends: {cache}"
     );
-    // A token-refresh backoff of the account goes.
-    let root = t.root().join("data/aswap");
-    let lock = fs::read_dir(&root)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .find(|n| n.starts_with("claude-") && n.ends_with(".refresh.lock"))
-        .expect("the account's refresh lock");
-    let backoff = root.join(lock.replace(".refresh.lock", ".refresh-backoff.json"));
-    fs::write(&backoff, br#"{"next":4000000000,"failures":3}"#).unwrap();
-    t.ok("same", &["reauth", "claude", "one"]);
-    assert!(!backoff.exists());
-}
-
-#[test]
-fn reauth_refuses_while_an_alias_has_a_pending_rotation() {
-    let t = Sandbox::new();
-    t.claude_one();
-    // The same account under a second label, mid-rotation.
-    t.ok("same", &["add", "claude", "dup"]);
-    let dup = t.root().join("data/aswap/profiles/claude/dup");
-    fs::write(dup.join(".credentials.json.pending"), b"{}").unwrap();
-    let auth = t.profile("claude").join(".credentials.json");
-    let before = fs::read(&auth).unwrap();
-    let out = t.invoke("same", &["reauth", "claude", "one"]);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("an alias has an unresolved pending login"),
-        "{stderr}"
-    );
-    assert_eq!(fs::read(&auth).unwrap(), before);
 }
 
 #[test]

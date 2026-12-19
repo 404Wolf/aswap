@@ -708,8 +708,8 @@ fn replace_view_auth(path: &Path, bytes: &[u8]) -> Result<()> {
 /// each view is replaced by rename under that view's own lock. A view that
 /// switched to another account, or a run from an older release without a
 /// view lock, is left to its run's own sync. Returns the views updated.
-pub(crate) fn hand_out(store: &Store, account: &Account, auth: &Value) -> usize {
-    let fresh = crate::refresh::launch_auth(account.provider, auth);
+pub fn hand_out(store: &Store, account: &Account, auth: &Value) -> usize {
+    let fresh = crate::creds::launch_auth(account.provider, auth);
     let runtimes = store.root.join("runtimes");
     crate::live::views(store, account)
         .into_iter()
@@ -1219,7 +1219,7 @@ impl View {
         let observed = stamp(&profile.join(account.provider.auth_file()));
         let auth = store::read_private(&profile.join(account.provider.auth_file()))?;
         provider::validate_auth(account.provider, &auth)?;
-        let mut auth = crate::refresh::launch_auth(
+        let mut auth = crate::creds::launch_auth(
             account.provider,
             &serde_json::from_slice(&auth).safe("invalid profile auth")?,
         );
@@ -1540,7 +1540,7 @@ impl View {
                         agy_busy = true;
                     }
                 }
-                let mut auth = crate::refresh::launch_auth(account.provider, &canonical);
+                let mut auth = crate::creds::launch_auth(account.provider, &canonical);
                 if self.provider == Provider::Claude {
                     let (record, changed) = self.merge_mcp(store, seen.as_ref())?;
                     auth = with_mcp(auth, &record);
