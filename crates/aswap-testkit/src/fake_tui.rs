@@ -8,10 +8,22 @@
 //! - `FAKE_TUI_HOME`: base directory for effect paths when the scenario
 //!   sets no `home_env` (falls back to `HOME`).
 //!
-//! The fake runs on one thread: `poll(2)` over stdin and a signal pipe,
-//! with the earliest timer as timeout. EOF or EIO on stdin (the PTY master
-//! closed) exits 0; SIGTERM, SIGHUP and SIGINT exit 128+signal. Raw mode is
-//! restored on every exit the fake controls.
+//! The fake runs on one thread: `poll(2)` over stdin (fd 0, read directly,
+//! unbuffered) and one signal pipe per terminating signal, with the earliest
+//! timer as timeout. EOF or EIO on stdin (the PTY master closed) exits 0;
+//! SIGTERM, SIGHUP and SIGINT exit 128+signal. Raw mode is restored on every
+//! exit the fake controls.
+//!
+//! Type-ahead: input not consumed by a matching transition stays pending and
+//! is delivered to the next state, whatever the transition (input or timer)
+//! and however the driver's writes were split into reads. Matching runs
+//! again right after every state entry, until nothing matches, an effect
+//! exits, or the state wedges (a wedged fake never processes pending input).
+//!
+//! Output is written with blocking writes. If whoever holds the PTY master
+//! stops reading, the fake blocks in `write(2)`; signal handlers restart the
+//! write (SA_RESTART), so SIGTERM is only acted on once the write completes.
+//! That is a full terminal, not a wedge: drain the master in tests.
 
 use crate::scenario::{Effect, Scenario, State};
 use std::fs::{File, OpenOptions};
@@ -176,7 +188,7 @@ impl Fake {
             }
             if stdin_ready {
                 let mut buffer = [0u8; 4096];
-                let read = match io::stdin().lock().read(&mut buffer) {
+                let read = match read_stdin(&mut buffer) {
                     Ok(0) => return Ok(Stop::Exit(0)),
                     Ok(read) => read,
                     Err(error) if error.raw_os_error() == Some(libc::EIO) => {
@@ -201,6 +213,9 @@ impl Fake {
                 {
                     return Ok(stop);
                 }
+                if let Some(stop) = self.process_input()? {
+                    return Ok(stop);
+                }
             }
             if let Some(at) = self.next_tick.filter(|at| *at <= now) {
                 let stream = self.scenario.stream.as_ref().expect("validated stream");
@@ -216,8 +231,8 @@ impl Fake {
     }
 
     fn enter(&mut self, name: &str) -> io::Result<Option<Stop>> {
+        // Pending input is kept: it is type-ahead for the new state.
         self.state = name.to_owned();
-        self.input.clear();
         let state = self.current().clone();
         if let Some(screen) = &state.screen {
             let mut text = String::from(CLEAR);
@@ -248,11 +263,28 @@ impl Fake {
         if self.input.len() > INPUT_WINDOW {
             self.input.drain(..self.input.len() - INPUT_WINDOW);
         }
+        self.process_input()
+    }
+
+    /// Run input transitions over the pending input until none matches.
+    /// Bytes after a match stay pending, also across a `goto`.
+    fn process_input(&mut self) -> io::Result<Option<Stop>> {
         loop {
-            let matched = self.current().on.iter().find_map(|transition| {
-                find(&self.input, transition.input.as_bytes())
-                    .map(|at| (at + transition.input.len(), transition.clone()))
-            });
+            if self.current().wedge {
+                return Ok(None);
+            }
+            // The match that ends first wins (ties: the earlier transition),
+            // so typed commands are handled in the order they were typed.
+            let matched = self
+                .current()
+                .on
+                .iter()
+                .filter_map(|transition| {
+                    find(&self.input, transition.input.as_bytes())
+                        .map(|at| (at + transition.input.len(), transition))
+                })
+                .min_by_key(|(end, _)| *end)
+                .map(|(end, transition)| (end, transition.clone()));
             let Some((end, transition)) = matched else {
                 return Ok(None);
             };
@@ -260,10 +292,10 @@ impl Fake {
             if let Some(stop) = self.apply_all(&transition.effects)? {
                 return Ok(Some(stop));
             }
-            if let Some(target) = &transition.goto {
-                // Entering clears the input: bytes after the match belong to
-                // the old state.
-                return self.enter(target);
+            if let Some(target) = &transition.goto
+                && let Some(stop) = self.enter(target)?
+            {
+                return Ok(Some(stop));
             }
         }
     }
@@ -320,6 +352,16 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// Read fd 0 directly: no user-space buffer that `poll(2)` cannot see.
+fn read_stdin(buffer: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buffer` is valid for writes of its length.
+    let read = unsafe { libc::read(0, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(read as usize)
 }
 
 fn write_out(bytes: &[u8]) -> io::Result<()> {

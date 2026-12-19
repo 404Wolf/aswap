@@ -43,3 +43,24 @@ impl SocketLike for std::fs::FileType {
         std::os::unix::fs::FileTypeExt::is_socket(self)
     }
 }
+
+#[test]
+fn shared_postgres_outlives_the_thread_that_started_it() {
+    static SHARED: std::sync::OnceLock<Option<TempPg>> = std::sync::OnceLock::new();
+    // Started on a short-lived thread, as the first test to touch a shared
+    // TempPg would do. PDEATHSIG is tied to TempPg's own keeper thread, so
+    // the server survives this thread's exit.
+    std::thread::spawn(|| {
+        SHARED.get_or_init(|| TempPg::start_or_skip("shared_postgres_outlives_the_thread"));
+    })
+    .join()
+    .unwrap();
+    let Some(pg) = SHARED.get().unwrap() else {
+        return;
+    };
+    // A fresh thread ending must not matter either.
+    std::thread::spawn(|| {}).join().unwrap();
+    assert_eq!(pg.psql("select 40 + 2").unwrap(), "42");
+    // SAFETY: probing with signal 0 only checks existence.
+    assert_eq!(unsafe { libc::kill(pg.pid() as libc::pid_t, 0) }, 0);
+}

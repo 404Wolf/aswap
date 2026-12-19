@@ -1,10 +1,13 @@
 //! Drive the fake-tui binary in a real PTY.
 
-use aswap_testkit::fake_tui::{ARGV_LOG_ENV, HOME_ENV, INPUT_LOG_ENV, SCENARIO_ENV};
-use aswap_testkit::{TempHome, scenario_path, stream};
+use aswap_testkit::fake_tui::{ARGV_LOG_ENV, CLEAR, HOME_ENV, INPUT_LOG_ENV, SCENARIO_ENV};
+use aswap_testkit::{TempHome, process, scenario_path, stream};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -27,32 +30,13 @@ struct Pty {
     output: Arc<Output>,
     /// Matches are searched after this offset, so waits are ordered.
     cursor: usize,
+    reaped: bool,
 }
 
 impl Pty {
     fn spawn(mut command: Command) -> Self {
-        let (mut master_fd, mut slave_fd) = (-1, -1);
-        let size = libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: openpty writes two fresh descriptors; the name and termios
-        // arguments are optional.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
-            )
-        };
-        assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
-        // SAFETY: both descriptors were just opened and are owned here.
-        let (master, slave) =
-            unsafe { (File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)) };
+        let (master, slave) = open_pty();
+        assert!(canonical(&master), "a fresh PTY starts canonical");
         command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -95,6 +79,7 @@ impl Pty {
             child,
             output,
             cursor: 0,
+            reaped: false,
         }
     }
 
@@ -129,34 +114,102 @@ impl Pty {
         self.child.id() as libc::pid_t
     }
 
+    fn running(&self) -> bool {
+        !process::exited_unreaped(self.child.id()).unwrap()
+    }
+
+    /// Wait for the exit without reaping, kill the (still reserved) group,
+    /// then reap.
     fn wait(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "fake-tui did not exit");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_exit(&mut self.child, &mut self.reaped)
     }
 
     fn canonical(&self) -> bool {
-        // SAFETY: on Linux the master reports the pair's line discipline.
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut termios) },
-            0
-        );
-        termios.c_lflag & libc::ICANON != 0
+        canonical(&self.master)
     }
+
+    /// Wait until the fake has put the terminal in raw mode.
+    fn wait_raw(&self) {
+        let deadline = Instant::now() + DEADLINE;
+        while self.canonical() {
+            assert!(Instant::now() < deadline, "fake-tui never entered raw mode");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Whether the PTY's line discipline is canonical (on Linux the master
+/// reports the pair's settings).
+fn canonical(master: &File) -> bool {
+    // SAFETY: tcgetattr fills an initialized termios.
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), &mut termios) },
+        0
+    );
+    termios.c_lflag & libc::ICANON != 0
 }
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // SAFETY: the child leads its own session and process group.
-        unsafe { libc::kill(-self.pid(), libc::SIGKILL) };
-        let _ = self.child.wait();
+        if !self.reaped {
+            // The child leads its own group and is not reaped yet.
+            let _ = process::kill_group_and_reap(&mut self.child);
+        }
     }
+}
+
+fn wait_exit(child: &mut Child, reaped: &mut bool) -> ExitStatus {
+    let deadline = Instant::now() + DEADLINE;
+    while !process::exited_unreaped(child.id()).unwrap() {
+        assert!(Instant::now() < deadline, "fake-tui did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    *reaped = true;
+    process::kill_group_and_reap(child).unwrap()
+}
+
+/// A PTY pair with an 80x24 window: (master, slave). Both descriptors are
+/// close-on-exec from the start (std opens with O_CLOEXEC; `openpty(3)`
+/// does not), so children spawned concurrently by other tests never
+/// inherit them and a closed master really hangs up.
+fn open_pty() -> (File, File) {
+    let master = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open("/dev/ptmx")
+        .expect("open /dev/ptmx");
+    let fd = master.as_raw_fd();
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: plain calls on a valid master descriptor; ptsname_r writes a
+    // NUL-terminated name into `name`.
+    unsafe {
+        assert_eq!(libc::grantpt(fd), 0, "grantpt");
+        assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+        assert_eq!(
+            libc::ptsname_r(fd, name.as_mut_ptr(), name.len()),
+            0,
+            "ptsname_r"
+        );
+    }
+    // SAFETY: ptsname_r succeeded, so `name` is a C string.
+    let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(OsStr::from_bytes(path.to_bytes()))
+        .expect("open PTY slave");
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ reads a valid winsize.
+    assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
+    (master, slave)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -192,7 +245,6 @@ fn screens_transitions_input_log_and_raw_mode() {
     let home = TempHome::new().unwrap();
     let (command, logs) = fake(&home, "basic", &["--resume", "session-0001"]);
     let mut pty = Pty::spawn(command);
-    assert!(pty.canonical(), "a fresh PTY starts canonical");
     pty.expect("starting...");
     pty.expect("(idle prompt)"); // timer transition
     assert!(!pty.canonical(), "the fake runs in raw mode");
@@ -242,6 +294,11 @@ fn slow_start_prints_nothing_before_the_delay() {
     let mut pty = Pty::spawn(command);
     pty.expect("ready after a slow start");
     assert!(started.elapsed() >= Duration::from_millis(300));
+    // Nothing at all was written before the first screen.
+    assert!(
+        pty.output()
+            .starts_with(format!("{CLEAR}ready after a slow start").as_bytes())
+    );
     pty.send("/quit\r");
     assert_eq!(pty.wait().code(), Some(0));
 }
@@ -317,11 +374,11 @@ fn wedge_ignores_input_and_sigterm_until_killed() {
     // the process is still running once kill() returns.
     // SAFETY: signals the child we spawned.
     unsafe { libc::kill(pty.pid(), libc::SIGTERM) };
-    assert!(pty.child.try_wait().unwrap().is_none());
+    assert!(pty.running());
     // Give a broken wedge time to read; a correct one never does.
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(read(&logs.input), "", "a wedged fake reads no input");
-    assert!(pty.child.try_wait().unwrap().is_none());
+    assert!(pty.running());
     // SAFETY: the child leads its own process group.
     unsafe { libc::kill(-pty.pid(), libc::SIGKILL) };
     assert_eq!(pty.wait().signal(), Some(libc::SIGKILL));
@@ -361,4 +418,133 @@ fn bad_setup_fails_with_status_2() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("start state `missing`"));
+}
+
+#[test]
+fn type_ahead_in_one_write_reaches_the_next_state() {
+    let home = TempHome::new().unwrap();
+    let (command, logs) = fake(&home, "basic", &[]);
+    let mut pty = Pty::spawn(command);
+    pty.expect("(idle prompt)");
+    // One write: the ESC must reach the stats state, not be dropped.
+    pty.send("/stats\r\u{1b}");
+    pty.expect("window A   42% used");
+    pty.expect("(idle prompt)");
+    pty.send("/quit\r");
+    assert_eq!(pty.wait().code(), Some(0));
+    assert_eq!(read(&logs.input), "/stats\r\u{1b}/quit\r");
+}
+
+#[test]
+fn type_ahead_carries_across_a_timer_transition() {
+    let home = TempHome::new().unwrap();
+    let (command, _) = fake(&home, "basic", &[]);
+    let mut pty = Pty::spawn(command);
+    // Typed as soon as the fake is in raw mode (earlier, the canonical line
+    // discipline would turn \r into \n, as for any TUI): during the boot
+    // screen (no input transitions) or at the idle prompt, it ends on the
+    // stats screen either way.
+    pty.wait_raw();
+    pty.send("/stats\r");
+    pty.expect("window A   42% used");
+    pty.send("\u{1b}/quit\r");
+    assert_eq!(pty.wait().code(), Some(0));
+}
+
+#[test]
+fn eof_on_stdin_exits_zero() {
+    let home = TempHome::new().unwrap();
+    let (mut command, _) = fake(&home, "basic", &[]);
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("starting..."));
+}
+
+#[test]
+fn eio_when_the_master_closes_exits_zero() {
+    let home = TempHome::new().unwrap();
+    let (mut command, _) = fake(&home, "basic", &[]);
+    let (mut master, slave) = open_pty();
+    // No controlling terminal (no setsid), so closing the master sends no
+    // SIGHUP: the fake sees EIO on its next read.
+    command
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut seen = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while find(&seen, b"(idle prompt)").is_none() {
+        let read = master.read(&mut buffer).unwrap();
+        assert!(read > 0, "fake-tui closed before the idle prompt");
+        seen.extend_from_slice(&buffer[..read]);
+    }
+    drop(master);
+    let mut reaped = false;
+    assert_eq!(wait_exit(&mut child, &mut reaped).code(), Some(0));
+}
+
+#[test]
+fn alt_screen_home_env_and_timer_effects() {
+    let home = TempHome::new().unwrap();
+    let dir = home.dir("kind-dir").unwrap();
+    let scenario = home.root().join("misc.toml");
+    std::fs::write(
+        &scenario,
+        r#"
+        name = "misc"
+        start = "a"
+        alt_screen = true
+        home_env = "SYNTHETIC_KIND_DIR"
+        [states.a]
+        screen = "A"
+        on = [{ input = "q", effects = [{ kind = "exit", code = 0 }] }]
+        after = { ms = 10, effects = [
+            { kind = "write", path = "state/t.txt", contents = "timer {gen}" },
+            { kind = "output", text = "[timer]" },
+        ] }
+        "#,
+    )
+    .unwrap();
+    let mut command = home.command(FAKE_TUI);
+    command
+        .env(SCENARIO_ENV, &scenario)
+        .env("SYNTHETIC_KIND_DIR", &dir);
+    let mut pty = Pty::spawn(command);
+    pty.expect("[timer]");
+    // Written under home_env's directory, atomically (no temp file left).
+    assert_eq!(read(&dir.join("state/t.txt")), "timer 1");
+    let names: Vec<_> = std::fs::read_dir(dir.join("state"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["t.txt"]);
+    pty.send("q");
+    assert_eq!(pty.wait().code(), Some(0));
+    let output = pty.output();
+    assert!(output.starts_with(b"\x1b[?1049h"));
+    assert!(output.ends_with(b"\x1b[?1049l"));
+
+    // home_env names a variable that is not set: setup failure.
+    let output = home
+        .command(FAKE_TUI)
+        .env(SCENARIO_ENV, &scenario)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC_KIND_DIR is not set"));
+}
+
+#[test]
+fn commands_typed_together_run_in_typed_order() {
+    let home = TempHome::new().unwrap();
+    let (command, _) = fake(&home, "basic", &[]);
+    let mut pty = Pty::spawn(command);
+    pty.expect("(idle prompt)");
+    // `/fail` is listed after `/quit` in the scenario but typed first.
+    pty.send("/fail\r/quit\r");
+    assert_eq!(pty.wait().code(), Some(7));
 }

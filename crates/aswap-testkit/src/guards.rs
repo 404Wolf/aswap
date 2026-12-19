@@ -1,7 +1,11 @@
 //! Workspace structure guards (spec §3).
 //!
-//! 1. Provider names appear only in `crates/aswap-kinds` and in test data
-//!    (non-Rust files such as scenarios, fixtures and goldens).
+//! 1. Provider names appear only in `crates/aswap-kinds` and in test data.
+//!    Every text file under `crates/` is scanned (Rust, manifests, data
+//!    pulled in with `include_str!`, SQL, docs). Test data is a non-Rust
+//!    file under an explicit test-data directory ([`TEST_DATA_DIRS`], or a
+//!    directory named `golden*`), plus the guard's own name list
+//!    ([`NAME_LIST`]). Rust test code is not test data and is checked.
 //! 2. No Rust source file is over [`MAX_LINES`] lines.
 //!
 //! The guards always fail for every crate except the legacy client
@@ -32,6 +36,12 @@ pub const MAX_LINES: usize = 1000;
 
 /// The one crate allowed to name a provider.
 pub const KINDS_CRATE: &str = "aswap-kinds";
+
+/// Directories whose non-Rust files are test data, at any depth.
+pub const TEST_DATA_DIRS: &[&str] = &["tests", "scenarios", "fixtures", "testdata", "snapshots"];
+
+/// The guard's provider-name list, relative to the workspace root.
+pub const NAME_LIST: &str = "crates/aswap-testkit/guards/provider-names.txt";
 
 /// Provider names, from guard data (so this source names none).
 pub fn provider_names() -> Vec<&'static str> {
@@ -79,12 +89,9 @@ pub fn scan(root: &Path) -> io::Result<Vec<Violation>> {
     for path in files {
         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
         let is_rust = path.extension().is_some_and(|e| e == "rs");
-        let is_manifest = path.file_name().is_some_and(|n| n == "Cargo.toml");
-        if !is_rust && !is_manifest {
-            continue; // test data, docs, scenarios, goldens
-        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
+            // Not UTF-8: a binary file, not source.
             Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
             Err(error) => return Err(error),
         };
@@ -97,7 +104,7 @@ pub fn scan(root: &Path) -> io::Result<Vec<Violation>> {
                 count: 1,
             });
         }
-        if in_kinds_crate(&relative) {
+        if in_kinds_crate(&relative) || (!is_rust && is_test_data(&relative)) {
             continue;
         }
         let hits: Vec<usize> = text
@@ -117,6 +124,20 @@ pub fn scan(root: &Path) -> io::Result<Vec<Violation>> {
     }
     violations.sort();
     Ok(violations)
+}
+
+/// A non-Rust file at this path counts as test data.
+pub fn is_test_data(relative: &Path) -> bool {
+    if relative == Path::new(NAME_LIST) {
+        return true;
+    }
+    let Some(dirs) = relative.parent() else {
+        return false;
+    };
+    dirs.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        TEST_DATA_DIRS.contains(&name.as_ref()) || name.starts_with("golden")
+    })
 }
 
 fn in_kinds_crate(relative: &Path) -> bool {
@@ -150,35 +171,43 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// True when `line` contains a provider name as a word: alphanumeric runs,
-/// also split at lower-to-upper case changes, compared case-insensitively
-/// (`FooBar`, `foo_bar`, `foo-bar.com` and `FOOBAR` all match `foobar` or
-/// its parts).
+/// True when `line` contains a provider name as a word. Lines are split
+/// into alphanumeric runs, and each run into parts at lower-to-upper
+/// changes (`fooBar`), acronym ends (`HTTPName` = `HTTP` + `Name`) and
+/// letter/digit changes (`name2api`). Any contiguous sequence of parts is
+/// compared case-insensitively, so `FooBar`, `foo_bar`, `FOOBAR`,
+/// `FooBarUsage`, `foobar3` and `foo-bar.com` all match `foobar` (or `foo`).
 pub fn names_provider(line: &str, names: &[&str]) -> bool {
     line.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
         .any(|word| {
-            let lower = word.to_ascii_lowercase();
-            names.contains(&lower.as_str())
-                || camel_parts(word).any(|part| names.contains(&part.to_ascii_lowercase().as_str()))
+            let parts = word_parts(word);
+            (0..parts.len()).any(|start| {
+                let mut joined = String::new();
+                parts[start..].iter().any(|part| {
+                    joined.push_str(&part.to_ascii_lowercase());
+                    names.contains(&joined.as_str())
+                })
+            })
         })
 }
 
-fn camel_parts(word: &str) -> impl Iterator<Item = &str> {
-    let bytes = word.as_bytes();
+/// Split an ASCII alphanumeric word at case, acronym and digit boundaries.
+fn word_parts(word: &str) -> Vec<&str> {
+    let b = word.as_bytes();
     let mut starts = vec![0];
-    for i in 1..bytes.len() {
-        if bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase() {
+    for i in 1..b.len() {
+        let (prev, cur) = (b[i - 1], b[i]);
+        let next_lower = b.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower)
+            || (prev.is_ascii_digit() != cur.is_ascii_digit());
+        if boundary {
             starts.push(i);
         }
     }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .copied()
-        .chain([bytes.len()])
-        .collect();
-    starts.into_iter().zip(ends).map(move |(s, e)| &word[s..e])
+    let ends = starts.iter().skip(1).copied().chain([b.len()]);
+    starts.iter().zip(ends).map(|(&s, e)| &word[s..e]).collect()
 }
 
 /// True for a path inside the legacy crate (`crates/aswap/...`).
@@ -265,6 +294,34 @@ mod tests {
         assert!(names_provider("const ZED: u8 = 1;", &names));
         assert!(!names_provider("let acmes = zebra;", &names));
         assert!(!names_provider("hazed", &names));
+        // Digits and acronyms.
+        assert!(names_provider("Acme3", &names));
+        assert!(names_provider("acme2api", &names));
+        assert!(names_provider("HTTPAcme", &names));
+        assert!(names_provider("parseHTTPAcmeV2", &names));
+        assert!(names_provider("ACME_TOKEN", &names));
+        assert!(!names_provider("Acmes2", &names));
+    }
+
+    #[test]
+    fn joined_parts_match_compound_names() {
+        let names = ["openthing"];
+        assert!(names_provider("OpenThingUsage", &names));
+        assert!(names_provider("OPENTHING", &names));
+        assert!(names_provider("myOpenThing2", &names));
+        assert!(!names_provider("OpenOtherThing", &names));
+    }
+
+    #[test]
+    fn test_data_paths() {
+        assert!(is_test_data(Path::new("crates/x/tests/data/a.txt")));
+        assert!(is_test_data(Path::new("crates/x/scenarios/a.toml")));
+        assert!(is_test_data(Path::new("crates/x/tests/goldens/a.screen")));
+        assert!(is_test_data(Path::new("crates/x/golden-screens/a.screen")));
+        assert!(is_test_data(Path::new(NAME_LIST)));
+        assert!(!is_test_data(Path::new("crates/x/src/data.toml")));
+        assert!(!is_test_data(Path::new("crates/x/README.md")));
+        assert!(!is_test_data(Path::new("crates/x/guards/other.txt")));
     }
 
     #[test]
