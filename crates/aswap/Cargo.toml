@@ -1,0 +1,24 @@
+[package]
+name = "aswap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Private account profiles for Claude Code and Codex CLI"
+
+[dependencies]
+vt100.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fs2.workspace = true
+libc.workspace = true
+signal-hook.workspace = true
+tempfile.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+ring.workspace = true
+base64.workspace = true
+rustix.workspace = true
+zstd.workspace = true
+rusqlite.workspace = true
+toml.workspace = true

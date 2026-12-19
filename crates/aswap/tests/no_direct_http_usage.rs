@@ -1,14 +1,43 @@
 //! Automated guard enforcing the permanent repository rule banning direct
-//! provider HTTP usage API calls in `src/`.
+//! provider HTTP usage API calls in `crates/aswap/src/` (paths below are
+//! relative to this crate) and in every other workspace crate's `src/`.
 //!
 //! `aswap` must always query provider usage through the official provider CLIs
 //! (`claude`, `codex app-server`, `agy`). The only permitted HTTP client in
-//! `src/` is OAuth token refresh in `src/refresh.rs`.
+//! the workspace is OAuth token refresh in `crates/aswap/src/refresh.rs`.
 
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+// Build forbidden URL fragments cleanly so this guard covers every known
+// direct provider usage/account HTTP endpoint.
+const FORBIDDEN_FRAGMENTS: [&str; 11] = [
+    concat!("api.anthropic", ".com/api/oauth/usage"),
+    concat!("api.anthropic", ".com/api/oauth/profile"),
+    concat!("api.anthropic", ".com"),
+    concat!("/api/oauth/", "usage"),
+    concat!("chatgpt", ".com/backend-api"),
+    concat!("backend-api/", "wham/usage"),
+    concat!("wham/", "usage"),
+    concat!("claude", ".ai/api/organizations"),
+    concat!("claude", ".ai/api/"),
+    concat!("cloudcode-pa.google", "apis.com"),
+    concat!("google", "apis.com/v1internal"),
+];
+
+const FORBIDDEN_CLIENTS: [&str; 9] = [
+    "reqwest::",
+    "use reqwest",
+    "ureq::",
+    "use ureq",
+    "hyper::",
+    "use hyper",
+    "Command::new(\"curl\")",
+    "Command::new(\"wget\")",
+    "TcpStream::connect",
+];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(dir)
@@ -39,21 +68,7 @@ fn no_forbidden_provider_http_usage_api_urls_in_src() {
     collect_rs_files(&root.join("src"), &mut files);
     assert!(!files.is_empty(), "expected Rust source files under src/");
 
-    // Build forbidden URL fragments cleanly so this guard covers every known
-    // direct provider usage/account HTTP endpoint.
-    let forbidden_fragments = [
-        concat!("api.anthropic", ".com/api/oauth/usage"),
-        concat!("api.anthropic", ".com/api/oauth/profile"),
-        concat!("api.anthropic", ".com"),
-        concat!("/api/oauth/", "usage"),
-        concat!("chatgpt", ".com/backend-api"),
-        concat!("backend-api/", "wham/usage"),
-        concat!("wham/", "usage"),
-        concat!("claude", ".ai/api/organizations"),
-        concat!("claude", ".ai/api/"),
-        concat!("cloudcode-pa.google", "apis.com"),
-        concat!("google", "apis.com/v1internal"),
-    ];
+    let forbidden_fragments = FORBIDDEN_FRAGMENTS;
 
     let mut violations = Vec::new();
     for path in &files {
@@ -85,17 +100,7 @@ fn no_direct_http_clients_outside_oauth_refresh() {
     let mut files = Vec::new();
     collect_rs_files(&root.join("src"), &mut files);
 
-    let forbidden_clients = [
-        "reqwest::",
-        "use reqwest",
-        "ureq::",
-        "use ureq",
-        "hyper::",
-        "use hyper",
-        "Command::new(\"curl\")",
-        "Command::new(\"wget\")",
-        "TcpStream::connect",
-    ];
+    let forbidden_clients = FORBIDDEN_CLIENTS;
 
     let mut violations = Vec::new();
     for path in &files {
@@ -169,6 +174,56 @@ fn refresh_rs_only_contacts_documented_oauth_token_endpoints() {
     assert!(
         violations.is_empty(),
         "src/refresh.rs may only reference documented OAuth token refresh endpoints:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// The other workspace crates (aswapd and its libraries) get no HTTP client
+/// at all and no provider usage endpoint: OAuth refresh stays in aswap.
+#[test]
+fn other_workspace_crates_have_no_http_clients_or_usage_endpoints() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for entry in fs::read_dir(crates).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.file_name().is_some_and(|n| n != "aswap") && dir.join("src").is_dir() {
+            collect_rs_files(&dir.join("src"), &mut files);
+        }
+    }
+    assert!(
+        files.len() >= 7,
+        "expected the other workspace crates under {}",
+        crates.display()
+    );
+
+    let mut violations = Vec::new();
+    for path in &files {
+        let rel = rel_path(crates, path);
+        let content = fs::read_to_string(path).unwrap();
+        for (line_no, line) in content.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            for fragment in FORBIDDEN_FRAGMENTS {
+                if lower.contains(fragment) {
+                    violations.push(format!(
+                        "crates/{rel}:{}: forbidden endpoint `{fragment}`",
+                        line_no + 1
+                    ));
+                }
+            }
+            for marker in FORBIDDEN_CLIENTS {
+                if line.contains(marker) {
+                    violations.push(format!(
+                        "crates/{rel}:{}: HTTP client `{marker}` is forbidden",
+                        line_no + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Direct HTTP is permanently banned outside crates/aswap/src/refresh.rs:\n{}",
         violations.join("\n")
     );
 }

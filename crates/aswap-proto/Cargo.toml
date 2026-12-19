@@ -1,0 +1,9 @@
+[package]
+name = "aswap-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "aswap local control plane: control-socket protocol, frame codec and handoff state"
+publish = false
+
+[dependencies]
