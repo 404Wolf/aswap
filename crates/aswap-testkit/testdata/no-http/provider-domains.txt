@@ -1,0 +1,11 @@
+# Provider domains no shipped source may address (`https?://` to any of
+# them, or a subdomain), and no shipped source may name as a bare host.
+# Read by crates/aswap-testkit/tests/no_http.rs. Test data: the structure
+# guard allows provider names here and nowhere else outside aswap-kinds.
+anthropic.com
+claude.ai
+claude.com
+openai.com
+chatgpt.com
+google.com
+googleapis.com
