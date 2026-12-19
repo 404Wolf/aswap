@@ -57,20 +57,15 @@ fn no_io_or_clocks() {
 
 #[test]
 fn no_provider_names() {
-    const PROVIDERS: &[&str] = &[
-        "claude",
-        "codex",
-        "agy",
-        "anthropic",
-        "openai",
-        "chatgpt",
-        "google",
-        "gemini",
-        "antigravity",
-    ];
+    let providers: Vec<&str> = include_str!("data/provider-names.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert!(providers.len() > 5, "provider name list is empty");
     for (path, text) in all() {
         let lower = text.to_lowercase();
-        for name in PROVIDERS {
+        for name in &providers {
             assert!(!lower.contains(name), "{} names {name}", path.display());
         }
     }
