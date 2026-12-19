@@ -1,0 +1,9 @@
+[package]
+name = "aswap-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "aswap token store and hub view"
+publish = false
+
+[dependencies]
