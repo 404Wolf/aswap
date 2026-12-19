@@ -517,14 +517,16 @@ identity hints, so don't parse it.
 - A run gets its own provider home with that account's credentials. Everything
   else (conversations, settings, MCP servers, skills) is symlinked to your
   normal `~/.claude` or `~/.codex`, so every account sees the same history.
-- aswap reads each account's quota from the provider (Claude's OAuth usage
-  endpoint, Codex's app-server) and caches it.
+- aswap reads each account's quota through the provider's own CLI and
+  caches it.
 - With `--auto`, aswap runs the provider in a PTY. When it sees a usage limit
   or an expired login, it stops the provider and resumes the same session on
   the account with the most quota left.
-- With several machines, one machine (`aswap sync --owner`) refreshes the
-  OAuth tokens and pushes them to the others, so they never refresh the same
-  token at once.
+- aswap never talks to a provider itself: no HTTP, no OAuth token refresh
+  (docs/ASWAPD-DESIGN.md rule 1). The provider CLIs refresh their own
+  logins. With several machines, one machine (`aswap sync --owner`) pushes
+  the logins it holds to the others; the hub daemon `aswapd` replaces this
+  (docs/ASWAPD-DESIGN.md).
 
 [DESIGN.md](DESIGN.md) has the details.
 
