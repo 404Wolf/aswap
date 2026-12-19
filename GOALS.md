@@ -180,5 +180,5 @@ Never edit the headline (line 1).
 - [ ] P17: End-to-end multi-host suite, cutover runbook, DESIGN/README/AGENTS rewrite.
 - [ ] P18: Cut over on instantfill-vm from the SSH owner to aswapd and decommission the old owner.
 - [ ] P19: Delete `aswapd import` and the shadow cross-check after the rollback window.
-- [ ] P20: Orchestration core: fleet `assign` with load spreading and the gate queue with per-kind spacing.
+- [x] P20: Orchestration core: fleet `assign` with load spreading and the gate queue with per-kind spacing.
 - [ ] P21: aswapd orchestrator: session registry, evidence confirmation, account blocks, paced fan-out through the fleet gate, proactive moves, degraded-mode reconciliation; two-host orchestration tests.

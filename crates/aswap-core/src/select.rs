@@ -3,8 +3,8 @@
 //! [`choose`] and [`prefer_at_launch`] judge one run's accounts from their
 //! readings. They reduce the accounts to numbers ([`Candidate`]) and leave
 //! the rule itself to [`Select::pick`] and [`earlier_reset`], which see no
-//! account, reading or label. The fleet-wide `assign` (load spreading
-//! across runs) builds on the same rule elsewhere.
+//! account, reading or label. The fleet-wide [`crate::assign`] (load
+//! spreading across runs) feeds the same rule debited candidates.
 use crate::{
     account::{Account, AccountId},
     usage::{Cached, Health},
@@ -161,7 +161,8 @@ fn rank(
         })
         .map(|(i, _, _)| i)
 }
-fn candidate(cached: &Cached, at: u64) -> Candidate {
+/// An account's reading as numbers.
+pub(crate) fn candidate(cached: &Cached, at: u64) -> Candidate {
     Candidate {
         used: cached.used(at),
         weekly_reset: cached.usage.weekly_reset(at),

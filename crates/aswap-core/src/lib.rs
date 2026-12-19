@@ -7,6 +7,9 @@
 //! 3 and 4.
 
 pub mod account;
+pub mod assign;
+pub mod gate;
+pub mod host;
 pub mod keeper;
 pub mod manifest;
 pub mod reset;
@@ -16,6 +19,7 @@ pub mod time;
 pub mod usage;
 
 pub use account::{Account, AccountId, IdentityHash, KindId};
+pub use host::HostPolicy;
 pub use manifest::Manifest;
 pub use screen::{Key, Screen};
 pub use select::Prefer;
