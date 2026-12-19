@@ -51,6 +51,9 @@ AGENTS.md/CLAUDE.md.
 | D14 | (rev 3) Agents talk to aswapd over one persistent TCP connection on Tailscale, Noise_IK with per-host static keys; no client touches Postgres |
 | D15 | (rev 3) Postgres is aswapd's private store: unix socket only, no per-host roles, no RLS, no NOTIFY |
 | D16 | (rev 3) aswapd orchestrates every account switch fleet-wide through one gate (5 s default, per kind); supervisors execute orders; a local decision is only the documented degraded mode |
+| D17 | (rev 3) Codex `ordinaryUsageAllowed` is dropped unless the Codex `/usage` screen shows it; a held account surfaces through limit evidence |
+| D18 | (rev 3) Load debit in `assign`: 10 points per run, configurable per kind (`aswap auto <kind> spread-debit N`) |
+| D19 | (rev 4) Every dev container is its own enrolled host with its own tailnet node; a container without its own tailnet access is unsupported (section 7, Containers) |
 
 ## 3. Target layout
 
@@ -371,6 +374,44 @@ network would only add a second dependency, and the mirror plus degraded
 mode cover outages. The `postgres` crate stays hub-only; clients gain only
 `snow`.
 
+### Containers and many hosts (D19)
+
+Dev machines are LXC containers (dev-wolf, dev-britton, ...), each with its
+own `tailscale0` address, all sharing ONE account pool through aswapd on
+instantfill-vm (SSH alias `server`, Tailscale 100.122.253.79). The tailnet
+node literally named `server` is a stale old node: configs name the hub by
+its address or the MagicDNS name `instantfill-vm`, never `server`.
+
+- **One container = one host.** Each runs its own `aswap agent` (mirror,
+  local socket, outbox) with its own Noise static key; the host name is the
+  container's hostname. Containers never share keys or mirrors.
+- **Declarative enrollment.** Client side, `programs.aswap.hub.keyFile`
+  points at a sops-nix secret in the container's Nix config (preferred:
+  survives rebuilds), or is left unset and the agent generates
+  `$XDG_DATA_HOME/aswap/hub/noise.key` (0600) on first start and prints the
+  public key. Hub side, the NixOS module's `services.aswapd.hosts.<name> =
+  { publicKey; admin ? false; allow ? [ ]; deny ? [ ]; }` is synced into
+  `aswap_hosts` at service start and is authoritative for the hosts it
+  names; `aswapd hosts add` covers ad-hoc hosts.
+- **Other people's containers.** Per-host policy (`allow`/`deny` of
+  `kind:label` globs, deny wins) limits e.g. dev-britton to the accounts
+  meant for it: aswapd never sends their access tokens to, nor assigns them
+  to runs on, a host whose policy excludes them. `admin` (settings, account
+  changes over the link) is for Wolf's hosts only.
+- **Fair sharing.** The session registry, load debit and fleet gate span
+  every container: one limit on account A moves dev-wolf's and
+  dev-britton's sessions through one queue, spread by fleet-wide load.
+- **Tailnet required.** The hub listens only on its Tailscale address and
+  identifies hosts by key, so each container joins the tailnet itself
+  (they already have their own `tailscale0`). A container without tailnet
+  access is unsupported; reaching the hub through the LXC host's tailnet
+  (NAT or a relay) is rejected: it needs a relay to build and secure, and
+  it couples a container's availability to its host's.
+- **Phases.** P7b (key file loading, handshake by host key), P9b
+  (declarative host sync, policy enforcement), P10 (`aswap enroll`, key
+  generation on first start, hub address config), P14
+  (`services.aswapd.hosts`, `programs.aswap.hub.{address,hubKey,keyFile}`).
+
 ### Local control plane: one agent-owned Unix socket per user
 
 - `$XDG_RUNTIME_DIR/aswap/agent.sock` (macOS `$TMPDIR/aswap-<uid>/agent.sock`),
@@ -656,7 +697,7 @@ disappears.
 | OAuth refresh by aswap, refresh owner, SSH sync, sync policy diagnostics (M8, M10) | dropped (rules 1, 3); provider TUIs refresh on the hub |
 | per-machine sync import allow/deny (M18) | per-host account `policy` in `aswap_hosts`, enforced by aswapd (P9b) |
 | Codex windows named by duration, credits balance, available reset count (M9) | `kinds/codex` parser, if the screen shows them (P5b, real tier P16) |
-| Codex `ordinaryUsageAllowed` | dropped unless the TUI screen shows it (Q1) |
+| Codex `ordinaryUsageAllowed` | dropped unless the TUI screen shows it (D17) |
 | readable status: grouping, bars, ages, wrap, NO_COLOR, narrow, next reset, sort by reset (M5, M13, M14) | `display.rs` ported (P10) |
 | identity hints in terminal only, never JSON (M5) | `kinds` identity + display (P5, P10) |
 | `list --json` schema 1 (Herdr Usage view), `status --json`, `usage --json` | from the mirror, same fields (P10) |
@@ -844,12 +885,8 @@ Critical path: P0 → P2 → P3 → P11a → P12 → P13 → P17 → P18 (P21 ru
 alongside P13). Most parallel point: group B (P3, P5a–c, P6a, P7a, P20:
 seven workers).
 
-## 17. Open questions for Wolf
+## 17. Open questions
 
-1. **Codex `ordinaryUsageAllowed`** (a backend hold with weekly room left)
-   came from the app-server. If the Codex `/usage` screen does not show it,
-   rec: drop it; a held account then shows up through limit evidence and is
-   blocked like any limit.
-2. **Load debit default**: 10 points per run on an account spreads 4 runs
-   over 2 accounts as 2+2 unless one has 20+ points more headroom. Rec: keep
-   10, configurable per kind (`aswap auto <kind> spread-debit N`).
+None. Rev-3 questions are decided as D17 and D18. The implementation order
+and per-phase acceptance criteria for implementers are in
+[ASWAPD-HANDOFF.md](ASWAPD-HANDOFF.md).
