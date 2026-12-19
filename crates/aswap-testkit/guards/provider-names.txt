@@ -1,0 +1,11 @@
+# Provider names the structure guard looks for outside `aswap-kinds`.
+# This file is guard data, not Rust source, so the guard itself does not
+# name a provider. One lowercase name per line; `#` starts a comment.
+claude
+codex
+agy
+anthropic
+openai
+google
+gemini
+chatgpt
