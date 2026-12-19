@@ -518,6 +518,10 @@ pub struct Tracker {
     registry: Option<(u32, shared::Stamp, String)>,
     last_fd_scan: Option<(u32, Instant)>,
     rollout_writer: Option<(PathBuf, PathBuf)>,
+    /// The descriptors naming a conversation that the last scan found, and
+    /// whether each was open for writing: one closed or replaced calls for a
+    /// new scan.
+    held: Vec<(PathBuf, PathBuf, bool)>,
     process_tree: Option<Vec<ProcessSnapshot>>,
 }
 impl Tracker {
@@ -546,6 +550,7 @@ impl Tracker {
             registry: None,
             last_fd_scan: None,
             rollout_writer: None,
+            held: Vec::new(),
             process_tree: None,
         })
     }
@@ -570,26 +575,45 @@ impl Tracker {
             self.refresh_registry(pid);
         }
         let registered = self.registry.as_ref().map(|(_, _, id)| id.as_str());
+        // Between full scans, an unchanged process tree (fd counts and
+        // children) whose history descriptors still name the same files
+        // stands for an unchanged scan: an idle provider costs a few stats
+        // and readlinks per tick, never one per open descriptor.
         let fd_due = self.provider != Provider::Claude
             && (fresh
                 || self.last_fd_scan.is_none_or(|(previous, at)| {
                     previous != pid || now.duration_since(at) >= FD_CHECK
                 })
-                || self.rollout_writer.as_ref().is_none_or(|(fd, path)| {
-                    fs::read_link(fd).ok().as_ref() != Some(path) || !writable_proc_fd(fd)
+                || self.held.iter().any(|(fd, path, writable)| {
+                    fs::read_link(fd).ok().as_ref() != Some(path)
+                        || writable_proc_fd(fd) != *writable
                 })
                 || self
                     .process_tree
                     .as_mut()
                     .is_none_or(|tree| !tree.iter_mut().all(ProcessSnapshot::unchanged)));
-        let scan = registered.is_none() && (self.transcript.is_none() || fd_due);
+        // Claude without its PID registry looks every tick until its
+        // transcript is known. Others watch their process tree instead, even
+        // before any rollout identifies the conversation: a provider left
+        // idle at a fresh prompt must not cost a full scan every tick.
+        let scan = registered.is_none()
+            && if self.provider == Provider::Claude {
+                self.transcript.is_none()
+            } else {
+                fd_due
+            };
         let mut descriptors = Vec::new();
         if scan {
             self.last_fd_scan = Some((pid, now));
             #[cfg(test)]
             FD_SCANS.with(|scans| scans.set(scans.get() + 1));
-            self.process_tree = (self.provider == Provider::Codex).then(Vec::new);
+            self.process_tree = (self.provider != Provider::Claude).then(Vec::new);
             process_files(pid, 0, &self.root, &mut descriptors, &mut self.process_tree);
+            self.held = descriptors
+                .iter()
+                .filter(|(_, path)| filename_id(self.provider, path).is_some())
+                .map(|(fd, path)| (fd.clone(), path.clone(), writable_proc_fd(fd)))
+                .collect();
         }
         let owned: BTreeSet<_> = descriptors
             .iter()
@@ -597,7 +621,7 @@ impl Tracker {
             .collect();
         if scan && self.provider == Provider::Codex {
             // A retained history reader can outlive a switch to another
-            // conversation. Throttle only while an owned writer is present.
+            // conversation: only a single owned writer names the rollout.
             self.rollout_writer = owned.first().filter(|_| owned.len() == 1).and_then(|id| {
                 descriptors
                     .iter()
@@ -1156,6 +1180,71 @@ with open(sys.argv[1], 'a') as first:
         // Both descriptors can vanish before the diagnostic forces a scan.
         tracker.observe_now(pid).unwrap();
         assert!(tracker.id().is_err());
+    }
+
+    #[test]
+    fn an_idle_codex_tree_is_not_rescanned_every_tick_before_any_rollout() {
+        use std::{
+            io::{BufRead, Write},
+            process::{Command, Stdio},
+        };
+        let home = tempfile::tempdir().unwrap();
+        let other = home.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        // A fresh provider at its prompt: hundreds of unrelated descriptors,
+        // no rollout yet.
+        let program = r#"import os, sys
+held = [open(os.path.join(sys.argv[1], f'f{n}'), 'a') for n in range(300)]
+print('ready', flush=True)
+for command in sys.stdin:
+    held.append(open(command.strip(), 'a'))
+    print('ready', flush=True)
+"#;
+        struct Fake(std::process::Child);
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Fake(
+            Command::new("python3")
+                .arg("-c")
+                .arg(program)
+                .arg(&other)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut output = std::io::BufReader::new(child.0.stdout.take().unwrap());
+        let mut ready = || {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(line, "ready\n");
+        };
+        ready();
+        let pid = child.0.id();
+        let mut tracker = Tracker::new(Provider::Codex, home.path(), None).unwrap();
+        tracker.observe(pid).unwrap();
+        let scans = FD_SCANS.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            tracker.observe(pid).unwrap();
+        }
+        if fd_directory_state(Path::new(&format!("/proc/{pid}/fd"))).is_some() {
+            assert_eq!(
+                FD_SCANS.with(std::cell::Cell::get),
+                scans,
+                "an unchanged tree without a rollout skips full scans"
+            );
+        }
+        // The first message opens the rollout: the next tick identifies it.
+        let main = rollout(home.path(), MAIN);
+        writeln!(child.0.stdin.as_mut().unwrap(), "{}", main.display()).unwrap();
+        ready();
+        tracker.observe(pid).unwrap();
+        assert_eq!(tracker.id().unwrap(), MAIN);
+        assert_eq!(tracker.rollout(), Some(main.as_path()));
     }
 
     #[test]
