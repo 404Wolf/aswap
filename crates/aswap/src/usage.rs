@@ -357,7 +357,6 @@ impl Cached {
             "sync-unavailable" => "sync-unavailable",
             "owner-profile-missing" => "owner-profile-missing",
             "claude-login-expired" => "claude-login-expired",
-            "claude-access-stale" => "claude-access-stale",
             "claude-cli-start-failed" => "claude-cli-start-failed",
             "claude-cli-timeout" => "claude-cli-timeout",
             "claude-cli-failed" => "claude-cli-failed",
@@ -993,7 +992,7 @@ pub(crate) fn access_only_home(account: &Account, profile: &Path) -> Result<temp
     let auth: Value = store::json_read(&profile.join(account.provider.auth_file()))?;
     store::json_write(
         &temporary.path().join(account.provider.auth_file()),
-        &crate::refresh::access_only(account.provider, &auth),
+        &crate::creds::access_only(account.provider, &auth),
     )?;
     Ok(temporary)
 }
@@ -1242,14 +1241,13 @@ pub fn rate_limited_last_known(c: &Cached, at: u64) -> Option<f64> {
         .reduce(f64::max)
 }
 /// What this profile's own login file says about its access token, from
-/// metadata only (its expiry, whether a refresh token is present).
+/// metadata only (its expiry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Login {
     /// Not expired, or nothing known locally (not Claude, no file).
     Valid,
-    /// Expired, with a refresh token to renew it from.
-    Renewable,
-    /// Expired with nothing to renew it from.
+    /// Expired. aswap never renews a Claude login (docs/ASWAPD-DESIGN.md
+    /// rule 1), refresh token or not.
     Expired,
 }
 pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
@@ -1263,57 +1261,27 @@ pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
     else {
         return Login::Valid;
     };
-    if crate::refresh::expires_at(account.provider, &auth).is_none_or(|expiry| expiry > at) {
-        return Login::Valid;
-    }
-    let refreshable = auth
-        .pointer("/claudeAiOauth/refreshToken")
-        .and_then(Value::as_str)
-        .is_some_and(|t| !t.is_empty());
-    if refreshable {
-        Login::Renewable
+    if crate::creds::expires_at(account.provider, &auth).is_none_or(|expiry| expiry > at) {
+        Login::Valid
     } else {
         Login::Expired
     }
 }
 /// The row as selection (and, with `display`, status) should judge it: a
 /// locally expired login wins over any usage error but an auth one, which
-/// already says the login is the trouble. Selection skips an expired login
-/// with nothing to renew it from; status also says when a renewable one
-/// is stale rather than showing the usage error it hides. Never stored.
-pub fn judged(mut c: Cached, login: Login, display: bool) -> Cached {
-    let class = match login {
-        Login::Valid => return c,
-        Login::Expired => "claude-login-expired",
-        Login::Renewable if display && c.error.is_some() => "claude-access-stale",
-        Login::Renewable => return c,
-    };
+/// already says the login is the trouble. Selection skips an expired
+/// login, and status says it expired rather than showing the usage error
+/// it hides. Never stored.
+pub fn judged(mut c: Cached, login: Login) -> Cached {
+    if login == Login::Valid {
+        return c;
+    }
     if !auth_failure(&c) {
-        c.error = Some(class.into());
+        c.error = Some("claude-login-expired".into());
         c.http_status = None;
         c.retry_after = None;
     }
     c
-}
-/// A renewal attempted outside a usage fetch failed: the row says so (an
-/// auth-class failure) and keeps its usage backoff.
-fn record_refresh_failure(store: &Store, account: &Account, failure: &Failure) -> Result<()> {
-    let _lock = store.lock()?;
-    let state = store.load()?;
-    if store
-        .account(&state, account.provider, Some(&account.label))
-        .is_err()
-    {
-        return Ok(());
-    }
-    let path = store
-        .profile(account.provider, &account.label)?
-        .join("usage-cache.json");
-    let mut c = read_cache(&path, true)?;
-    c.error = Some(failure.kind.to_owned());
-    c.http_status = failure.status;
-    c.auth_digest = credential_digest(store, account);
-    store::json_write(&path, &c)
 }
 /// A short hash of this profile's login (its access and refresh tokens),
 /// to tell whether it changed; never the login itself.
@@ -1505,8 +1473,7 @@ pub fn fresh_read(store: &Store, account: &Account) -> Option<Usage> {
             .ok()
             .flatten();
     }
-    // refresh takes the store lock itself, never across the request.
-    let refresh = |force: bool| crate::refresh::refresh(store, account, now(), force);
+    let refresh = |_force: bool| renew(store, account);
     fresh_read_with(store, account, now(), |p| {
         fetch_refreshing(account, p, refresh, |p| {
             fetch_with_agy_program(account, p, store.agy_program())
@@ -1568,35 +1535,18 @@ where
 /// `cached_mode_with`, renewing a locally expired Claude login with
 /// `refresh` even while the usage check waits out a backoff (tests give
 /// both the refresh and the fetch).
-pub fn cached_mode_refreshing<F>(
+pub fn cached_mode_judged<F>(
     store: &Store,
     account: &Account,
     at: u64,
     force: bool,
-    refresh: impl Fn(bool) -> std::result::Result<bool, Failure>,
     fetcher: F,
 ) -> Result<Cached>
 where
     F: FnOnce(&Path) -> std::result::Result<Usage, Failure>,
 {
-    // A fetch renews a due login itself (fetch_refreshing); a backoff
-    // skips the fetch, and with it the only renewal of an idle login, for
-    // as long as a Retry-After lasts. Renew it anyway: the token endpoint
-    // is not the usage endpoint, and refresh keeps its own backoff.
-    if local_login(store, account, at) == Login::Renewable {
-        let waiting = {
-            let _lock = store.lock()?;
-            let path = store
-                .profile(account.provider, &account.label)?
-                .join("usage-cache.json");
-            !force && at < read_cache(&path, true)?.next_poll_at
-        };
-        if waiting && let Err(failure) = refresh(false) {
-            record_refresh_failure(store, account, &failure)?;
-        }
-    }
     let cached = cached_mode_with(store, account, at, force, fetcher)?;
-    Ok(judged(cached, local_login(store, account, at), false))
+    Ok(judged(cached, local_login(store, account, at)))
 }
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
@@ -1710,7 +1660,12 @@ pub fn cached_force(store: &Store, account: &Account, force: bool) -> Result<Cac
 pub fn cached_passive(store: &Store, account: &Account) -> Result<Cached> {
     cached_renewing(store, account, false, false)
 }
-fn cached_renewing(store: &Store, account: &Account, force: bool, renew: bool) -> Result<Cached> {
+fn cached_renewing(
+    store: &Store,
+    account: &Account,
+    force: bool,
+    renew_agy: bool,
+) -> Result<Cached> {
     // agy accounts are local everywhere (never synced), so a follower reads
     // them like an owner does.
     if account.provider != Provider::Agy && crate::coordination::follower(store)? {
@@ -1727,19 +1682,37 @@ fn cached_renewing(store: &Store, account: &Account, force: bool, renew: bool) -
         return Ok(cached);
     }
 
-    // A refresh rewrites shared state (views, aliases): it takes the store
-    // lock itself for that, never across the token request.
-    let refresh = |force: bool| {
-        if !renew && account.provider == Provider::Agy {
+    let refresh = |_force: bool| {
+        if !renew_agy {
             return Ok(false);
         }
-        crate::refresh::refresh(store, account, now(), force)
+        renew(store, account)
     };
-    cached_mode_refreshing(store, account, now(), force, refresh, |p| {
+    cached_mode_judged(store, account, now(), force, |p| {
         fetch_refreshing(account, p, refresh, |p| {
             fetch_with_agy_program(account, p, store.agy_program())
         })
     })
+}
+/// Renews a stale agy login through agy's own refresh flow in a sandbox
+/// (`crate::agy::renew_held`). aswap never refreshes a Claude or Codex
+/// login: their CLIs refresh their own (docs/ASWAPD-DESIGN.md rule 1).
+fn renew(store: &Store, account: &Account) -> std::result::Result<bool, Failure> {
+    if account.provider != Provider::Agy {
+        return Ok(false);
+    }
+    let at = now();
+    match crate::agy::renew_held(store, account, at) {
+        crate::agy::Renewal::Renewed { .. } => Ok(true),
+        crate::agy::Renewal::Skipped(_) => Ok(false),
+        // The next usage check is the renewal's own retry: checking sooner
+        // could only repeat this answer.
+        crate::agy::Renewal::Unavailable => Err(Failure {
+            retry_after: crate::agy::renewal_retry_at(store, account).saturating_sub(at),
+            ..Failure::new("agy-refresh-unavailable")
+        }),
+        crate::agy::Renewal::Revoked => Err(Failure::new("agy-refresh-invalid-grant")),
+    }
 }
 /// One usage fetch, refreshing the login first when it is due and forcing
 /// one retry after a refresh only when `refresh_warranted` says the failure
@@ -1763,9 +1736,9 @@ fn fetch_refreshing(
         first
     }
 }
-/// Whether a failed fetch justifies forcing a token refresh. A forced
-/// refresh skips the backoff gate and rotates the login, which revokes the
-/// access token of every running view of it, so only an auth failure counts:
+/// Whether a failed fetch justifies renewing the login and retrying once
+/// (only agy logins are ever renewed, see `renew`). Only an auth failure
+/// counts:
 /// an explicit 401, or a Codex app-server that failed while the stored access
 /// token had expired. A changed response shape, an app-server that exits
 /// early, or any other transport failure never rotates.
@@ -1782,7 +1755,7 @@ pub(crate) fn refresh_warranted(
         && failure.kind == "codex-rpc-unavailable"
         && store::json_read::<Value>(&profile.join(provider.auth_file()))
             .ok()
-            .and_then(|auth| crate::refresh::expires_at(provider, &auth))
+            .and_then(|auth| crate::creds::expires_at(provider, &auth))
             .is_some_and(|expiry| expiry <= at)
 }
 /// Ranks two eligible accounts: soonest weekly reset first under

@@ -228,7 +228,7 @@ fn idle_profiles(store: &Store) -> Result<Vec<store::Guard>> {
         .map(|a| {
             store
                 .lease_label(a)
-                .map_err(|_| Error("stop running profiles before changing refresh ownership"))
+                .map_err(|_| Error("stop running profiles before changing sync ownership"))
         })
         .collect()
 }
@@ -278,7 +278,7 @@ pub fn configure(store: &Store, host: &str) -> Result<usize> {
         }
         // Repeating the same alias is an explicit poll. Keep its retry history
         // and packet ordering even if the exchange fails.
-        // Adopting a refresh owner from an unconfigured/off state only pulls
+        // Adopting an owner from an unconfigured/off state only pulls
         // access-only tokens atomically and is safe while profiles are running.
         if current.host.as_deref() != Some(host) {
             store::json_write(
@@ -510,7 +510,7 @@ fn packet_with(
             json!({})
         };
         profiles.push(Profile {
-            auth: crate::refresh::access_only(account.provider, &auth),
+            auth: crate::creds::access_only(account.provider, &auth),
             account,
             config,
             cache,
@@ -580,9 +580,9 @@ fn install_permitted(
     for mut p in packet.profiles {
         let path = store.profile(p.account.provider, &p.account.label)?;
         store::private_dir(&path)?;
-        let auth = crate::refresh::access_only(p.account.provider, &p.auth);
+        let auth = crate::creds::access_only(p.account.provider, &p.auth);
         if write_changed(&path.join(p.account.provider.auth_file()), &auth)? {
-            // The owner's refresh already revoked the old token here too.
+            // A newer login from the owner: running views get it at once.
             crate::shared::hand_out(store, &p.account, &auth);
             changed = true;
         }
@@ -1498,13 +1498,6 @@ mod tests {
         };
         let cache = usage::cached_force(&peer, &a, false).unwrap();
         assert_eq!(cache.used(now()), Some(42.0));
-        // Followers consume imported cached quota and never invoke HTTP/refresh.
-        assert!(
-            !crate::refresh::refresh_with(&peer, &a, 99999999999, true, |_, _| panic!(
-                "follower must never rotate"
-            ))
-            .unwrap()
-        );
         let mut collision = packet(&store, &request).unwrap();
         collision.profiles[0].config =
             json!({"oauthAccount":{"accountUuid":"synthetic-different"}});
@@ -2367,7 +2360,7 @@ mod tests {
         let installed: Value = store::json_read(&profile.join(".credentials.json")).unwrap();
         store::json_write(
             &view.join(".credentials.json"),
-            &crate::refresh::launch_auth(Provider::Claude, &installed),
+            &crate::creds::launch_auth(Provider::Claude, &installed),
         )
         .unwrap();
         std::fs::write(view.with_extension("lock"), "one").unwrap();
@@ -2388,24 +2381,10 @@ mod tests {
         );
     }
     #[test]
-    fn a_follower_never_refreshes_even_for_its_own_running_session() {
+    fn a_follower_holds_only_an_access_only_login() {
         let (_o, owner) = seed();
         let (_f, store) = follower_store();
         install(&store, owner_packet(&owner), &mut settings(&store).unwrap()).unwrap();
-        let a = Account {
-            provider: Provider::Claude,
-            label: "one".into(),
-        };
-        // Expired, forced and as an active run: still no refresh request.
-        for active in [false, true] {
-            let _lock = store.lock().unwrap();
-            assert!(
-                !crate::refresh::refresh_inner(&store, &a, u64::MAX / 2, true, active, |_, _| {
-                    panic!("a follower must never rotate")
-                })
-                .unwrap()
-            );
-        }
         let auth: Value = store::json_read(
             &store
                 .profile(Provider::Claude, "one")
@@ -2415,7 +2394,7 @@ mod tests {
         .unwrap();
         assert!(auth["claudeAiOauth"].get("refreshToken").is_none());
         // Its launch views carry only the public owner-managed sentinel.
-        let launch = crate::refresh::launch_auth(Provider::Claude, &auth);
+        let launch = crate::creds::launch_auth(Provider::Claude, &auth);
         assert_eq!(
             launch["claudeAiOauth"]["refreshToken"],
             "aswap-owner-managed"

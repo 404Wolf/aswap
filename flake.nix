@@ -123,6 +123,18 @@
           };
         in {
           tests = package;
+          # The no-HTTP guard on the installed binaries (spec rule 1; the
+          # testkit's tests/no_http.rs runs in `tests`): no HTTP client.
+          no-http = pkgs.runCommand "aswap-no-http" { nativeBuildInputs = [ pkgs.binutils ]; } ''
+            for bin in ${package}/bin/aswap ${package}/bin/aswapd; do
+              test -x "$bin"
+              if strings "$bin" | grep -qE 'reqwest|hyper::'; then
+                echo "$bin contains an HTTP client (spec rule 1)" >&2
+                exit 1
+              fi
+            done
+            touch $out
+          '';
           binaries = pkgs.runCommand "aswap-binaries" { } ''
             ${package}/bin/aswap --version
             ${package}/bin/aswapd

@@ -1,36 +1,27 @@
 # aswap — Repository Agent Instructions
 
-## PERMANENT RULE: NO DIRECT PROVIDER HTTP USAGE API CALLS
+## PERMANENT RULES: ASWAP NEVER TALKS TO AN AI PROVIDER
 
-**`aswap` is PERMANENTLY BANNED from directly calling any provider HTTP usage, quota, account, or billing API endpoint.**
+These are rules 1–3 of [docs/ASWAPD-DESIGN.md](./docs/ASWAPD-DESIGN.md); the spec wins on any detail.
 
-Specifically, `aswap` MUST NEVER make direct HTTP requests (via `reqwest`, `ureq`, `hyper`, `curl`, `wget`, raw TCP/TLS sockets, or any other HTTP client) to provider usage/account endpoints, including but not limited to:
+1. **aswap never talks to an AI provider.** No HTTP, no OAuth refresh, no `codex app-server` JSON-RPC (usage, `model/list`, reset redemption), no custom request of any kind, from any crate or test. Provider CLIs make every provider request, including their own token refresh. `src/refresh.rs`, `src/update.rs` and `reqwest` are deleted; no crate may add an HTTP client (`reqwest`, `hyper`, `h2`, `ureq`, `isahc`, `curl`, `attohttpc`, `surf`, `tonic`, ...), shell out to `curl`/`wget`, or open raw TCP/TLS sockets to a provider.
+2. **Usage comes from the real TUI.** `aswapd` runs each account's provider TUI (`claude`, `codex`, `agy`) in a PTY, types `/usage` (or the kind's equivalent) and parses the rendered screen. Headless `-p /usage` is out.
+3. **One hub.** `aswapd` runs on instantfill-vm. Canonical credentials live there, behind a `TokenStore` trait (Postgres deployed; files for tests). Other machines never refresh and never poll. SSH `aswap sync` goes.
 
-- `https://api.anthropic.com/api/oauth/usage` (or any `/api/oauth/usage` or `api.anthropic.com` endpoint)
-- `https://chatgpt.com/backend-api/wham/usage` (or any `chatgpt.com/backend-api/...` endpoint)
-- `https://claude.ai/api/...`
-- Any undocumented or private provider quota/usage HTTP endpoint
+### Until replaced
 
-**All provider usage polling MUST go through the official provider CLI instead:**
-
-- **Claude (`Provider::Claude`)**: invoke the official `claude` CLI (`claude --safe-mode -p /usage --output-format stream-json --verbose --no-session-persistence --strict-mcp-config --no-chrome`) inside an isolated per-account access-only sandbox (`crates/aswap/src/claude_usage.rs`).
-- **Codex (`Provider::Codex`)**: invoke the official `codex` CLI (`codex app-server --listen stdio://`) JSON-RPC `account/rateLimits/read` inside an isolated per-account access-only home (`crates/aswap/src/usage.rs`).
-- **Agy (`Provider::Agy`)**: invoke the official `agy` CLI (`agy -p /usage --output-format json`) inside an isolated per-account access-only sandbox (`crates/aswap/src/agy.rs`).
-
-### Scope of Permitted HTTP Calls in `crates/aswap/src/`
-
-The **ONLY** permitted HTTP client usage in `crates/aswap/src/` is OAuth token refresh in `crates/aswap/src/refresh.rs`, which posts strictly to the two documented OAuth token endpoints (`https://platform.claude.com/v1/oauth/token` and `https://auth.openai.com/oauth/token`) under single-owner refresh locks with pending-sidecar crash recovery. Do **NOT** add `reqwest`, `ureq`, `curl`, `wget`, or any other HTTP client call anywhere else in `crates/aswap/src/`.
+The current `crates/aswap` still reads usage through headless CLI helpers (`claude_usage.rs`, `agy.rs`) and the Codex app-server (`usage.rs`, `models.rs`, `reset.rs`), and still has SSH sync (`coordination.rs`). They keep working until the phase that replaces them deletes them (docs/ASWAPD-HANDOFF.md). Add no new use of any of them. Tests never run a real provider CLI logged in; real TUIs run only in the real-harness tiers (R0 without login, R1 on the hub).
 
 ### Automated Enforcement
 
-`crates/aswap/tests/no_direct_http_usage.rs` (wired into `cargo test` and `nix flake check`) scans all `.rs` files under `crates/aswap/src/` and fails the build if:
+The no-HTTP guard, `crates/aswap-testkit/tests/no_http.rs` (in `cargo test`, and so in the Nix `tests` check), fails the build if:
 
-1. Any forbidden provider usage HTTP URL/path appears anywhere in `crates/aswap/src/`.
-2. Any HTTP client (`reqwest`, `ureq`, `hyper`, `curl`, `wget`, `TcpStream::connect`) appears outside `crates/aswap/src/refresh.rs`.
-3. Any `http://` or `https://` URL appears in `crates/aswap/src/usage.rs` or `crates/aswap/src/claude_usage.rs`, or any unallowlisted URL appears in `crates/aswap/src/refresh.rs`.
-4. Any forbidden provider usage URL/path or HTTP client appears in another workspace crate's `src/` (`crates/aswap-*`, `crates/aswapd`).
+1. `cargo metadata` shows any HTTP-client crate among the normal or build dependencies of `aswap` or `aswapd`, transitively.
+2. A shipped source under `crates/*/src` (not `#[cfg(test)]` code) contains an `http(s)://` URL to anthropic.com, claude.ai, claude.com, openai.com, chatgpt.com, google.com or googleapis.com (or a subdomain), or a provider API path.
+3. Any source under `crates/*/src` calls `TcpStream::connect` (allowed later only in `aswap-proto`'s hub link) or runs `curl`/`wget`.
+4. The built `aswap`/`aswapd` binaries contain `reqwest` or `hyper::`.
 
-Never weaken, skip, or bypass this guard.
+The `no-http` Nix check (in `nix flake check`) scans the installed binaries the same way. Never weaken, skip, or bypass this guard.
 
 ## Public Repository Safety Rules
 

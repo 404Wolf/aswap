@@ -148,7 +148,7 @@ impl Gate {
         let auth = Self::auth(store, a)?;
         store::json_write(
             &temporary.path().join(a.provider.auth_file()),
-            &crate::refresh::access_only(a.provider, &auth),
+            &crate::creds::access_only(a.provider, &auth),
         )?;
         let config = self.home.join("config.toml");
         if config.exists() || self.profile.is_some() {

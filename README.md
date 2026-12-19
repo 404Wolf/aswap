@@ -169,16 +169,15 @@ an agy that uses the old location is refused.
 
 Before starting a candidate binary on a shared Claude/Codex root, use that
 binary with the separate Agy configuration and run `aswap list claude --json`.
-It checks for pending rotations and validates the legacy state before
-persisting the `legacy-compatibility` marker in the account root. If a
-candidate refresh is in progress, admission refuses until it finishes.
+It validates the legacy state before persisting the
+`legacy-compatibility` marker in the account root. If another admission is
+in progress, admission refuses until it finishes.
 Stop any preview builds that predate the admission lock before marking the
 root. Keep the marker for as long as older supervisors share that root. Every current
 invocation on that root honors the fence, including invocations with
 missing or different configuration. Agy commands require a separate
-configured store on a fenced root. The new binary disables direct
-Claude/Codex credential refresh, live activation, and credential restore
-there. Existing legacy supervisors can continue using their original
+configured store on a fenced root. The new binary disables live
+activation and credential restore there. Existing legacy supervisors can continue using their original
 Claude/Codex state. Stores without the marker or a separate Agy
 configuration keep the standalone behavior.
 
@@ -212,8 +211,8 @@ configuration keep the standalone behavior.
   that expires within 20 minutes and that no session runs, one at a time
   under the same limits, then reads its usage. Home Manager runs it every
   15 minutes with `programs.aswap.agyRenewIdle.enable = true` (off by
-  default). A login received from a refresh owner is renewed only by that
-  owner, never here; a machine's own agy logins renew wherever they are,
+  default). A login received from the owner (it pushes the logins it holds)
+  is renewed only by that owner, never here; a machine's own agy logins renew wherever they are,
   on a sync follower too.
 - **Isolated per account: the login only.** Each run gets its own
   `--gemini_dir` and no D-Bus session bus, so the login is that
@@ -432,13 +431,13 @@ Read this before you enable it:
   billing, upgrades, credits or extra usage, aswap refuses and stops
   redeeming until you run `aswap auto codex reset off`. The halt is
   journaled first, so it survives a crash.
-- **Who.** On the refresh owner, the monitor (`aswap auto codex watch`, the
+- **Who.** On the owner (the machine that pushes the logins it holds), the monitor (`aswap auto codex watch`, the
   `aswap-codex` service) redeems, and so does a `run --auto` supervisor
   while it waits with no account to go to, so a reset doesn't depend on the
   monitor running. Both make the same reset step, under one reset lock and
   journal, so together they spend at most one reset per decision. Sync
   followers never redeem. The guarantees hold within that one data
-  directory; nothing coordinates across machines beyond the single refresh
+  directory; nothing coordinates across machines beyond the single
   owner. With Home Manager, `autoReset` needs `autoswitch.codex.enable =
   true`.
 - **Older aswap builds never redeem.** In `state.json` the mode is stored as
@@ -446,7 +445,7 @@ Read this before you enable it:
   read, says `dry-run` when the mode is `on`, so an older monitor or
   supervisor only logs. From an older aswap, use `reset off`: it turns
   resets off for every build. Its `reset on` counts only as `dry-run` here.
-  So `on` sticks only once every older aswap process on the refresh owner
+  So `on` sticks only once every older aswap process on the owner
   is replaced: an older unit that runs `reset off` as it starts (the Home
   Manager monitor does) turns it off again.
 - **A reset that doesn't bring quota back is not repeated.** After a
@@ -517,14 +516,16 @@ identity hints, so don't parse it.
 - A run gets its own provider home with that account's credentials. Everything
   else (conversations, settings, MCP servers, skills) is symlinked to your
   normal `~/.claude` or `~/.codex`, so every account sees the same history.
-- aswap reads each account's quota from the provider (Claude's OAuth usage
-  endpoint, Codex's app-server) and caches it.
+- aswap reads each account's quota through the provider's own CLI and
+  caches it.
 - With `--auto`, aswap runs the provider in a PTY. When it sees a usage limit
   or an expired login, it stops the provider and resumes the same session on
   the account with the most quota left.
-- With several machines, one machine (`aswap sync --owner`) refreshes the
-  OAuth tokens and pushes them to the others, so they never refresh the same
-  token at once.
+- aswap never talks to a provider itself: no HTTP, no OAuth token refresh
+  (docs/ASWAPD-DESIGN.md rule 1). The provider CLIs refresh their own
+  logins. With several machines, one machine (`aswap sync --owner`) pushes
+  the logins it holds to the others; the hub daemon `aswapd` replaces this
+  (docs/ASWAPD-DESIGN.md).
 
 [DESIGN.md](DESIGN.md) has the details.
 

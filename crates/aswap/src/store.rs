@@ -418,8 +418,6 @@ struct Config {
     stores: ProviderStores,
     #[serde(default)]
     polling: Polling,
-    #[serde(default)]
-    update: crate::update::UpdateConfig,
 }
 
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 900;
@@ -532,16 +530,6 @@ fn store_config() -> Result<Config> {
     toml::from_str(&text).safe("invalid aswap store configuration")
 }
 
-/// Load the declarative `[update]` section from `config.toml`.
-pub fn update_config() -> Result<crate::update::UpdateConfig> {
-    Ok(store_config()?.update)
-}
-
-/// Directory for auto-update lock and state files.
-pub fn update_state_dir() -> Result<PathBuf> {
-    Ok(Store::root_from_env()?.join("update"))
-}
-
 impl StoreView {
     pub fn from_env() -> Result<Self> {
         let legacy = Store::root_from_env()?;
@@ -608,7 +596,6 @@ impl StoreView {
                 ))?)
             };
             let _lock = store.lock()?;
-            crate::refresh::require_legacy_pending_free(&store)?;
             if !legacy_marker(&store.root)? {
                 // Validate the state before making the opt-in durable.
                 store.load()?;
@@ -671,10 +658,6 @@ thread_local! {
     /// wait long: retries under it stop after `LOCKED_PATIENCE`, and callers
     /// that can afford to wait retry the whole locked step instead.
     static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-/// Whether this thread holds the store lock.
-pub(crate) fn lock_held() -> bool {
-    HELD.with(|held| held.get()) > 0
 }
 const LOCKED_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
 

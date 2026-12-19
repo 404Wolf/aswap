@@ -71,7 +71,7 @@ enum Action {
         #[arg(long)]
         from: std::path::PathBuf,
         /// Replace the account's login even if it changed since the backup
-        /// or has a pending rotation (both are backed up first).
+        /// (it is backed up first).
         #[arg(long)]
         force: bool,
     },
@@ -137,7 +137,7 @@ enum Action {
     },
     /// Show all profiles and quota windows, refreshing through cache/backoff.
     Status { provider: Option<Provider> },
-    /// Configure one refresh owner, or pull access-only profiles/cache over SSH.
+    /// Configure the owner (pushes the logins it holds), or pull access-only profiles/cache over SSH.
     Sync {
         host: Option<String>,
         #[arg(long, conflicts_with_all=["host","serve","off"])]
@@ -156,49 +156,6 @@ enum Action {
         once: bool,
         #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u64).range(30..=3600))]
         interval: u64,
-    },
-    /// Zero-downtime self-update management (atomic swap, healthcheck, rollback).
-    Update {
-        #[command(subcommand)]
-        action: UpdateAction,
-    },
-}
-#[derive(Subcommand)]
-enum UpdateAction {
-    /// Show current install mode, update config, backup availability, and last update state.
-    Status {
-        /// Override the target binary path to inspect.
-        #[arg(long)]
-        target: Option<std::path::PathBuf>,
-    },
-    /// Run the lightweight startup healthcheck gate used before and after atomic swaps.
-    Healthcheck,
-    /// Stage, verify (SHA-256 + optional Ed25519), healthcheck, and atomically swap a new binary.
-    Apply {
-        /// Path to the candidate binary to install.
-        #[arg(long)]
-        binary: std::path::PathBuf,
-        /// Expected lowercase hex SHA-256 digest of the candidate binary.
-        #[arg(long)]
-        sha256: String,
-        /// Optional hex-encoded Ed25519 signature over the candidate binary.
-        #[arg(long)]
-        signature: Option<String>,
-        /// Optional hex-encoded 32-byte Ed25519 public key (overrides config.toml).
-        #[arg(long)]
-        public_key: Option<String>,
-        /// Override the target binary path (defaults to config.toml or current executable).
-        #[arg(long)]
-        target: Option<std::path::PathBuf>,
-        /// Proceed even if `[update] enabled = false` in config.toml.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Atomically roll back to the previous known-good binary backup.
-    Rollback {
-        /// Override the target binary path (defaults to config.toml or current executable).
-        #[arg(long)]
-        target: Option<std::path::PathBuf>,
     },
 }
 /// Settings shared by every provider, given without one.
@@ -414,11 +371,7 @@ fn snapshot_renewing(
                 }
             };
             // A locally expired login shows over any cached usage error.
-            let cached = usage::judged(
-                cached,
-                usage::local_login(store, &account, aswap::now()),
-                true,
-            );
+            let cached = usage::judged(cached, usage::local_login(store, &account, aswap::now()));
             result.rows.push(SnapshotRow {
                 store,
                 active: state.active.get(&account.provider) == Some(&account.label),
@@ -1053,26 +1006,13 @@ fn execute(cli: Cli) -> Result<i32> {
                     )?;
                 }
                 AutoAction::Once | AutoAction::Watch => {
-                    let binary_watch = if matches!(action, AutoAction::Watch) {
+                    if matches!(action, AutoAction::Watch) {
                         // The monitor keeps the owner's push stream open and
                         // polls every 30s while no stream delivers, whatever
                         // its usage tick and auto policy.
                         aswap::coordination::spawn_sync(&store);
-                        let update_cfg = store::update_config().unwrap_or_default();
-                        if update_cfg.auto_reexec {
-                            aswap::update::BinaryWatch::current_exe().map(|w| {
-                                (w, Duration::from_secs(update_cfg.healthcheck_timeout_secs))
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    }
                     loop {
-                        if let Some((watch, timeout)) = &binary_watch {
-                            watch.reexec_if_changed(*timeout);
-                        }
                         // A reset first, so this tick's selection can use it.
                         let reset = match aswap::reset::tick(&store, provider) {
                             Ok(step) => step,
@@ -1134,19 +1074,19 @@ fn execute(cli: Cli) -> Result<i32> {
                 output(
                     &json!({"refresh_owner":false,"role":"refresh-disabled"}),
                     cli.json,
-                    "Background OAuth refresh disabled; profiles retained".into(),
+                    "Sync role cleared; profiles retained".into(),
                 )?;
             } else if owner {
                 aswap::coordination::owner(&store)?;
                 output(
                     &json!({"refresh_owner":true}),
                     cli.json,
-                    "Configured this machine as refresh owner".into(),
+                    "Configured this machine as the owner (pushes the logins it holds)".into(),
                 )?;
             } else {
                 if host.is_none() && aswap::coordination::settings(&store)?.host.is_none() {
                     return Err(Error(
-                        "no refresh owner configured; use sync SSH_ALIAS or sync --owner",
+                        "no owner configured; use sync SSH_ALIAS or sync --owner",
                     ));
                 }
                 let count = if let Some(host) = host {
@@ -1157,7 +1097,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 output(
                     &json!({"synced":true,"profiles":count,"role":"follower"}),
                     cli.json,
-                    format!("Synced {count} profiles from refresh owner (access-only credentials)"),
+                    format!("Synced {count} profiles from the owner (access-only credentials)"),
                 )?;
             }
         }
@@ -1177,90 +1117,6 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             std::thread::sleep(Duration::from_secs(interval));
         },
-        Action::Update { action } => {
-            let cfg = store::update_config()?;
-            let state_dir = store::update_state_dir()?;
-            let resolve_target =
-                |override_path: Option<std::path::PathBuf>| -> Result<std::path::PathBuf> {
-                    if let Some(p) = override_path {
-                        return Ok(p);
-                    }
-                    if let Some(p) = cfg.target_path.clone() {
-                        return Ok(p);
-                    }
-                    std::env::current_exe().safe("cannot determine current executable path")
-                };
-            match action {
-                UpdateAction::Healthcheck => {
-                    output(
-                        &json!({
-                            "ok": true,
-                            "version": env!("ASWAP_VERSION"),
-                        }),
-                        cli.json,
-                        format!("ok ({})", env!("ASWAP_VERSION")),
-                    )?;
-                }
-                UpdateAction::Status { target } => {
-                    let target_path = resolve_target(target)?;
-                    let report = aswap::update::status_report(target_path, &state_dir, &cfg);
-                    let text = format!(
-                        "version={} mode={} enabled={} auto_reexec={} backup={}",
-                        report.version,
-                        report.install_mode.as_str(),
-                        report.enabled,
-                        report.auto_reexec,
-                        report.backup_available
-                    );
-                    output(&json!(report), cli.json, text)?;
-                }
-                UpdateAction::Apply {
-                    binary,
-                    sha256,
-                    signature,
-                    public_key,
-                    target,
-                    force,
-                } => {
-                    let target_path = resolve_target(target)?;
-                    let req = aswap::update::ApplyRequest {
-                        candidate_binary: binary,
-                        expected_sha256: sha256,
-                        signature_hex: signature,
-                        public_key_hex: public_key.or(cfg.public_key_ed25519.clone()),
-                        target_path,
-                        state_dir,
-                        healthcheck_timeout: Duration::from_secs(cfg.healthcheck_timeout_secs),
-                        keep_backups: cfg.keep_backups,
-                        require_enabled: true,
-                        enabled: cfg.enabled,
-                        force,
-                    };
-                    let report = aswap::update::apply_update(&req)?;
-                    let text = format!(
-                        "Updated {} atomically (sha256={})",
-                        report.target_path.display(),
-                        &report.new_sha256[..12]
-                    );
-                    output(&json!(report), cli.json, text)?;
-                }
-                UpdateAction::Rollback { target } => {
-                    let target_path = resolve_target(target)?;
-                    let report = aswap::update::rollback_update(
-                        &target_path,
-                        &state_dir,
-                        Duration::from_secs(cfg.healthcheck_timeout_secs),
-                    )?;
-                    let text = format!(
-                        "Rolled back {} to {} (sha256={})",
-                        report.target_path.display(),
-                        report.restored_from.display(),
-                        &report.restored_sha256[..12]
-                    );
-                    output(&json!(report), cli.json, text)?;
-                }
-            }
-        }
     }
     Ok(0)
 }

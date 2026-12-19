@@ -168,7 +168,7 @@ pub(crate) fn fetch_claude_with_options(
 
     // Write strictly the access-only `claudeAiOauth` object (excluding refresh
     // tokens and any unrelated top-level credentials such as `mcpOAuth`).
-    let stripped = crate::refresh::access_only(Provider::Claude, &auth);
+    let stripped = crate::creds::access_only(Provider::Claude, &auth);
     let access_only = json!({
         "claudeAiOauth": stripped["claudeAiOauth"].clone()
     });
