@@ -1,0 +1,10 @@
+# Provider names that may not appear in aswap-core sources (one per line).
+claude
+codex
+agy
+anthropic
+openai
+chatgpt
+google
+gemini
+antigravity

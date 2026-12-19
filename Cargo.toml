@@ -33,3 +33,4 @@ rustix = { version = "1", features = ["fs"] }
 zstd = "0.13"
 rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 toml = "0.9"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }

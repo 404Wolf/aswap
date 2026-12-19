@@ -1,0 +1,38 @@
+# A synthetic kind homed by a flag, polled per poll, expiring by JWT.
+[kind]
+id = "fake-flag"
+binary = "fake-tui"
+binary_env = "ASWAP_FAKE_FLAG_BIN"
+versions = ">=0.4, <1"
+
+[home]
+flag = "--fake_dir={home}"
+credentials = ["auth/token.json"]
+shared = "none"
+seed = [ { file = "config.toml", content = "check_updates = false\n" } ]
+
+[credentials]
+access_only = "fake-external-tokens"
+expiry = { pointer = "/tokens/access", unit = "jwt-exp" }
+identity = ["/tokens/account"]
+refresh_lead_s = 0
+
+[harness]
+kind = "interactive-pty"
+env = { XDG_CONFIG_HOME = "{home}/xdg", FAKE_BUS = "" }
+size = [80, 24]
+lifecycle = "per-poll"
+ready = { any = ['ready'], timeout_s = 30 }
+login_required = ['sign in']
+
+[usage]
+steps = [ { type = "/status" }, { key = "Enter" }, { wait = 'limits', timeout_s = 10 } ]
+parser = "fake-status-v1"
+interval_s = 900
+floor_s = 60
+
+[run]
+resume = ["resume", "{session}"]
+limit_screen = "fake-limit-v2"
+idle = { any = ['ready'], quiet_s = 3 }
+refuse_args = ["--fake_dir", "--app_dir"]
