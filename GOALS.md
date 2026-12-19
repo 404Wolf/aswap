@@ -157,20 +157,21 @@ Never edit the headline (line 1).
 - [x] Redeem behind a port: persist the idempotency key first, re-read usage before and after, retry with backoff then give up until the next window, refuse and halt on payment wording, never on followers; record a capped log.
 - [x] Verify every selection path ranks by the soonest weekly reset for both providers, and expose `limit_blocked`/`blocked_until` in `aswap sessions --json`.
 
-## M20: aswapd hub, TUI usage reading, hot updates and a modular core (docs/ASWAPD-DESIGN.md)
+## M20: aswapd hub, fleet switching, TUI usage reading, hot updates and a modular core (docs/ASWAPD-DESIGN.md)
 - [x] Write the target design (rev 2): crates, per-module port/rewrite, manifests and traits, TokenStore + Postgres schema with per-host roles and sealing, aswapd, Postgres data plane + Unix-socket control plane, hot handoff, tests incl. real TUIs, cutover and phased plan.
+- [x] Revision 3: fleet switch orchestration by aswapd, Noise hub link with private Postgres, feature-parity inventory.
 - [ ] P0: Cargo workspace skeleton with the current crate moved unchanged.
 - [ ] P1: Delete OAuth refresh, reqwest and the self-updater; add the no-HTTP guard; rewrite the AGENTS/CLAUDE rule.
-- [ ] P2: aswap-core: pure types, Screen, manifest schema, selection/reset/keeper rules, control and handoff types.
+- [ ] P2: aswap-core: pure types, Screen, manifest schema, single-run selection, reset and keeper rules.
 - [ ] P3: aswap-pty: PTY, process hygiene, vt100 screens, step driver and harness kinds.
 - [ ] P4: aswap-testkit: scripted fake provider TUI, temp homes/stores/Postgres, structure guards.
 - [ ] P5: Claude, Codex and agy account kinds: manifests, screen parsers, access-only transforms, synthetic golden screens.
-- [ ] P6: TokenStore/HubView with FileStore and PgStore: encryption, per-host sealing, roles, RLS, NOTIFY, NixOS Postgres.
-- [ ] P7: Local control plane: one agent-owned Unix socket per user (length-prefixed JSON, exact protocol, peer uid checks) with pushes to supervisors and routed CLI requests.
+- [ ] P6: TokenStore with FileStore and a private unix-socket PgStore: encryption at rest, migrations, NixOS Postgres.
+- [ ] P7: aswap-proto: agent-owned local Unix socket (peer uid checks) and the agent-to-aswapd hub link over TCP + Noise_IK with per-host keys; one frame codec, exact protocol.
 - [ ] P8: Real-harness tier R0: pinned claude/codex/agy TUIs without login in isolated homes.
-- [ ] P9: aswapd: singleton, persistent TUI harnesses, usage and refresh-driven polls, token harvesting, requests, login/import.
-- [ ] P10: `aswap agent` and `aswap enroll`: hub mirror, view rewrites, outbox; status/list/waybar from the mirror.
-- [ ] P11: Rewrite the run supervisor as a single-thread event loop on kind traits and the mirror; delete headless/RPC usage, agy renewal and per-store polling.
+- [ ] P9: aswapd: singleton, persistent TUI harnesses, usage and refresh-driven polls, token harvesting, hub listener with host keys and policies, login/hosts/import.
+- [ ] P10: `aswap agent` and `aswap enroll`: hub link to aswapd, mirror, view rewrites, outbox; status/list/waybar from the mirror.
+- [ ] P11: Rewrite the run supervisor as a single-thread event loop on kind traits that executes switch orders, with a degraded local mode; delete headless/RPC usage, agy renewal and per-store polling.
 - [ ] P12: Hot handoff: supervisor re-exec in place with serialized state, probe, dry decode and fallback; two-upgrade and downgrade-refusal tests.
 - [ ] P13: Handoff for the agent and aswapd, `aswap upgrade`, Home Manager activation and NixOS reload triggers.
 - [ ] P14: Remove SSH sync and its Home Manager options; ship client and hub Nix modules.
@@ -179,3 +180,5 @@ Never edit the headline (line 1).
 - [ ] P17: End-to-end multi-host suite, cutover runbook, DESIGN/README/AGENTS rewrite.
 - [ ] P18: Cut over on instantfill-vm from the SSH owner to aswapd and decommission the old owner.
 - [ ] P19: Delete `aswapd import` and the shadow cross-check after the rollback window.
+- [ ] P20: Orchestration core: fleet `assign` with load spreading and the gate queue with per-kind spacing.
+- [ ] P21: aswapd orchestrator: session registry, evidence confirmation, account blocks, paced fan-out through the fleet gate, proactive moves, degraded-mode reconciliation; two-host orchestration tests.
