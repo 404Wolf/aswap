@@ -113,8 +113,9 @@ pub enum Hold {
     },
 }
 
+// Verbatim from the current binary's reset guard: never shorten this list.
 const MONEY_PREFIXES: &[&str] = &[
-    "buy", "purchas", "pay", "paid", "bill", "charg", "invoice", "price", "pric", "cost", "upgrad",
+    "purchas", "pay", "paid", "bill", "invoic", "upgrad", "buy", "bought", "charg", "pric", "cost",
     "subscri", "credit", "checkout", "money", "refund", "topup", "spend", "overage", "reserve",
 ];
 const MONEY_WORDS: &[&str] = &["fee", "fees", "usd", "eur", "gbp", "card"];

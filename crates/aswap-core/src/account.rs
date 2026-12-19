@@ -82,7 +82,9 @@ fn opaque(id: &str, max: usize) -> Result<(), IdError> {
 }
 
 /// An account's stable id (the hub assigns a UUID). Local directories are
-/// keyed by it, so a rename never moves anything.
+/// keyed by it, so a rename never moves anything: it is therefore a safe
+/// path component, ASCII letters, digits and `-` only, starting with a
+/// letter or digit (never `.`, `..` or a separator).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AccountId(String);
@@ -91,6 +93,11 @@ impl AccountId {
     pub fn new(id: impl Into<String>) -> Result<Self, IdError> {
         let id = id.into();
         opaque(&id, Self::MAX)?;
+        let ok = id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric());
+        if !ok {
+            return Err(IdError::Character);
+        }
         Ok(Self(id))
     }
     pub fn as_str(&self) -> &str {
@@ -185,7 +192,13 @@ mod tests {
     #[test]
     fn account_ids_and_identity_hashes_are_opaque_safe_text() {
         assert!(AccountId::new("0b6f1c3e-1111-4222-8333-944455556666").is_ok());
-        assert_eq!(AccountId::new("a/b"), Err(IdError::Character));
+        for bad in [
+            "a/b", ".", "..", ".hidden", "a.b", "-x", "a_b", "a:b", "a b", "a\\b",
+        ] {
+            assert_eq!(AccountId::new(bad), Err(IdError::Character), "{bad}");
+        }
+        assert!(AccountId::new("A-1").is_ok());
+        assert!(serde_json::from_str::<AccountId>("\"..\"").is_err());
         assert_eq!(AccountId::new("a".repeat(65)), Err(IdError::TooLong));
         assert!(IdentityHash::new("sha256:abc").is_ok());
         assert_eq!(IdentityHash::new("x y"), Err(IdError::Character));

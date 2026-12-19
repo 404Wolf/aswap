@@ -159,8 +159,9 @@ pub struct Ledger {
     pub halted: bool,
 }
 impl Ledger {
-    /// Records an identity's outcome; a [`SendResult`] that gives up or
-    /// halts sets that too.
+    /// Records an identity's outcome; [`Outcome::Refused`] also halts the
+    /// keeper. A [`SendResult`] with `give_up` needs a separate
+    /// [`Ledger::give_up`] call.
     pub fn record(&mut self, identity: &IdentityHash, outcome: Outcome) {
         let entry = self.identities.entry(identity.clone()).or_default();
         entry.last = Some(outcome);
@@ -168,6 +169,7 @@ impl Ledger {
             self.halted = true;
         }
     }
+    /// Stops prompting this identity until the keeper is turned off.
     pub fn give_up(&mut self, identity: &IdentityHash) {
         self.identities.entry(identity.clone()).or_default().gave_up = true;
     }
@@ -185,8 +187,9 @@ pub fn window_active(usage: &Usage, window: &str, at: u64) -> Option<bool> {
 
 /// Plans one run over the kind's accounts. Every identity checked (not
 /// skipped) has its day and time taken in `ledger` now, whatever happens
-/// next. Within one identity, an account with a login goes first, then by
-/// label.
+/// next: even an identity a halt later in the run stops before it is read
+/// or sent waits for the next day. Within one identity, an account with a
+/// login goes first, then by label.
 pub fn decide(
     settings: &Settings,
     ledger: &mut Ledger,

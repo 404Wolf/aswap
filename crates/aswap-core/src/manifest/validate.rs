@@ -46,7 +46,8 @@ fn home_path(path: &str) -> bool {
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
-/// A JSON pointer (RFC 6901): empty or `/`-separated, `~` only as `~0`/`~1`.
+/// A non-empty JSON pointer (RFC 6901): starts with `/`, `~` only as
+/// `~0`/`~1`. (The empty whole-document pointer is not useful here.)
 fn json_pointer(pointer: &str) -> bool {
     pointer.starts_with('/') && {
         let bytes = pointer.as_bytes();

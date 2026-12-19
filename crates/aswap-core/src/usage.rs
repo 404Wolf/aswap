@@ -14,7 +14,10 @@ pub const STALE_AFTER: u64 = 600;
 /// One quota window as a usage screen shows it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window {
-    /// The kind parser's canonical name, e.g. `session` or `weekly`.
+    /// The kind parser's canonical name, e.g. `session` or `weekly`. Names
+    /// are unique within one reading and stable across readings: unverified
+    /// limits are matched by name. The account-wide weekly window is named
+    /// `weekly`; other weekly windows (per model) get their own names.
     pub name: String,
     /// Percentage points used, 0 to 100.
     pub used_percent: f64,
@@ -73,7 +76,8 @@ impl ResetCredit {
     }
 }
 
-/// One parsed usage screen.
+/// One parsed usage screen. Parsers produce readings that pass
+/// [`Usage::check`] (the window-name contract on [`Window::name`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub windows: Vec<Window>,
@@ -87,7 +91,50 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<Vec<ResetCredit>>,
 }
+/// Why a parsed reading breaks the parser contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageError {
+    /// A window without a name.
+    EmptyName,
+    /// Two windows with the same name.
+    DuplicateName,
+    /// A percentage that is not a number from 0 to 100.
+    Percent,
+    /// A window named `weekly` whose duration is not a week.
+    WeeklyDuration,
+}
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EmptyName => "window without a name",
+            Self::DuplicateName => "duplicate window name",
+            Self::Percent => "percentage outside 0 to 100",
+            Self::WeeklyDuration => "window named weekly is not a week long",
+        })
+    }
+}
+impl std::error::Error for UsageError {}
+
 impl Usage {
+    /// Checks the parser contract: every window named, names unique,
+    /// percentages from 0 to 100, and `weekly` (if present) a week long.
+    pub fn check(&self) -> Result<(), UsageError> {
+        for (i, w) in self.windows.iter().enumerate() {
+            if w.name.is_empty() {
+                return Err(UsageError::EmptyName);
+            }
+            if self.windows[..i].iter().any(|other| other.name == w.name) {
+                return Err(UsageError::DuplicateName);
+            }
+            if !(0.0..=100.0).contains(&w.used_percent) {
+                return Err(UsageError::Percent);
+            }
+            if w.name == "weekly" && w.duration_minutes != Some(WEEK_MINUTES) {
+                return Err(UsageError::WeeklyDuration);
+            }
+        }
+        Ok(())
+    }
     /// The highest use across windows; none once any window has passed its
     /// reset (a reset makes the observation obsolete, not evidence of room).
     pub fn used(&self, at: u64) -> Option<f64> {

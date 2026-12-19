@@ -368,6 +368,11 @@ fn money_wording_refuses_and_plain_reset_wording_passes() {
         "Charged to your card",
         "Subscribe for more",
         "€4",
+        "Bought more",
+        "Bought with your plan",
+        "Invoicing",
+        "See your invoice",
+        "Pricing",
     ] {
         assert!(mentions_money(text), "{text}");
     }

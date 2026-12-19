@@ -263,3 +263,30 @@ fn reset_credits_are_usable_only_while_available_and_unexpired() {
         assert!(!credit(status, None).usable(AT));
     }
 }
+
+#[test]
+fn readings_are_checked_against_the_parser_contract() {
+    let ok = usage(vec![
+        window("session", 0.0, None, 300),
+        weekly(100.0, Some(AT)),
+        window("weekly-model", 50.0, None, WEEK_MINUTES),
+    ]);
+    assert_eq!(ok.check(), Ok(()));
+    assert_eq!(Usage::default().check(), Ok(()));
+    let bad = |windows| usage(windows).check();
+    assert_eq!(
+        bad(vec![weekly(1.0, None), weekly(2.0, None)]),
+        Err(UsageError::DuplicateName)
+    );
+    assert_eq!(
+        bad(vec![window("", 1.0, None, 300)]),
+        Err(UsageError::EmptyName)
+    );
+    for p in [-0.1, 100.1, f64::NAN, f64::INFINITY] {
+        assert_eq!(bad(vec![weekly(p, None)]), Err(UsageError::Percent), "{p}");
+    }
+    assert_eq!(
+        bad(vec![window("weekly", 1.0, None, 300)]),
+        Err(UsageError::WeeklyDuration)
+    );
+}

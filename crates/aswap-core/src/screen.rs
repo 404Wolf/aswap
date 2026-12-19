@@ -106,8 +106,24 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
-    /// Ctrl and a lowercase ASCII letter.
-    Ctrl(char),
+    /// Ctrl and a letter; build it with [`Key::ctrl`].
+    Ctrl(CtrlLetter),
+}
+/// The letter of a Ctrl key: always a lowercase ASCII letter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CtrlLetter(u8);
+impl CtrlLetter {
+    pub fn get(self) -> char {
+        char::from(self.0)
+    }
+}
+impl Key {
+    /// Ctrl and `letter` (either case); none for anything but an ASCII letter.
+    pub fn ctrl(letter: char) -> Option<Self> {
+        letter
+            .is_ascii_alphabetic()
+            .then(|| Key::Ctrl(CtrlLetter(letter.to_ascii_lowercase() as u8)))
+    }
 }
 const NAMED: &[(&str, Key)] = &[
     ("Enter", Key::Enter),
@@ -144,7 +160,7 @@ impl std::str::FromStr for Key {
         }
         let mut letter = name.strip_prefix("Ctrl-").ok_or(UnknownKey)?.chars();
         match (letter.next(), letter.next()) {
-            (Some(c), None) if c.is_ascii_alphabetic() => Ok(Key::Ctrl(c.to_ascii_lowercase())),
+            (Some(c), None) => Key::ctrl(c).ok_or(UnknownKey),
             _ => Err(UnknownKey),
         }
     }
@@ -152,7 +168,7 @@ impl std::str::FromStr for Key {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Key::Ctrl(c) => write!(f, "Ctrl-{}", c.to_ascii_uppercase()),
+            Key::Ctrl(c) => write!(f, "Ctrl-{}", c.get().to_ascii_uppercase()),
             key => {
                 let name = NAMED.iter().find(|(_, k)| k == key).map_or("?", |(n, _)| n);
                 f.write_str(name)
@@ -220,13 +236,18 @@ mod tests {
             assert_eq!(name.parse::<Key>(), Ok(*key));
             assert_eq!(key.to_string(), *name);
         }
-        assert_eq!("Ctrl-C".parse::<Key>(), Ok(Key::Ctrl('c')));
-        assert_eq!(Key::Ctrl('c').to_string(), "Ctrl-C");
+        let ctrl_c = Key::ctrl('c').unwrap();
+        assert_eq!("Ctrl-C".parse::<Key>(), Ok(ctrl_c));
+        assert_eq!(Key::ctrl('C'), Some(ctrl_c));
+        assert_eq!(ctrl_c.to_string(), "Ctrl-C");
+        for bad in ['1', ' ', 'é', '-'] {
+            assert_eq!(Key::ctrl(bad), None, "{bad}");
+        }
         for bad in ["enter", "Ctrl-", "Ctrl-CC", "Ctrl-1", "F1", ""] {
             assert_eq!(bad.parse::<Key>(), Err(UnknownKey), "{bad}");
         }
         let keys: Vec<Key> = serde_json::from_str(r#"["Enter","Ctrl-D"]"#).unwrap();
-        assert_eq!(keys, [Key::Enter, Key::Ctrl('d')]);
+        assert_eq!(keys, [Key::Enter, Key::ctrl('d').unwrap()]);
         assert_eq!(
             serde_json::to_string(&keys).unwrap(),
             r#"["Enter","Ctrl-D"]"#
