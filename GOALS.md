@@ -156,3 +156,20 @@ Never edit the headline (line 1).
 - [x] Decide in a pure core: redeem only when every Codex account is out of weekly usage, on the account whose weekly window resets farthest away (then soonest credit expiry, then label); unknown usage, no credit, money wording, cooldown or a halt mean no reset.
 - [x] Redeem behind a port: persist the idempotency key first, re-read usage before and after, retry with backoff then give up until the next window, refuse and halt on payment wording, never on followers; record a capped log.
 - [x] Verify every selection path ranks by the soonest weekly reset for both providers, and expose `limit_blocked`/`blocked_until` in `aswap sessions --json`.
+
+## M20: aswapd hub, TUI usage reading and a modular core (docs/ASWAPD-DESIGN.md)
+- [x] Write the target design: crates, kind/harness manifests and traits, TokenStore + Postgres schema with per-host roles and sealing, aswapd lifecycle and harvesting, LISTEN/NOTIFY clients, failover, tests, cutover and phased plan.
+- [ ] P0: Cargo workspace skeleton with the current crate moved unchanged.
+- [ ] P1: Delete OAuth refresh and reqwest; add the no-HTTP guard (Cargo.lock, sources, binary strings); rewrite the AGENTS/CLAUDE rule.
+- [ ] P2: aswap-core: pure types, Screen, manifest schema, selection policy and reset decision.
+- [ ] P3: aswap-pty: PTY, process hygiene, vt100 screens, step driver and harness kinds.
+- [ ] P4: aswap-testkit: scripted fake provider TUI, temp homes/stores/Postgres, structure guards.
+- [ ] P5: Claude, Codex and agy account kinds: manifests, screen parsers, access-only transforms, synthetic golden screens.
+- [ ] P6: TokenStore/HubView with FileStore and PgStore: encryption, per-host sealing, roles, RLS, NOTIFY, NixOS module.
+- [ ] P7: aswapd: singleton, persistent TUI harnesses, usage polling, refresh-driven polls, token harvesting, requests, login/import.
+- [ ] P8: `aswap agent` and `aswap enroll`: hub mirror, view hand-out, outbox; status/list/waybar from the mirror.
+- [ ] P9: Client run/auto on the mirror behind kind traits; delete headless/RPC usage, agy renewal and per-store polling.
+- [ ] P10: Remove SSH sync and its Home Manager options; ship client and hub Nix modules.
+- [ ] P11: Codex reset redemption via the TUI, agy keeper in aswapd, Codex model cache harvest (as decided).
+- [ ] P12: End-to-end multi-host suite, shadow comparison script, cutover runbook, DESIGN/README rewrite.
+- [ ] P13: Cut over from the SSH owner to aswapd on instantfill-vm and decommission the old owner.
