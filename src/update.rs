@@ -652,6 +652,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn hex_decode(s: &str) -> std::result::Result<Vec<u8>, ()> {
     let s = s.trim();
     if !s.len().is_multiple_of(2) {
@@ -659,9 +660,9 @@ pub fn hex_decode(s: &str) -> std::result::Result<Vec<u8>, ()> {
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = from_hex_digit(pair[0])?;
-        let lo = from_hex_digit(pair[1])?;
+    for [hi, lo] in bytes.as_chunks::<2>().0 {
+        let hi = from_hex_digit(*hi)?;
+        let lo = from_hex_digit(*lo)?;
         out.push((hi << 4) | lo);
     }
     Ok(out)

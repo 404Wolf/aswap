@@ -1813,11 +1813,11 @@ pub fn choose<'a>(
     let (_, current_cache) = entries.iter().find(|(a, _)| a.label == current)?;
     let used = current_cache.used(at);
     let current_health = current_cache.health(at);
-    let exhausted = limited
-        || !settings.allows(current, pinned)
-        || current_cache.is_exhausted_or_unusable(at);
-    let stale_unpinned =
-        current_health == AccountHealth::Stale && pinned != Some(current) && current_cache.fetched_at > 0;
+    let exhausted =
+        limited || !settings.allows(current, pinned) || current_cache.is_exhausted_or_unusable(at);
+    let stale_unpinned = current_health == AccountHealth::Stale
+        && pinned != Some(current)
+        && current_cache.fetched_at > 0;
     if !exhausted
         && !stale_unpinned
         && (pinned == Some(current)
