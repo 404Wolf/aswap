@@ -14,7 +14,7 @@
 //!
 //! The goldens also round-trip: each decodes back to the same values.
 use aswap_core::usage::{CreditStatus, Credits, ReadError, ResetCredit, UnverifiedLimit};
-use aswap_core::{Account, AccountId, Cached, IdentityHash, KindId, Usage, Window};
+use aswap_core::{Account, AccountId, AccountState, Cached, IdentityHash, KindId, Usage, Window};
 use aswap_proto::hub::{
     self, Access, AccessCreds, FromHub, HeldAccess, HeldUsage, HubReply, HubRequest, Resync, ToHub,
 };

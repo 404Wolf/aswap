@@ -1,7 +1,7 @@
 //! Payloads shared by the local socket and the hub link (spec sections 7
 //! and 8). Times are Unix seconds; monotonic instants never cross a process.
 use crate::ids::{Generation, HostName, RunId, SessionId};
-use aswap_core::{Account, AccountId, Cached, KindId};
+use aswap_core::{Account, AccountId, AccountState, Cached, KindId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -207,17 +207,6 @@ pub struct UsageUpdate {
 pub struct Settings {
     pub version: u64,
     pub values: BTreeMap<String, serde_json::Value>,
-}
-
-/// An account's login state on the hub.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AccountState {
-    Active,
-    /// An `aswapd login` is in progress.
-    Login,
-    NeedsLogin,
-    Disabled,
 }
 
 /// One account as the hub lists it to a host (only accounts the host's

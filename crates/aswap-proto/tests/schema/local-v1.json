@@ -2,7 +2,7 @@
   "AccountState": [
     "active",
     "login",
-    "needs-login",
+    "needs_login",
     "disabled"
   ],
   "AgentReply": [
@@ -301,7 +301,7 @@
           "kind": "fake",
           "label": "label",
           "reserved": true,
-          "state": "needs-login"
+          "state": "needs_login"
         }
       ],
       "type": "accounts",
