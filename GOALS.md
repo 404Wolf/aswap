@@ -160,7 +160,7 @@ Never edit the headline (line 1).
 ## M20: aswapd hub, fleet switching, TUI usage reading, hot updates and a modular core (docs/ASWAPD-DESIGN.md)
 - [x] Write the target design (rev 2): crates, per-module port/rewrite, manifests and traits, TokenStore + Postgres schema with per-host roles and sealing, aswapd, Postgres data plane + Unix-socket control plane, hot handoff, tests incl. real TUIs, cutover and phased plan.
 - [x] Revision 3: fleet switch orchestration by aswapd, Noise hub link with private Postgres, feature-parity inventory.
-- [ ] P0: Cargo workspace skeleton with the current crate moved unchanged.
+- [x] P0: Cargo workspace skeleton with the current crate moved unchanged.
 - [ ] P1: Delete OAuth refresh, reqwest and the self-updater; add the no-HTTP guard; rewrite the AGENTS/CLAUDE rule.
 - [ ] P2: aswap-core: pure types, Screen, manifest schema, single-run selection, reset and keeper rules.
 - [ ] P3: aswap-pty: PTY, process hygiene, vt100 screens, step driver and harness kinds.
