@@ -3,7 +3,17 @@ name = "aswap-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "aswap token store and hub view"
+description = "aswap token store: TokenStore trait, FileStore, crypto at rest"
 publish = false
 
 [dependencies]
+aswap-core = { path = "../aswap-core" }
+base64.workspace = true
+fs2.workspace = true
+libc.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
