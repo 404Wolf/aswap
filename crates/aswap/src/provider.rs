@@ -239,14 +239,6 @@ pub fn add(store: &Store, provider: Provider, name: &str) -> Result<Account> {
     }
     store::private_dir(&target)?;
     let result = (|| {
-        // A pending login left under this label by an earlier account is stale.
-        crate::refresh::discard_pending(
-            store,
-            &Account {
-                provider,
-                label: name.to_owned(),
-            },
-        );
         store::atomic(&target.join(provider.auth_file()), &bytes)?;
         if provider == Provider::Claude {
             let path = global_config(&source, true)?;
@@ -291,7 +283,7 @@ pub fn switch(store: &Store, provider: Provider, name: &str, activate: bool) -> 
     let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         match switch_once(store, provider, name, activate) {
-            Err(Error(crate::refresh::BUSY)) if std::time::Instant::now() < end => {
+            Err(Error(crate::creds::BUSY)) if std::time::Instant::now() < end => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             result => return result,
@@ -326,7 +318,7 @@ fn tokens(provider: Provider, auth: &Value) -> (Option<&str>, Option<&str>) {
 }
 fn credential(provider: Provider, auth: &Value) -> Option<String> {
     let (refresh, access) = tokens(provider, auth);
-    Some(crate::refresh::bytes_hash(refresh.or(access)?.as_bytes()))
+    Some(crate::creds::bytes_hash(refresh.or(access)?.as_bytes()))
 }
 /// Bind both tokens, independent of JSON formatting and mutable metadata.
 pub(crate) fn credential_pair(provider: Provider, auth: &Value) -> Option<String> {
@@ -334,7 +326,7 @@ pub(crate) fn credential_pair(provider: Provider, auth: &Value) -> Option<String
     if pair == (None, None) {
         return None;
     }
-    Some(crate::refresh::bytes_hash(&serde_json::to_vec(&pair).ok()?))
+    Some(crate::creds::bytes_hash(&serde_json::to_vec(&pair).ok()?))
 }
 /// Native Codex OAuth access tokens embed their issue time. Expiry alone
 /// cannot order generations, and Claude's opaque access token has no such
@@ -378,7 +370,7 @@ impl Activation {
             && self.pair != credential_pair(provider, live)
             && issued > activated.max(base)
             && issued <= now
-            && crate::refresh::expires_at(provider, live).is_some_and(|expiry| expiry > now)
+            && crate::creds::expires_at(provider, live).is_some_and(|expiry| expiry > now)
     }
 }
 /// A live slot's identity: its auth file with the directory canonical.
@@ -520,18 +512,16 @@ fn preserve_live(
         // Under the store lock: only try (lock order; switch retries).
         let _refresh = store
             .try_refresh_lock(&account)?
-            .ok_or(Error(crate::refresh::BUSY))?;
+            .ok_or(Error(crate::creds::BUSY))?;
         let baseline = record.as_ref().and_then(|record| record.pair.as_ref());
-        let aliases = crate::refresh::aliases(store, &account)?;
-        let mut safe = !crate::refresh::pending_exists(store, &account);
+        let aliases = crate::creds::aliases(store, &account)?;
+        let mut safe = true;
         for alias in &aliases {
             let (saved, key) = stored(store, alias)?;
-            safe &= key == live_key
-                && credential_pair(provider, &saved).as_ref() == baseline
-                && !crate::refresh::pending_exists(store, alias);
+            safe &= key == live_key && credential_pair(provider, &saved).as_ref() == baseline;
         }
         if safe {
-            return crate::refresh::install_login(store, &account, &aliases, &current);
+            return crate::creds::install_login(store, &account, &aliases, &current);
         }
     }
     let restore = format!(
@@ -556,8 +546,8 @@ fn preserve_live(
 pub(crate) enum ViewLogin {
     /// It is the profile's login now.
     Installed,
-    /// Not saved yet (a token refresh or pending rotation holds the
-    /// account, or saving failed); the next sync tries again.
+    /// Not saved yet (a credential write holds the account, or saving
+    /// failed); the next sync tries again.
     Held(&'static str),
     /// Never saved: not provably this profile's account, or this host takes
     /// its logins from another.
@@ -565,14 +555,14 @@ pub(crate) enum ViewLogin {
 }
 /// A complete provider login in a launch view, as a native login writes
 /// it: one with a real refresh token. aswap's own launch copy never has
-/// one (Codex's is empty, Claude's holds [`crate::refresh::OWNER_MANAGED`]),
+/// one (Codex's is empty, Claude's holds [`crate::creds::OWNER_MANAGED`]),
 /// so a launch copy is never mistaken for a login.
 pub(crate) fn native_login(provider: Provider, auth: &Value) -> bool {
     if provider == Provider::Agy {
         return false;
     }
     let (refresh, access) = tokens(provider, auth);
-    access.is_some() && refresh.is_some_and(|r| r != crate::refresh::OWNER_MANAGED)
+    access.is_some() && refresh.is_some_and(|r| r != crate::creds::OWNER_MANAGED)
 }
 /// The profile login a view login would become: the profile's file with
 /// only the provider's own login replaced (Claude's MCP OAuth in the view
@@ -656,16 +646,11 @@ pub(crate) fn adopt_view_login(
     // Under the store lock: only try (lock order).
     let Some(_refresh) = store.try_refresh_lock(account)? else {
         return Ok(ViewLogin::Held(
-            "a token refresh of that account is running",
+            "a credential write of that account is running",
         ));
     };
-    let aliases = crate::refresh::aliases(store, account)?;
-    if crate::refresh::pending_exists(store, account)
-        || crate::refresh::require_clear_aliases(store, &aliases).is_err()
-    {
-        return Ok(ViewLogin::Held("that account has a rotation pending"));
-    }
-    if crate::refresh::install_login(store, account, &aliases, &next).is_err() {
+    let aliases = crate::creds::aliases(store, account)?;
+    if crate::creds::install_login(store, account, &aliases, &next).is_err() {
         return Ok(ViewLogin::Held("saving it failed"));
     }
     Ok(ViewLogin::Installed)
@@ -693,11 +678,10 @@ fn prune_backups(dir: &std::path::Path, keep: &std::path::Path, prefix: &str) {
     }
 }
 /// `aswap restore <provider> <label> --from <backup> [--force]`: install a
-/// backed-up live login as that account's login, as a refresh would. It
-/// must be the same account. Without `force` it refuses when a rotation is
-/// pending, or when the profile's login changed since the backup was made
-/// (it may be newer). The replaced login (and any pending copy) is backed
-/// up first (its directory is returned; None: the account already held
+/// backed-up live login as that account's login. It must be the same
+/// account. Without `force` it refuses when the profile's login changed
+/// since the backup was made (it may be newer). The replaced login is
+/// backed up first (its directory is returned; None: the account already held
 /// that login, nothing changed).
 pub fn restore(
     store: &Store,
@@ -727,10 +711,9 @@ pub fn restore(
     }
     let _refresh = store
         .try_refresh_lock(&account)?
-        .ok_or(Error(crate::refresh::BUSY))?;
-    let pending = crate::refresh::pending_exists(store, &account);
+        .ok_or(Error(crate::creds::BUSY))?;
     let saved_pair = credential_pair(provider, &saved);
-    if saved_pair.is_some() && credential_pair(provider, &backup) == saved_pair && !pending {
+    if saved_pair.is_some() && credential_pair(provider, &backup) == saved_pair {
         // Already that account's login: nothing to replace.
         return Ok((account, None));
     }
@@ -741,11 +724,6 @@ pub fn restore(
     } else {
         note.profile_credential == credential(provider, &saved)
     };
-    if !force && pending {
-        return Err(Error(
-            "that account has a pending rotated login (newer than the backup); --force replaces it (it is backed up first)",
-        ));
-    }
     if !force && !noted {
         return Err(Error(
             "this backup doesn't record the account's login when it was made (made before agy.9, or the account had none), so aswap can't tell which is newer; --force replaces it (it is backed up first)",
@@ -756,9 +734,8 @@ pub fn restore(
             "that account's login changed since the backup and may be newer; --force replaces it (it is backed up first)",
         ));
     }
-    let aliases = crate::refresh::aliases(store, &account)?;
-    crate::refresh::require_clear_aliases(store, &aliases)?;
-    // Back up what is replaced: the profile's login and any pending copy.
+    let aliases = crate::creds::aliases(store, &account)?;
+    // Back up what is replaced: the profile's login.
     let profile = store.profile(provider, label)?;
     let current = store::read_private(&profile.join(provider.auth_file()))?;
     let config: Option<Value> = store::json_read(&profile.join(".claude.json")).ok();
@@ -774,15 +751,7 @@ pub fn restore(
             profile_pair: saved_pair,
         },
     )?;
-    for (n, copy) in crate::refresh::pending_paths(store, &account)
-        .into_iter()
-        .filter(|p| p.exists())
-        .enumerate()
-    {
-        let bytes = store::read_private(&copy)?;
-        store::atomic(&replaced.join(format!("pending-{n}.json")), &bytes)?;
-    }
-    crate::refresh::install_login(store, &account, &aliases, &backup)?;
+    crate::creds::install_login(store, &account, &aliases, &backup)?;
     Ok((account, Some(replaced)))
 }
 /// What `aswap reauth` did.
@@ -841,7 +810,7 @@ fn short(key: &str) -> String {
 /// private directory, then installs the new login as that profile's,
 /// keeping its label, settings and history. A login of another account
 /// is refused unless `allow_different`. Running sessions of the account
-/// get the new login as a token refresh would hand it out.
+/// get the new login as any login install hands it out.
 pub fn reauth(
     store: &Store,
     provider: Provider,
@@ -972,9 +941,7 @@ pub fn reauth(
     }
     // Only the same account's aliases share its login.
     let aliases = if same {
-        let aliases = crate::refresh::aliases(store, &account)?;
-        crate::refresh::require_clear_aliases(store, &aliases)?;
-        aliases
+        crate::creds::aliases(store, &account)?
     } else {
         Vec::new()
     };
@@ -999,11 +966,10 @@ pub fn reauth(
         Provider::Claude => next["claudeAiOauth"] = login["claudeAiOauth"].clone(),
         _ => next = login,
     }
-    crate::refresh::forget_backoff(store, &account);
     // The login first, then its account fields. If those can't be written,
     // the replaced login goes back, so the profile never holds one
     // account's login under another's fields.
-    crate::refresh::install_login(store, &account, &aliases, &next)?;
+    crate::creds::install_login(store, &account, &aliases, &next)?;
     let fields = (|| -> Result<()> {
         if provider != Provider::Claude {
             return Ok(());
@@ -1020,11 +986,9 @@ pub fn reauth(
         store::json_write(&own_config, &merged)
     })();
     if let Err(error) = fields {
-        let _ = crate::refresh::install_login(store, &account, &aliases, &saved);
+        let _ = crate::creds::install_login(store, &account, &aliases, &saved);
         return Err(error);
     }
-    // Keyed by the account the profile names now.
-    crate::refresh::forget_backoff(store, &account);
     crate::usage::login_replaced(store, &account, same)?;
     Ok(Reauth {
         account,
@@ -1045,14 +1009,6 @@ pub fn activate_profile(store: &Store, account: &Account) -> Result<()> {
     require_native_credential_writes(store)?;
     let provider = account.provider;
     let profile = store.profile(provider, &account.label)?;
-    // A rotation of the incoming account saved only in its pending copy is
-    // installed first, so activation never puts the revoked login live.
-    {
-        let _refresh = store
-            .try_refresh_lock(account)?
-            .ok_or(Error(crate::refresh::BUSY))?;
-        crate::refresh::recover_pending(store, account)?;
-    }
     let bytes = store::read_private(&profile.join(provider.auth_file()))?;
     validate_auth(provider, &bytes)?;
     let dest = store.provider_home(provider)?;
@@ -1155,8 +1111,6 @@ pub fn remove(store: &Store, provider: Provider, name: &str) -> Result<Vec<Strin
         settings.reserved.retain(|label| label != name);
     }
     store.save(&state)?;
-    // Including the copy under $XDG_RUNTIME_DIR, a refresh-capable login.
-    crate::refresh::discard_pending(store, &account);
     if profile.exists() {
         std::fs::remove_dir_all(profile).safe("cannot remove private profile")?;
     }

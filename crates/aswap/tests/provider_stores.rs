@@ -189,12 +189,12 @@ fn the_legacy_fence_survives_missing_and_alternate_config() {
     let preexisting = aswap::store::Store::open(root.clone()).unwrap();
     assert!(!preexisting.legacy_compatibility());
 
-    let pending = "data/aswap/profiles/codex/work/auth.json.pending";
-    t.write(pending, "synthetic pending sidecar");
+    // Admission validates the state before it makes the opt-in durable.
+    t.write("data/aswap/state.json", "{broken");
     let refused = t.native(&["list", "agy"]).output().unwrap();
     assert!(!refused.status.success());
     assert!(!marker.exists(), "a failed admission persisted a marker");
-    fs::remove_file(t.path(pending)).unwrap();
+    t.write("data/aswap/state.json", LEGACY_STATE);
     assert_eq!(providers(&t.cli(&["list", "agy"])), ["agy"]);
     assert!(marker.is_file());
     assert!(preexisting.legacy_compatibility());
