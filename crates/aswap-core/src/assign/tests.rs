@@ -219,15 +219,20 @@ fn pinned_launches_start_on_their_pin() {
 
 #[test]
 fn a_pinned_launch_carries_load_for_later_runs() {
-    // The pinned launch lands on B first (fewest choices), so the next
-    // launch sees B debited and takes C.
-    let pool = vec![pool("b", 10.0), pool("c", 15.0)];
-    let mut pinned = run(1, None);
-    pinned.mode = Mode::Pinned(id("b"));
-    pinned.rejected.insert(id("c"));
-    let plan = assign(&[run(2, None), pinned], &pool, &headroom(), AT);
-    assert_eq!(to(&plan, 1).as_deref(), Some("b"));
-    assert_eq!(to(&plan, 2).as_deref(), Some("c"));
+    // The pinned launch is placed first (one destination), whatever the
+    // input order, so the auto launch sees B debited to 20 and takes C.
+    let fleet = vec![pool("b", 10.0), pool("c", 15.0)];
+    for mode in [Mode::Pinned(id("b")), Mode::PinnedAuto(id("b"))] {
+        let mut pinned = run(1, None);
+        pinned.mode = mode;
+        let plan = assign(&[run(2, None), pinned], &fleet, &headroom(), AT);
+        assert_eq!(plan.steps[0].run, 1);
+        assert_eq!(to(&plan, 1).as_deref(), Some("b"));
+        assert_eq!(to(&plan, 2).as_deref(), Some("c"));
+        // The trace shows what the pin looked like when it was placed.
+        assert_eq!(plan.steps[0].eligible.len(), 2);
+        assert_eq!(plan.steps[0].eligible[0].debited, Some(10.0));
+    }
 }
 
 #[test]
@@ -574,7 +579,20 @@ fn property_no_account_gets_more_than_its_share() {
         }
         let runs: Vec<Run<u32>> = (0..1 + rng.below(12) as u32)
             .map(|n| {
-                let mut r = run(n, Some("src"));
+                // A quarter are launches pinned to a random account.
+                let mut r = match rng.below(8) {
+                    0 | 1 => {
+                        let mut r = run(n, None);
+                        let pin = id(&format!("p{}", rng.below(accounts as u64)));
+                        r.mode = if rng.below(2) == 0 {
+                            Mode::Pinned(pin)
+                        } else {
+                            Mode::PinnedAuto(pin)
+                        };
+                        r
+                    }
+                    _ => run(n, Some("src")),
+                };
                 for i in 0..accounts {
                     if rng.below(5) == 0 {
                         r.rejected.insert(id(&format!("p{i}")));
@@ -595,11 +613,20 @@ fn property_no_account_gets_more_than_its_share() {
         for p in &pool_ {
             *load.entry(key(&p.account.id)).or_default() += p.load;
         }
+        // Pinned launches that took their pin are placed before any
+        // ranked move; the share holds for the ranked ones.
         let mut last: BTreeMap<String, (AccountId, &Step<u32>)> = BTreeMap::new();
+        let mut ranked_yet = false;
         for s in &plan.steps {
             if let Outcome::Move { to, .. } = &s.outcome {
                 *load.get_mut(&key(to)).unwrap() += 1;
-                last.insert(key(to), (to.clone(), s));
+                let r = runs.iter().find(|r| r.id == s.run).unwrap();
+                if r.account.is_none() && r.mode.pin() == Some(to) {
+                    assert!(!ranked_yet, "case {case}: a pin placed after a ranked move");
+                } else {
+                    ranked_yet = true;
+                    last.insert(key(to), (to.clone(), s));
+                }
             }
         }
         for (k, (a, step)) in &last {
@@ -624,7 +651,7 @@ fn property_no_account_gets_more_than_its_share() {
         for s in &plan.steps {
             let r = runs.iter().find(|r| r.id == s.run).unwrap();
             match &s.outcome {
-                Outcome::Wait => assert!(
+                Outcome::Wait if !matches!(r.mode, Mode::Pinned(_)) => assert!(
                     s.eligible.iter().all(|c| c.used.unwrap() >= 100.0),
                     "case {case}"
                 ),

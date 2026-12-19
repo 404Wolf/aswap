@@ -170,13 +170,15 @@ pub enum Mode {
     /// Any allowed account.
     Auto,
     /// `--account X` without `--auto`: launched on X, then told, never
-    /// moved.
+    /// moved. A pinned launch (either mode) takes X whenever X is not
+    /// excluded, whatever its reading, like today's `--account X`.
     Pinned(AccountId),
     /// `--account X --auto`: starts on X (reserved or not) and moves.
     PinnedAuto(AccountId),
 }
 impl Mode {
-    fn pin(&self) -> Option<&AccountId> {
+    /// The account the run is pinned to, if any.
+    pub fn pin(&self) -> Option<&AccountId> {
         match self {
             Self::Auto => None,
             Self::Pinned(id) | Self::PinnedAuto(id) => Some(id),
@@ -355,59 +357,37 @@ pub fn assign<R: Clone>(
         }
         (eligible, excluded)
     };
-    let mut order: Vec<(usize, Vec<usize>, Excluded)> = runs
+    let mut order: Vec<(usize, Vec<usize>, Excluded, Option<usize>)> = runs
         .iter()
         .enumerate()
         .map(|(i, run)| {
             let (eligible, excluded) = candidates(run);
-            (i, eligible, excluded)
+            // A launch pinned to an eligible account: its one destination.
+            let pin = run
+                .mode
+                .pin()
+                .filter(|_| run.account.is_none())
+                .and_then(|pin| eligible.iter().position(|&k| &pool[k].account.id == pin));
+            (i, eligible, excluded, pin)
         })
         .collect();
-    // Most constrained first; the sort is stable, so ties keep input order.
-    order.sort_by_key(|(_, eligible, _)| eligible.len());
+    // Most constrained first: a run that is never moved (pinned without
+    // `--auto`, unless launching on its pin) has no choice, a pinned launch
+    // exactly one (ahead of other one-choice runs, so they see its load),
+    // any other run as many as are eligible. The sort is stable, so ties
+    // keep input order.
+    order.sort_by_key(|(i, eligible, _, pin)| {
+        let run = &runs[*i];
+        match (pin, &run.mode) {
+            (Some(_), _) => (1, false),
+            (None, Mode::Pinned(_)) => (0, false),
+            (None, _) => (eligible.len(), true),
+        }
+    });
 
     let mut steps = Vec::with_capacity(runs.len());
-    for (i, eligible, excluded) in order {
+    for (i, eligible, excluded, pin) in order {
         let run = &runs[i];
-        let pinned_launch = run
-            .mode
-            .pin()
-            .filter(|_| run.account.is_none())
-            .and_then(|pin| {
-                eligible
-                    .iter()
-                    .copied()
-                    .find(|&k| &pool[k].account.id == pin)
-            });
-        if let Some(k) = pinned_launch {
-            let target = &pool[k];
-            *load.entry(target.load_key()).or_default() += 1;
-            steps.push(Step {
-                run: run.id.clone(),
-                outcome: Outcome::Move {
-                    to: target.account.id.clone(),
-                    last_resort: false,
-                },
-                eligible: Vec::new(),
-                excluded,
-            });
-            continue;
-        }
-        if matches!(run.mode, Mode::Pinned(_)) {
-            // Told when running; a launch whose pin is excluded waits.
-            let outcome = if run.account.is_some() {
-                Outcome::Told
-            } else {
-                Outcome::Wait
-            };
-            steps.push(Step {
-                run: run.id.clone(),
-                outcome,
-                eligible: Vec::new(),
-                excluded,
-            });
-            continue;
-        }
         let s = settings
             .get(&run.kind)
             .copied()
@@ -429,6 +409,35 @@ pub fn assign<R: Clone>(
                 }
             })
             .collect();
+        if let Some(k) = pin {
+            let target = &pool[eligible[k]];
+            *load.entry(target.load_key()).or_default() += 1;
+            steps.push(Step {
+                run: run.id.clone(),
+                outcome: Outcome::Move {
+                    to: target.account.id.clone(),
+                    last_resort: false,
+                },
+                eligible: scored,
+                excluded,
+            });
+            continue;
+        }
+        if matches!(run.mode, Mode::Pinned(_)) {
+            // Told when running; a launch whose pin is excluded waits.
+            let outcome = if run.account.is_some() {
+                Outcome::Told
+            } else {
+                Outcome::Wait
+            };
+            steps.push(Step {
+                run: run.id.clone(),
+                outcome,
+                eligible: scored,
+                excluded,
+            });
+            continue;
+        }
         let raw: Vec<Candidate> = scored
             .iter()
             .map(|c| Candidate {
