@@ -12,14 +12,14 @@ pub mod file;
 mod lease;
 mod types;
 
-pub use aswap_core::Secret;
+pub use aswap_core::{AccountState, Secret};
 pub use crypto::MasterKey;
 pub use error::{Error, Result};
 pub use file::FileStore;
 pub use lease::{DaemonLease, LeaseGuard};
 pub use types::{
-    AccountRow, AccountSpec, AccountState, Block, Code, DaemonRow, Event, Generation, HostName,
-    HostPolicy, HostRow, SealedRow, Settings, UsageRow,
+    AccountRow, AccountSpec, Block, Code, DaemonRow, Event, Generation, HostName, HostPolicy,
+    HostRow, SealedRow, Settings, UsageRow,
 };
 
 use aswap_core::AccountId;

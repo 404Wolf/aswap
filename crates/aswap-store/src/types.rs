@@ -1,7 +1,7 @@
 //! The store's data model: schema v1 (docs/ASWAPD-DESIGN.md, section 5) as
 //! Rust rows. Times are Unix seconds.
 use crate::{Error, Result};
-use aswap_core::{Account, AccountId, IdentityHash, KindId, ReadError, Usage};
+use aswap_core::{Account, AccountId, AccountState, IdentityHash, KindId, ReadError, Usage};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -109,35 +109,6 @@ impl From<HostName> for String {
 impl fmt::Display for HostName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-/// An account's lifecycle state (`aswap_accounts.state`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountState {
-    Active,
-    /// A login flow is running (`aswapd login`).
-    Login,
-    NeedsLogin,
-    Disabled,
-}
-impl AccountState {
-    pub const ALL: [Self; 4] = [Self::Active, Self::Login, Self::NeedsLogin, Self::Disabled];
-    /// The schema's text for this state.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Login => "login",
-            Self::NeedsLogin => "needs_login",
-            Self::Disabled => "disabled",
-        }
-    }
-    pub fn parse(text: &str) -> Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|s| s.as_str() == text)
-            .ok_or(Error::Corrupt)
     }
 }
 
