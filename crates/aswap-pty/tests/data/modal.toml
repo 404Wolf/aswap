@@ -1,0 +1,7 @@
+# A modal no dialog rule knows: the harness never becomes ready.
+name = "modal"
+start = "modal"
+
+[states.modal]
+screen = "Something new happened. Continue? (y/n)"
+on = [{ input = "y", goto = "modal" }]

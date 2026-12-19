@@ -1,0 +1,10 @@
+# A TUI that starts logged out.
+name = "login"
+start = "boot"
+
+[states.boot]
+screen = "Synthetic TUI"
+after = { ms = 30, goto = "login" }
+
+[states.login]
+screen = "Welcome\nSelect login method\n> 1. Browser"

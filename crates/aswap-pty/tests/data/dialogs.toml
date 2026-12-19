@@ -1,0 +1,36 @@
+# Two start-up dialogs, then an idle prompt with a usage screen. The theme
+# dialog has a line that looks like the ready prompt: dialogs come first.
+name = "dialogs"
+start = "boot"
+
+[states.boot]
+screen = "Synthetic TUI\nstarting..."
+after = { ms = 30, goto = "trust" }
+
+[states.trust]
+screen = "Trust this folder?\n  1. Yes\n  2. No"
+on = [{ input = "\r", goto = "theme" }]
+
+[states.theme]
+screen = "Pick a theme\n> Light\n  Dark"
+on = [{ input = "\u001b[B\r", goto = "idle" }]
+
+[states.idle]
+screen = "Synthetic TUI\n\n> "
+on = [
+  { input = "/usage\r", goto = "usage" },
+  { input = "/relogin\r", goto = "login" },
+  { input = "/hang\r", goto = "hung" },
+  { input = "/quit\r", effects = [{ kind = "exit", code = 0 }] },
+]
+
+[states.usage]
+screen = "Usage (synthetic)\n  Current week   42% used\nEsc to close"
+on = [{ input = "\u001b", goto = "idle" }]
+
+[states.login]
+screen = "Your session ended. Please log in"
+
+[states.hung]
+screen = "Working..."
+on = [{ input = "\u001b", goto = "idle" }]

@@ -1,0 +1,58 @@
+# A synthetic kind for aswap-pty's tests, played by the testkit's fake-tui
+# with the scenarios next to this file. No real provider.
+[kind]
+id = "fake"
+binary = "fake-tui"
+binary_env = "ASWAP_FAKE_BIN"
+versions = ">=1.2.3"
+
+[home]
+env = "FAKE_CONFIG_DIR"
+credentials = [".credentials.json"]
+account_config = { file = ".fake.json", private_keys = [
+  "account", "userId" ], private_prefixes = ["account", "auth"] }
+shared = "rest"
+
+[credentials]
+access_only = "fake-sentinel"
+expiry = { pointer = "/fakeOauth/expiresAt", unit = "ms" }
+identity = ["/account/uuid", "/account/orgUuid"]
+refresh_lead_s = 240
+
+[harness]
+kind = "tui-pty"
+env = { FAKE_NO_UPDATES = "1" }
+size = [160, 50]
+lifecycle = "persistent"
+recycle_after_s = 21600
+ready = { any = ['(?m)^\s*>\s'], timeout_s = 10 }
+login_required = ['Select login method', 'Please log in']
+dialogs = [
+  { match = 'Trust this folder\?', keys = ["Enter"] },
+  { match = 'Pick a theme',        keys = ["Down", "Enter"] },
+]
+
+[usage]
+steps = [ { type = "/usage" }, { key = "Enter" },
+          { wait = '(?i)current week', timeout_s = 10 } ]
+dismiss = ["Escape"]
+parser = "fake-usage-v1"
+interval_s = 900
+floor_s = 300
+
+[run]
+new_session = ["--session-id", "{session}"]
+resume = ["--resume", "{session}"]
+limit_screen = "fake-limit-v1"
+idle = { any = ['(?m)^\s*>\s*$'], quiet_s = 5 }
+transcripts = "projects/*/{session}.jsonl"
+switch_interval_s = 5
+
+[actions.redeem_reset]
+steps = [ { type = "/usage" }, { wait = 'Redeem reset', timeout_s = 30 } ]
+dismiss = ["Escape", "Escape"]
+parser = "fake-credits-v1"
+
+[actions.keeper]
+steps = [ { type = "hi" }, { key = "Enter" }, { wait = '(?m)^\s*>\s*$', timeout_s = 120 } ]
+window = "fake-weekly"

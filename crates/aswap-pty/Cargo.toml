@@ -7,3 +7,13 @@ description = "aswap OS layer: PTY, process hygiene, vt100 screens and exec hand
 publish = false
 
 [dependencies]
+aswap-core = { path = "../aswap-core" }
+libc.workspace = true
+serde.workspace = true
+vt100.workspace = true
+
+[dev-dependencies]
+aswap-testkit = { path = "../aswap-testkit" }
+regex.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

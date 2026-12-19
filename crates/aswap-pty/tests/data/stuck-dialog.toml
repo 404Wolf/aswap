@@ -1,0 +1,7 @@
+# A known dialog that ignores its keys.
+name = "stuck-dialog"
+start = "trust"
+
+[states.trust]
+screen = "Trust this folder?"
+on = [{ input = "\r" }]

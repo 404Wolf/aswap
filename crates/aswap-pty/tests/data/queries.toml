@@ -1,0 +1,11 @@
+# Asks the terminal for the cursor position and waits for the answer
+# (CSI row ; col R) before it shows its prompt.
+name = "queries"
+start = "ask"
+
+[states.ask]
+screen = "asking\u001b[6n"
+on = [{ input = "R", goto = "answered" }]
+
+[states.answered]
+screen = "answered\n> "
