@@ -8,13 +8,14 @@ use aswap_proto::local::{
     AgentReply, AgentRequest, FromAgent, Greeting, Hello, Role, RunReply, RunRequest, ToAgent,
 };
 use aswap_proto::socket::{
-    CliRequest, Client, ClientConfig, ClientEvent, CloseReason, ConnId, Event, Server,
-    ServerConfig, SocketError, bind, euid,
+    CliRequest, Client, ClientConfig, ClientEvent, CloseReason, ConnId, Event, Platform, Server,
+    ServerConfig, SocketError, bind, euid, socket_path_for,
 };
 use aswap_proto::types::{
     Block, BlockReason, ErrorCode, LaunchConstraints, RunMode, RunPhase, RunState,
 };
 use aswap_proto::{Generation, LOCAL_PROTOCOL, Protocol, RequestId, RunId};
+use aswap_testkit::TempHome;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -55,16 +56,24 @@ fn block() -> FromAgent {
 }
 
 struct Rig {
-    _dir: tempfile::TempDir,
+    home: TempHome,
     path: PathBuf,
     clock: ManualClock,
 }
 impl Rig {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("aswap").join("agent.sock");
+        let home = TempHome::new().unwrap();
+        // Where the agent puts it: under the (temporary) XDG_RUNTIME_DIR.
+        let runtime = home.runtime().into_os_string();
+        let path = socket_path_for(
+            Platform::Linux,
+            |var| (var == "XDG_RUNTIME_DIR").then(|| runtime.clone()),
+            euid(),
+        )
+        .unwrap();
+        assert_eq!(path, home.runtime().join("aswap/agent.sock"));
         Self {
-            _dir: dir,
+            home,
             path,
             clock: ManualClock::new(MonoTime::from_millis(1_000_000)),
         }
@@ -189,8 +198,7 @@ fn the_socket_is_0600_in_a_0700_dir_and_one_agent_owns_it() {
     let _again = rig.server();
 
     // A loose directory is tightened; a file in the socket's place is left.
-    let dir = tempfile::tempdir().unwrap();
-    let loose = dir.path().join("loose");
+    let loose = rig.home.root().join("loose");
     std::fs::create_dir(&loose).unwrap();
     std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
     let sock = loose.join("agent.sock");
@@ -198,7 +206,7 @@ fn the_socket_is_0600_in_a_0700_dir_and_one_agent_owns_it() {
     assert_eq!(bind(&sock).err(), Some(SocketError::NotASocket));
     assert_eq!(mode(&loose), 0o700);
     // A symlink as the directory is refused.
-    let link = dir.path().join("link");
+    let link = rig.home.root().join("link");
     std::os::unix::fs::symlink(&loose, &link).unwrap();
     assert_eq!(
         bind(&link.join("agent.sock")).err(),
@@ -341,8 +349,7 @@ fn another_protocol_is_told_ours_and_closed() {
     assert!(rest.is_empty(), "closed after the mismatch");
 
     // A client told of a mismatch reports it and retries later.
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agent.sock");
+    let path = rig.home.dir("fake-agent").unwrap().join("agent.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let mut client = Client::with_clock(
         &path,

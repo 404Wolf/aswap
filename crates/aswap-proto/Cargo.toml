@@ -13,4 +13,4 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+aswap-testkit = { path = "../aswap-testkit" }
