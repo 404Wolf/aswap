@@ -3,8 +3,9 @@
 //! 1. Provider names appear only in `crates/aswap-kinds` and in test data.
 //!    Every text file under `crates/` is scanned (Rust, manifests, data
 //!    pulled in with `include_str!`, SQL, docs). Test data is a non-Rust
-//!    file under an explicit test-data directory ([`TEST_DATA_DIRS`], or a
-//!    directory named `golden*`), plus the guard's own name list
+//!    file under an explicit test-data directory directly below a crate
+//!    root ([`TEST_DATA_DIRS`], or `golden*`; never under `src/`), plus the
+//!    guard's own name list
 //!    ([`NAME_LIST`]). Rust test code is not test data and is checked.
 //! 2. No Rust source file is over [`MAX_LINES`] lines.
 //!
@@ -37,7 +38,8 @@ pub const MAX_LINES: usize = 1000;
 /// The one crate allowed to name a provider.
 pub const KINDS_CRATE: &str = "aswap-kinds";
 
-/// Directories whose non-Rust files are test data, at any depth.
+/// Directories whose non-Rust files are test data, when they sit directly
+/// under a crate root (`crates/<crate>/tests/...`), at any depth below.
 pub const TEST_DATA_DIRS: &[&str] = &["tests", "scenarios", "fixtures", "testdata", "snapshots"];
 
 /// The guard's provider-name list, relative to the workspace root.
@@ -131,13 +133,14 @@ pub fn is_test_data(relative: &Path) -> bool {
     if relative == Path::new(NAME_LIST) {
         return true;
     }
-    let Some(dirs) = relative.parent() else {
+    // Only `crates/<crate>/<test-data dir>/...`: a directory of that name
+    // under `src/` may hold data that production code `include_str!`s.
+    let parts: Vec<_> = relative.components().map(|c| c.as_os_str()).collect();
+    if parts.len() < 4 || parts[0] != "crates" {
         return false;
-    };
-    dirs.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy();
-        TEST_DATA_DIRS.contains(&name.as_ref()) || name.starts_with("golden")
-    })
+    }
+    let dir = parts[2].to_string_lossy();
+    TEST_DATA_DIRS.contains(&dir.as_ref()) || dir.starts_with("golden")
 }
 
 fn in_kinds_crate(relative: &Path) -> bool {
@@ -320,6 +323,9 @@ mod tests {
         assert!(is_test_data(Path::new("crates/x/golden-screens/a.screen")));
         assert!(is_test_data(Path::new(NAME_LIST)));
         assert!(!is_test_data(Path::new("crates/x/src/data.toml")));
+        assert!(!is_test_data(Path::new("crates/x/src/fixtures/a.toml")));
+        assert!(!is_test_data(Path::new("crates/x/src/tests/a.json")));
+        assert!(!is_test_data(Path::new("crates/x/tests")));
         assert!(!is_test_data(Path::new("crates/x/README.md")));
         assert!(!is_test_data(Path::new("crates/x/guards/other.txt")));
     }

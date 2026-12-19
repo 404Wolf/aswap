@@ -8,9 +8,15 @@
 //!
 //! The server is spawned from a dedicated keeper thread that lives as long
 //! as the `TempPg`, because `PR_SET_PDEATHSIG` fires when the *thread* that
-//! forked exits. So a `TempPg` may be shared between tests (for example in
-//! a `static OnceLock`): it survives the test thread that created it, and
-//! still dies with the test process (the keeper thread ends with it).
+//! forked exits. So a `TempPg` may be shared between tests: it survives the
+//! test thread that created it, and still dies with the test process (the
+//! keeper thread ends with it).
+//!
+//! Statics are never dropped, so a `TempPg` left in a `static` leaks its
+//! temporary directory (data and socket) at process exit, although the
+//! server itself is killed. Share it as `static Mutex<Option<TempPg>>` and
+//! `take()` it in the last test that uses it, so `Drop` stops the server
+//! and removes the directory.
 //!
 //! When the binaries are missing, [`TempPg::start_or_skip`] prints a clear
 //! skip message and returns `None`, unless `ASWAP_TEST_REQUIRE_PG=1`
