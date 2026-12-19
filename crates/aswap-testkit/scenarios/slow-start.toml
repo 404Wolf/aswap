@@ -1,0 +1,8 @@
+# A TUI that prints nothing for a while after it starts.
+name = "slow-start"
+start = "ready"
+start_delay_ms = 300
+
+[states.ready]
+screen = "ready after a slow start\n> "
+on = [{ input = "/quit\r", effects = [{ kind = "exit", code = 0 }] }]

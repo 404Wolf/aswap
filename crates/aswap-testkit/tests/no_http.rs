@@ -34,16 +34,19 @@ const DENIED_CRATES: [&str; 14] = [
 ];
 
 /// Provider domains no source may address (`https?://` to any of them, or a
-/// subdomain).
-const PROVIDER_DOMAINS: [&str; 7] = [
-    "anthropic.com",
-    "claude.ai",
-    "claude.com",
-    "openai.com",
-    "chatgpt.com",
-    "google.com",
-    "googleapis.com",
-];
+/// subdomain). The list is test data so that this file names no provider
+/// (the structure guard keeps provider names to `aswap-kinds` and test data).
+const PROVIDER_DOMAINS_FILE: &str = include_str!("../testdata/no-http/provider-domains.txt");
+
+fn provider_domains() -> Vec<&'static str> {
+    let domains: Vec<_> = PROVIDER_DOMAINS_FILE
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert!(domains.len() >= 7, "the provider domain list is complete");
+    domains
+}
 
 /// Provider API paths, without a scheme: a URL assembled from parts still
 /// contains one of these.
@@ -394,7 +397,7 @@ fn provider_addresses(text: &str) -> Vec<String> {
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
                 .collect();
             let host = host.trim_end_matches('.');
-            if PROVIDER_DOMAINS
+            if provider_domains()
                 .iter()
                 .any(|d| host == *d || host.ends_with(&format!(".{d}")))
             {
@@ -410,24 +413,25 @@ fn provider_addresses(text: &str) -> Vec<String> {
     found
 }
 
-/// The one file that may name a provider host without a scheme: Codex's
-/// identity claims are JSON objects keyed by a URL, read through JSON
-/// pointers (`/https:~1~1api.openai.com~1auth`). Only that form is allowed.
+/// The one file that may name a provider host without a scheme: one
+/// provider's identity claims are JSON objects keyed by a URL, read through
+/// JSON pointers (`/https:~1~1api.<domain>~1auth`). Only that form is
+/// allowed.
 const CLAIM_KEY_FILE: &str = "crates/aswap/src/identity.rs";
 const CLAIM_KEY_PREFIX: &str = "https:~1~1";
 
-/// Provider host names without a scheme (`api.anthropic.com`, assembled into
-/// a URL elsewhere): a denied domain or a subdomain of one, as a whole
+/// Provider host names without a scheme (`api.<domain>`, assembled into a
+/// URL elsewhere): a denied domain or a subdomain of one, as a whole
 /// token. With `claim_keys`, a host inside a JSON-pointer claim key is
 /// allowed.
 fn bare_provider_hosts(text: &str, claim_keys: bool) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let host_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
     let mut found = Vec::new();
-    for domain in PROVIDER_DOMAINS {
+    for domain in provider_domains() {
         for (at, _) in lower.match_indices(domain) {
             let end = at + domain.len();
-            // `Claude.command` is no host: the token must end here.
+            // `Provider::Name.command` is no host: the token must end here.
             if lower[end..]
                 .chars()
                 .next()
@@ -541,54 +545,64 @@ fn the_built_binaries_contain_no_http_client() {
     }
 }
 
+/// The guard's self-test cases (`testdata/no-http/cases.toml`).
+#[derive(serde::Deserialize)]
+struct Cases {
+    address: Vec<AddressCase>,
+    host: Vec<HostCase>,
+    parse: ParseCase,
+}
+
+#[derive(serde::Deserialize)]
+struct AddressCase {
+    input: String,
+    found: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HostCase {
+    input: String,
+    claim_keys: bool,
+    found: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ParseCase {
+    shipped_addresses: Vec<String>,
+    shipped_contains: String,
+}
+
 #[test]
 fn the_guard_recognizes_what_it_forbids() {
-    let url = concat!("https://api.", "anthropic", ".com/v1");
-    assert_eq!(
-        provider_addresses(url),
-        [concat!("https://api.anthropic", ".com")]
-    );
-    assert_eq!(
-        provider_addresses(concat!("\"HTTPS://chatgpt", ".com\"")),
-        [concat!("https://chatgpt", ".com")]
-    );
-    assert!(provider_addresses("https://example.invalid/claude.ai").is_empty());
-    assert!(provider_addresses(concat!("https://notopenai", ".com")).is_empty());
-    let host = concat!("api.anthropic", ".com");
-    assert_eq!(
-        bare_provider_hosts(&format!("const HOST: &str = \"{host}\";"), false),
-        [host]
-    );
-    assert_eq!(
-        bare_provider_hosts(concat!("\"cloudcode-pa.googleapis", ".com/v1\""), false),
-        [concat!("cloudcode-pa.googleapis", ".com")]
-    );
-    assert!(bare_provider_hosts("Provider::Claude.command(profile)", false).is_empty());
-    assert!(bare_provider_hosts(concat!("notopenai", ".com"), false).is_empty());
-    let claim = concat!("\"/https:~1~1api.openai", ".com~1auth\"");
-    assert!(bare_provider_hosts(claim, true).is_empty());
-    assert_eq!(bare_provider_hosts(claim, false).len(), 1);
+    let cases: Cases = toml::from_str(include_str!("../testdata/no-http/cases.toml")).unwrap();
+    assert!(cases.address.len() >= 4 && cases.host.len() >= 6);
+    for case in &cases.address {
+        assert_eq!(
+            provider_addresses(&case.input),
+            case.found,
+            "{}",
+            case.input
+        );
+    }
+    for case in &cases.host {
+        assert_eq!(
+            bare_provider_hosts(&case.input, case.claim_keys),
+            case.found,
+            "{} (claim keys: {})",
+            case.input,
+            case.claim_keys
+        );
+    }
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let file = dir.join("sample.rs");
-    fs::write(
-        &file,
-        concat!(
-            "const A: &str = \"https://claude",
-            ".ai/x\";\n",
-            "#[cfg(test)]\nmod tests {\n    const B: &str = \"https://openai",
-            ".com/{\";\n    fn f<'a>(c: char) -> bool { c == '{' || c == '\\'' }\n",
-            "    const D: &[u8] = br#\"}\"#;\n}\n",
-            "#[cfg(test)]\n#[path = \"sample/data.rs\"]\nmod data;\n",
-            "#[cfg(test)]\nmod more;\n",
-            "const C: &str = \"after\";\n",
-        ),
-    )
-    .unwrap();
+    fs::write(&file, include_str!("../testdata/no-http/sample.rs.txt")).unwrap();
     let source = parse(&file);
-    assert!(source.shipped.contains(concat!("https://claude", ".ai/x")));
-    assert!(!source.shipped.contains("openai"));
-    assert!(source.shipped.contains("after"));
+    assert_eq!(
+        provider_addresses(&source.shipped),
+        cases.parse.shipped_addresses
+    );
+    assert!(source.shipped.contains(&cases.parse.shipped_contains));
     assert_eq!(
         source.test_modules,
         [dir.join("sample/data.rs"), dir.join("sample/more.rs")]

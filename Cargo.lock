@@ -118,8 +118,13 @@ version = "0.2.2-preview.agy.12"
 name = "aswap-testkit"
 version = "0.2.2-preview.agy.12"
 dependencies = [
+ "base64",
+ "libc",
+ "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -1,0 +1,59 @@
+# Self-test cases for crates/aswap-testkit/tests/no_http.rs: what the guard
+# must recognize and what it must let pass. Test data (synthetic strings).
+
+# provider_addresses(input) == found
+[[address]]
+input = "https://api.anthropic.com/v1"
+found = ["https://api.anthropic.com"]
+
+[[address]]
+input = '"HTTPS://chatgpt.com"'
+found = ["https://chatgpt.com"]
+
+[[address]]
+input = "https://example.invalid/claude.ai"
+found = []
+
+[[address]]
+input = "https://notopenai.com"
+found = []
+
+# bare_provider_hosts(input, claim_keys) == found
+[[host]]
+input = 'const HOST: &str = "api.anthropic.com";'
+claim_keys = false
+found = ["api.anthropic.com"]
+
+[[host]]
+input = '"cloudcode-pa.googleapis.com/v1"'
+claim_keys = false
+found = ["cloudcode-pa.googleapis.com"]
+
+# A method call on a provider value is no host.
+[[host]]
+input = "Provider::Claude.command(profile)"
+claim_keys = false
+found = []
+
+[[host]]
+input = "notopenai.com"
+claim_keys = false
+found = []
+
+# A JSON-pointer claim key is allowed only in the claim-key file.
+[[host]]
+input = '"/https:~1~1api.openai.com~1auth"'
+claim_keys = true
+found = []
+
+[[host]]
+input = '"/https:~1~1api.openai.com~1auth"'
+claim_keys = false
+# The pointer escape `~1` runs into the host: one finding, as found.
+found = ["1api.openai.com"]
+
+# parse(sample.rs): the shipped text keeps the non-test URL and drops the
+# one inside `#[cfg(test)] mod tests`; the declared test modules are found.
+[parse]
+shipped_addresses = ["https://claude.ai"]
+shipped_contains = "after"

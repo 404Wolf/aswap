@@ -164,7 +164,7 @@ Never edit the headline (line 1).
 - [x] P1: Delete OAuth refresh, reqwest and the self-updater; add the no-HTTP guard; rewrite the AGENTS/CLAUDE rule.
 - [x] P2: aswap-core: pure types, Screen, manifest schema, single-run selection, reset and keeper rules.
 - [ ] P3: aswap-pty: PTY, process hygiene, vt100 screens, step driver and harness kinds.
-- [ ] P4: aswap-testkit: scripted fake provider TUI, temp homes/stores/Postgres, structure guards.
+- [x] P4: aswap-testkit: scripted fake provider TUI, temp homes/stores/Postgres, structure guards.
 - [ ] P5: Claude, Codex and agy account kinds: manifests, screen parsers, access-only transforms, synthetic golden screens.
 - [ ] P6: TokenStore with FileStore and a private unix-socket PgStore: encryption at rest, migrations, NixOS Postgres.
 - [ ] P7: aswap-proto: agent-owned local Unix socket (peer uid checks) and the agent-to-aswapd hub link over TCP + Noise_IK with per-host keys; one frame codec, exact protocol.

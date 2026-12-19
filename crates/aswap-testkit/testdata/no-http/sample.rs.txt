@@ -1,0 +1,13 @@
+const A: &str = "https://claude.ai/x";
+#[cfg(test)]
+mod tests {
+    const B: &str = "https://openai.com/{";
+    fn f<'a>(c: char) -> bool { c == '{' || c == '\'' }
+    const D: &[u8] = br#"}"#;
+}
+#[cfg(test)]
+#[path = "sample/data.rs"]
+mod data;
+#[cfg(test)]
+mod more;
+const C: &str = "after";

@@ -1,0 +1,24 @@
+# A minimal interactive TUI: a boot screen, an idle prompt, a stats screen.
+name = "basic"
+start = "boot"
+version = "synthetic-tui 1.2.3"
+
+[states.boot]
+screen = "Synthetic TUI 1.2.3\nstarting..."
+after = { ms = 50, goto = "idle" }
+
+[states.idle]
+screen = "Synthetic TUI 1.2.3\n\n> (idle prompt)"
+on = [
+  { input = "/stats\r", goto = "stats" },
+  { input = "/quit\r", effects = [{ kind = "exit", code = 0 }] },
+  { input = "/fail\r", effects = [{ kind = "exit", code = 7 }] },
+]
+
+[states.stats]
+screen = """
+Usage (synthetic)
+  window A   42% used   resets in 3h 10m
+  window B   17% used   resets in 4d 2h
+Esc to close"""
+on = [{ input = "\u001b", goto = "idle" }]
