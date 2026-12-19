@@ -1,0 +1,3 @@
+> /model synthetic-large
+
+  ⎿  API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model_not_found"}}

@@ -20,6 +20,9 @@ use std::{ffi::OsString, path::Path, sync::OnceLock, time::SystemTime};
 
 pub mod common;
 
+#[path = "../kinds/claude/mod.rs"]
+pub mod claude;
+
 pub type Result<T, E = KindError> = std::result::Result<T, E>;
 
 /// One account kind: the facts in its manifest, and the behaviour that
@@ -56,7 +59,7 @@ pub trait AccountKind: Send + Sync + 'static {
 
 /// Every kind's constructor. One line per kind (with its `#[path]` module
 /// above).
-const KINDS: &[fn() -> Box<dyn AccountKind>] = &[];
+const KINDS: &[fn() -> Box<dyn AccountKind>] = &[claude::kind];
 
 /// All account kinds, in [`KINDS`] order.
 pub struct Registry {

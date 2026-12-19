@@ -1,0 +1,53 @@
+# The claude account kind (docs/ASWAPD-DESIGN.md, section 4). Facts only:
+# the code it names (access_only, parser, limit_screen) is in this
+# directory. Validated by the registry test; versions and patterns by the
+# real-harness tier.
+[kind]
+id = "claude"
+binary = "claude"
+binary_env = "ASWAP_CLAUDE_BIN"
+versions = ">=2.1.81"                   # validated by the real-harness tier
+
+[home]
+env = "CLAUDE_CONFIG_DIR"
+credentials = [".credentials.json"]     # harvested on the hub, never shared
+account_config = { file = ".claude.json", private_keys = [
+  "oauthAccount", "primaryApiKey", "customApiKeyResponses", "userID",
+  "anonymousId", "hasCompletedOnboarding" ],
+  private_prefixes = ["account", "auth", "oauth", "organization", "subscription"] }
+shared = "rest"
+
+[credentials]
+access_only = "claude-sentinel"         # named impl in creds.rs
+expiry = { pointer = "/claudeAiOauth/expiresAt", unit = "ms" }
+identity = ["/oauthAccount/accountUuid", "/oauthAccount/organizationUuid"]
+refresh_lead_s = 240                    # the CLI refreshes itself inside this window
+
+[harness]
+kind = "tui-pty"
+env = { DISABLE_AUTOUPDATER = "1" }
+size = [160, 50]
+lifecycle = "persistent"
+recycle_after_s = 21600
+ready = { any = ['(?m)^\s*>\s'], timeout_s = 90 }
+login_required = ['Select login method', 'Please run /login', 'OAuth error']
+dialogs = [
+  { match = 'Do you trust the files in this folder', keys = ["Enter"] },
+  { match = 'Choose the text style',               keys = ["Enter"] },
+]
+
+[usage]
+steps = [ { type = "/usage" }, { key = "Enter" },
+          { wait = '(?i)current week', timeout_s = 30 } ]
+dismiss = ["Escape"]
+parser = "claude-usage-v1"
+interval_s = 900
+floor_s = 300                           # per login identity, forced reads included
+
+[run]
+new_session = ["--session-id", "{session}"]
+resume = ["--resume", "{session}"]
+limit_screen = "claude-limit-v1"
+idle = { any = ['(?m)^\s*>\s*$'], quiet_s = 5 }   # prompt visible, no output: switch point
+transcripts = "projects/*/{session}.jsonl"
+switch_interval_s = 5                   # fleet gate spacing for this kind

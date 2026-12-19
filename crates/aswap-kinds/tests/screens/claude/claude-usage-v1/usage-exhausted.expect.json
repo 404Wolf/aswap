@@ -1,0 +1,13 @@
+{
+  "now": 4071700800,
+  "read": {
+    "outcome": "usage",
+    "usage": {
+      "windows": [
+        { "name": "session", "used_percent": 0.0, "resets_at": 4071708900, "duration_minutes": 300 },
+        { "name": "weekly", "used_percent": 100.0, "resets_at": 4071758400, "duration_minutes": 10080 },
+        { "name": "weekly-opus", "used_percent": 46.0, "resets_at": null, "duration_minutes": 10080 }
+      ]
+    }
+  }
+}

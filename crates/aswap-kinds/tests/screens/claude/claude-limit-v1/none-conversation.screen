@@ -1,0 +1,7 @@
+> why did the run stop yesterday?
+
+● It printed "You've hit your weekly limit" earlier, so I stopped there.
+  - you've hit your weekly limit when the account is at 100%
+  - processed 429 items and 401 files
+
+● API Error: 429 is what the old log says; nothing failed today.

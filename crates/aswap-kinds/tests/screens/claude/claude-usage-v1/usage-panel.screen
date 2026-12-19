@@ -1,0 +1,20 @@
+> /usage
+────────────────────────────────────────────────────────────────────────────
+  Settings:  Status   Config   Usage   (tab to cycle)
+
+  Current session
+  █████████▌                                         19% used
+  Resets 4:59am (America/New_York)
+
+  Current week (all models)
+  ███                                                6% used
+  Resets Jan 15, 8:59am (America/New_York)
+
+  Current week (Sonnet only)
+  █▌                                                 3% used
+  Resets Jan 16, 9pm (America/New_York)
+
+  Extra usage
+  Extra usage not enabled · /extra-usage to enable
+
+  Esc to cancel
