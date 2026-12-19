@@ -101,8 +101,10 @@ pub struct State {
     /// Effects run on entry, after the screen is drawn.
     #[serde(default)]
     pub effects: Vec<Effect>,
-    /// Input transitions, tried in order against the input received since
-    /// the state was entered.
+    /// Input transitions, matched against the pending input; the match that
+    /// ends first wins, ties go to the earlier transition. Pending input is
+    /// input not yet consumed by a match, including type-ahead from earlier
+    /// states. Matching runs on every read and right after entry.
     #[serde(default)]
     pub on: Vec<Transition>,
     /// Timer transition, armed on entry.
@@ -117,7 +119,9 @@ pub struct State {
     pub wedge: bool,
 }
 
-/// Move when the input since entering the state contains `input`.
+/// Move when the pending input contains `input`. Bytes up to the end of the
+/// match are consumed; later bytes stay pending (type-ahead) and are matched
+/// in the next state too.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {

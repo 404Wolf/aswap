@@ -17,6 +17,7 @@ pub mod fake_tui;
 pub mod guards;
 mod home;
 mod pg;
+pub mod process;
 pub mod scenario;
 mod store;
 pub mod stream;

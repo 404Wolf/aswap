@@ -6,6 +6,12 @@
 //! private temporary directory, in its own process group, and is stopped
 //! and removed on drop.
 //!
+//! The server is spawned from a dedicated keeper thread that lives as long
+//! as the `TempPg`, because `PR_SET_PDEATHSIG` fires when the *thread* that
+//! forked exits. So a `TempPg` may be shared between tests (for example in
+//! a `static OnceLock`): it survives the test thread that created it, and
+//! still dies with the test process (the keeper thread ends with it).
+//!
 //! When the binaries are missing, [`TempPg::start_or_skip`] prints a clear
 //! skip message and returns `None`, unless `ASWAP_TEST_REQUIRE_PG=1`
 //! (set by the Nix checks) makes a missing Postgres a test failure.
@@ -16,6 +22,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const BINDIR_ENV: &str = "ASWAP_TEST_PG_BINDIR";
@@ -32,9 +40,14 @@ const SOCKET_PATH_MAX: usize = 107;
 /// A running private Postgres.
 #[derive(Debug)]
 pub struct TempPg {
-    root: tempfile::TempDir,
     bindir: PathBuf,
-    server: Child,
+    /// Postmaster PID (also its process group ID).
+    pid: u32,
+    /// Dropping this tells the keeper thread to stop the server.
+    stop: Option<mpsc::Sender<()>>,
+    keeper: Option<JoinHandle<()>>,
+    /// Declared last: removed after the server is stopped.
+    root: tempfile::TempDir,
 }
 
 impl TempPg {
@@ -97,20 +110,41 @@ impl TempPg {
             .stderr(Stdio::from(File::create(&log)?))
             .process_group(0);
         #[cfg(target_os = "linux")]
-        // SAFETY: prctl is async-signal-safe; it only sets the death signal.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        {
+            let parent = std::process::id();
+            // SAFETY: prctl and getppid are async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // The parent may have died before prctl took effect.
+                    if libc::getppid() as u32 != parent {
+                        return Err(io::Error::other("parent exited during spawn"));
+                    }
+                    Ok(())
+                });
+            }
         }
-        let server = command.spawn()?;
-        let mut pg = Self {
-            root,
+        let (stop, stopped) = mpsc::channel::<()>();
+        let (started_tx, started) = mpsc::channel::<io::Result<u32>>();
+        let keeper = std::thread::Builder::new()
+            .name("temp-pg-keeper".into())
+            .spawn(move || keep(command, started_tx, stopped))?;
+        let pid = match started.recv() {
+            Ok(Ok(pid)) => pid,
+            Ok(Err(error)) => {
+                let _ = keeper.join();
+                return Err(error);
+            }
+            Err(_) => return Err(io::Error::other("TempPg keeper thread died")),
+        };
+        let pg = Self {
             bindir,
-            server,
+            pid,
+            stop: Some(stop),
+            keeper: Some(keeper),
+            root,
         };
         pg.wait_ready(&data, &log)?;
         Ok(pg)
@@ -170,7 +204,7 @@ impl TempPg {
 
     /// PID of the postmaster.
     pub fn pid(&self) -> u32 {
-        self.server.id()
+        self.pid
     }
 
     /// Run SQL with `psql` and return its unaligned, tuples-only output.
@@ -202,14 +236,13 @@ impl TempPg {
     }
 
     /// Poll `postmaster.pid` until its status line reads `ready`.
-    fn wait_ready(&mut self, data: &Path, log: &Path) -> io::Result<()> {
+    fn wait_ready(&self, data: &Path, log: &Path) -> io::Result<()> {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            if let Some(status) = self.server.try_wait()? {
-                return Err(io::Error::other(format!(
-                    "postgres exited ({status}): {}",
-                    tail(log)
-                )));
+            // Not reaped here: only the keeper thread reaps, after it has
+            // killed the group.
+            if crate::process::exited_unreaped(self.pid)? {
+                return Err(io::Error::other(format!("postgres exited: {}", tail(log))));
             }
             let pidfile = std::fs::read_to_string(data.join("postmaster.pid")).unwrap_or_default();
             // Line 8 is the postmaster status (`starting`, `ready`, ...).
@@ -229,28 +262,39 @@ impl TempPg {
 
 impl Drop for TempPg {
     fn drop(&mut self) {
-        let pid = self.server.id() as libc::pid_t;
-        // SAFETY: signals only the postmaster we started (SIGINT = fast
-        // shutdown), then its process group if it does not stop in time.
-        unsafe { libc::kill(pid, libc::SIGINT) };
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        loop {
-            match self.server.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) if Instant::now() >= deadline => {
-                    // SAFETY: the group was created by `process_group(0)`.
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
-                    let _ = self.server.wait();
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
+        drop(self.stop.take());
+        if let Some(keeper) = self.keeper.take() {
+            let _ = keeper.join();
         }
-        // Backends exit with the postmaster; make sure nothing in the group
-        // outlives the directory.
-        // SAFETY: as above; ESRCH when the group is already gone.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
+}
+
+/// The keeper thread: spawn the server, report its PID, wait for the stop
+/// request (or the `TempPg` being dropped), then stop it.
+fn keep(mut command: Command, started: mpsc::Sender<io::Result<u32>>, stop: mpsc::Receiver<()>) {
+    let mut server = match command.spawn() {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = started.send(Err(error));
+            return;
+        }
+    };
+    let _ = started.send(Ok(server.id()));
+    let _ = stop.recv();
+    shutdown(&mut server);
+}
+
+/// SIGINT (fast shutdown) the postmaster, wait for it to exit without
+/// reaping, SIGKILL the group (backends included), then reap.
+fn shutdown(server: &mut Child) {
+    // SAFETY: signals only the unreaped postmaster we started.
+    unsafe { libc::kill(server.id() as libc::pid_t, libc::SIGINT) };
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while !crate::process::exited_unreaped(server.id()).unwrap_or(true) && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = crate::process::kill_group_and_reap(server);
 }
 
 /// The directory holding `initdb`, `postgres` and `psql`, or the name of
