@@ -4,22 +4,28 @@
 //!    (non-Rust files such as scenarios, fixtures and goldens).
 //! 2. No Rust source file is over [`MAX_LINES`] lines.
 //!
-//! The guards are warn-only until P11 rewrites the legacy client: flip
-//! [`MODE`] to [`Mode::Enforce`] then. That constant is the single switch.
+//! The guards always fail for every crate except the legacy client
+//! (`crates/aswap`), so new crates cannot regress. The legacy crate is
+//! warn-only until P11 rewrites it: flip [`MODE`] to [`Mode::Enforce`] then.
+//! That constant is the single switch for the legacy part.
 
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Whether violations fail the guard test or are only reported.
+/// Whether legacy-crate violations fail the guard test or are only reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Warn,
     Enforce,
 }
 
-/// THE switch: `Warn` until P11, then `Enforce`.
+/// THE switch for the legacy crate: `Warn` until P11, then `Enforce`.
+/// Violations anywhere else always fail.
 pub const MODE: Mode = Mode::Warn;
+
+/// The legacy client crate, warn-only while [`MODE`] is [`Mode::Warn`].
+pub const LEGACY_CRATE: &str = "aswap";
 
 /// Longest allowed Rust source file.
 pub const MAX_LINES: usize = 1000;
@@ -114,8 +120,13 @@ pub fn scan(root: &Path) -> io::Result<Vec<Violation>> {
 }
 
 fn in_kinds_crate(relative: &Path) -> bool {
+    in_crate(relative, KINDS_CRATE)
+}
+
+/// True for a workspace-relative path under `crates/<name>/`.
+fn in_crate(relative: &Path, name: &str) -> bool {
     let mut parts = relative.components().map(|c| c.as_os_str());
-    parts.next().is_some_and(|p| p == "crates") && parts.next().is_some_and(|p| p == KINDS_CRATE)
+    parts.next().is_some_and(|p| p == "crates") && parts.next().is_some_and(|p| p == name)
 }
 
 fn collect(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -170,12 +181,25 @@ fn camel_parts(word: &str) -> impl Iterator<Item = &str> {
     starts.into_iter().zip(ends).map(move |(s, e)| &word[s..e])
 }
 
+/// True for a path inside the legacy crate (`crates/aswap/...`).
+pub fn is_legacy(path: &Path) -> bool {
+    in_crate(path, LEGACY_CRATE)
+}
+
+/// Whether `violation` fails the guard under `mode` (the legacy switch).
+pub fn fails(violation: &Violation, mode: Mode) -> bool {
+    !is_legacy(&violation.path) || mode == Mode::Enforce
+}
+
 /// Human-readable summary (paths and line numbers only; no file content).
+/// Each line is tagged `FAIL` or `warn` under [`MODE`].
 pub fn report(violations: &[Violation]) -> String {
     let count = |rule| violations.iter().filter(|v| v.rule == rule).count();
+    let failing = violations.iter().filter(|v| fails(v, MODE)).count();
     let mut out = format!(
-        "structure guards ({}): {} file(s) name a provider outside {KINDS_CRATE}, \
-         {} file(s) over {MAX_LINES} lines\n",
+        "structure guards (legacy crates/{LEGACY_CRATE}: {}; elsewhere: enforced): \
+         {} file(s) name a provider outside {KINDS_CRATE}, {} file(s) over {MAX_LINES} \
+         lines; {failing} failing\n",
         match MODE {
             Mode::Warn => "warn-only until P11",
             Mode::Enforce => "enforced",
@@ -184,17 +208,22 @@ pub fn report(violations: &[Violation]) -> String {
         count(Rule::FileTooLong),
     );
     for violation in violations {
+        let tag = if fails(violation, MODE) {
+            "FAIL"
+        } else {
+            "warn"
+        };
         let _ = match violation.rule {
             Rule::ProviderName => writeln!(
                 out,
-                "  provider-name {}:{} ({} line(s))",
+                "  {tag} provider-name {}:{} ({} line(s))",
                 violation.path.display(),
                 violation.line,
                 violation.count
             ),
             Rule::FileTooLong => writeln!(
                 out,
-                "  too-long      {} ({} lines)",
+                "  {tag} too-long      {} ({} lines)",
                 violation.path.display(),
                 violation.line
             ),
@@ -203,19 +232,20 @@ pub fn report(violations: &[Violation]) -> String {
     out
 }
 
-/// Scan the workspace, print the report, and fail only in enforce mode.
+/// Scan the workspace, print the report, and fail on every violation
+/// outside the legacy crate (and inside it too once [`MODE`] is
+/// [`Mode::Enforce`]).
 ///
 /// # Panics
 ///
-/// When [`MODE`] is [`Mode::Enforce`] and there are violations, or the scan
-/// fails.
+/// When a violation fails (see [`fails`]), or the scan fails.
 pub fn check_workspace() -> Vec<Violation> {
     let violations = scan(&workspace_root()).expect("scan workspace");
     if !violations.is_empty() {
         eprint!("{}", report(&violations));
         assert!(
-            MODE == Mode::Warn,
-            "structure guards failed (see report above)"
+            !violations.iter().any(|v| fails(v, MODE)),
+            "structure guards failed (FAIL lines above)"
         );
     }
     violations
