@@ -46,21 +46,29 @@ impl SocketLike for std::fs::FileType {
 
 #[test]
 fn shared_postgres_outlives_the_thread_that_started_it() {
-    static SHARED: std::sync::OnceLock<Option<TempPg>> = std::sync::OnceLock::new();
+    // Shared the documented way: taken out and dropped at the end, so the
+    // temporary directory does not leak.
+    static SHARED: std::sync::Mutex<Option<TempPg>> = std::sync::Mutex::new(None);
     // Started on a short-lived thread, as the first test to touch a shared
     // TempPg would do. PDEATHSIG is tied to TempPg's own keeper thread, so
     // the server survives this thread's exit.
     std::thread::spawn(|| {
-        SHARED.get_or_init(|| TempPg::start_or_skip("shared_postgres_outlives_the_thread"));
+        *SHARED.lock().unwrap() = TempPg::start_or_skip("shared_postgres_outlives_the_thread");
     })
     .join()
     .unwrap();
-    let Some(pg) = SHARED.get().unwrap() else {
-        return;
-    };
     // A fresh thread ending must not matter either.
     std::thread::spawn(|| {}).join().unwrap();
+    let Some(pg) = SHARED.lock().unwrap().take() else {
+        return;
+    };
     assert_eq!(pg.psql("select 40 + 2").unwrap(), "42");
+    let pid = pg.pid() as libc::pid_t;
     // SAFETY: probing with signal 0 only checks existence.
-    assert_eq!(unsafe { libc::kill(pg.pid() as libc::pid_t, 0) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    let dir = pg.socket_dir();
+    drop(pg);
+    assert!(!dir.exists(), "directory removed once taken and dropped");
+    // SAFETY: as above.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
 }

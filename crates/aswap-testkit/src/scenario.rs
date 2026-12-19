@@ -104,7 +104,9 @@ pub struct State {
     /// Input transitions, matched against the pending input; the match that
     /// ends first wins, ties go to the earlier transition. Pending input is
     /// input not yet consumed by a match, including type-ahead from earlier
-    /// states. Matching runs on every read and right after entry.
+    /// states (see `fake_tui` docs: a timer leaving a state with input
+    /// transitions discards it). Matching runs on every read and right after
+    /// entry.
     #[serde(default)]
     pub on: Vec<Transition>,
     /// Timer transition, armed on entry.
@@ -121,7 +123,7 @@ pub struct State {
 
 /// Move when the pending input contains `input`. Bytes up to the end of the
 /// match are consumed; later bytes stay pending (type-ahead) and are matched
-/// in the next state too.
+/// in the target state.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {

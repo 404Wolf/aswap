@@ -14,11 +14,20 @@
 //! SIGTERM, SIGHUP and SIGINT exit 128+signal. Raw mode is restored on every
 //! exit the fake controls.
 //!
-//! Type-ahead: input not consumed by a matching transition stays pending and
-//! is delivered to the next state, whatever the transition (input or timer)
-//! and however the driver's writes were split into reads. Matching runs
-//! again right after every state entry, until nothing matches, an effect
-//! exits, or the state wedges (a wedged fake never processes pending input).
+//! Type-ahead (pending input), independent of how the driver's writes are
+//! split into reads:
+//! - after an input match, the bytes that follow it stay pending and are
+//!   matched in the next state (`"/stats\r<Esc>"` in one write works);
+//! - input typed while the state has no input transitions (a boot screen,
+//!   a slow start) stays pending for the next state;
+//! - when a state *with* input transitions is left by its timer, its
+//!   unmatched input is discarded: keystrokes belong to the state they were
+//!   typed in, so a prompt typed at the idle screen never dismisses a notice
+//!   that appears later.
+//!
+//! Matching runs on every read and right after every state entry, until
+//! nothing matches, an effect exits, or the state wedges (a wedged fake
+//! never processes pending input).
 //!
 //! Output is written with blocking writes. If whoever holds the PTY master
 //! stops reading, the fake blocks in `write(2)`; signal handlers restart the
@@ -131,7 +140,8 @@ struct Fake {
     signals: Vec<(i32, UnixStream)>,
     termios: Option<libc::termios>,
     state: String,
-    /// Input received since the current state was entered.
+    /// Pending input: not yet consumed by a match (see the module docs for
+    /// what carries across states).
     input: Vec<u8>,
     timer: Option<Instant>,
     next_tick: Option<Instant>,
@@ -208,10 +218,14 @@ impl Fake {
                 if let Some(stop) = self.apply_all(&timer.effects)? {
                     return Ok(stop);
                 }
-                if let Some(target) = &timer.goto
-                    && let Some(stop) = self.enter(target)?
-                {
-                    return Ok(stop);
+                if let Some(target) = &timer.goto {
+                    // A state that takes input owns what was typed in it.
+                    if !self.current().on.is_empty() {
+                        self.input.clear();
+                    }
+                    if let Some(stop) = self.enter(target)? {
+                        return Ok(stop);
+                    }
                 }
                 if let Some(stop) = self.process_input()? {
                     return Ok(stop);
@@ -231,7 +245,7 @@ impl Fake {
     }
 
     fn enter(&mut self, name: &str) -> io::Result<Option<Stop>> {
-        // Pending input is kept: it is type-ahead for the new state.
+        // Pending input is kept (callers clear it when it must not carry).
         self.state = name.to_owned();
         let state = self.current().clone();
         if let Some(screen) = &state.screen {

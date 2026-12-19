@@ -59,6 +59,12 @@ fn guard_finds_violations_in_a_synthetic_tree() {
         &format!("[x]\nname = \"{capitalised}3\"\n"),
     );
     write(root, "crates/dirty/README.md", "neutral\n");
+    // A test-data name under src/ is not test data.
+    write(
+        root,
+        "crates/dirty/src/fixtures/x.toml",
+        &format!("{name}\n"),
+    );
     write(
         root,
         "crates/dirty/tests/goldens/a.screen",
@@ -82,6 +88,12 @@ fn guard_finds_violations_in_a_synthetic_tree() {
                 2,
                 1
             ),
+            (
+                Rule::ProviderName,
+                "crates/dirty/src/fixtures/x.toml".into(),
+                1,
+                1
+            ),
             (Rule::ProviderName, "crates/dirty/src/lib.rs".into(), 2, 2),
             (
                 Rule::FileTooLong,
@@ -92,7 +104,7 @@ fn guard_finds_violations_in_a_synthetic_tree() {
         ]
     );
     let report = guards::report(&found);
-    assert!(report.contains("3 file(s) name a provider"));
+    assert!(report.contains("4 file(s) name a provider"));
     assert!(report.contains("1 file(s) over 1000 lines"));
 }
 

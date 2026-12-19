@@ -435,19 +435,99 @@ fn type_ahead_in_one_write_reaches_the_next_state() {
     assert_eq!(read(&logs.input), "/stats\r\u{1b}/quit\r");
 }
 
+/// Write an inline synthetic scenario into the temp home.
+fn inline_scenario(home: &TempHome, name: &str, text: &str) -> PathBuf {
+    let path = home.root().join(format!("{name}.toml"));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
 #[test]
-fn type_ahead_carries_across_a_timer_transition() {
+fn type_ahead_typed_during_boot_reaches_the_next_state() {
     let home = TempHome::new().unwrap();
-    let (command, _) = fake(&home, "basic", &[]);
+    let scenario = inline_scenario(
+        &home,
+        "boot",
+        r#"
+        name = "boot"
+        start = "boot"
+        [states.boot]
+        screen = "BOOTING"
+        after = { ms = 1500, goto = "idle" }
+        [states.idle]
+        screen = "IDLE"
+        on = [{ input = "/stats\r", goto = "stats" }]
+        [states.stats]
+        screen = "STATS"
+        on = [{ input = "q", effects = [{ kind = "exit", code = 0 }] }]
+        "#,
+    );
+    let logs = home.root().join("input.log");
+    let mut command = home.command(FAKE_TUI);
+    command
+        .env(SCENARIO_ENV, &scenario)
+        .env(INPUT_LOG_ENV, &logs);
     let mut pty = Pty::spawn(command);
-    // Typed as soon as the fake is in raw mode (earlier, the canonical line
-    // discipline would turn \r into \n, as for any TUI): during the boot
-    // screen (no input transitions) or at the idle prompt, it ends on the
-    // stats screen either way.
+    pty.expect("BOOTING");
     pty.wait_raw();
     pty.send("/stats\r");
-    pty.expect("window A   42% used");
-    pty.send("\u{1b}/quit\r");
+    // The boot state (no input transitions) has read the input before its
+    // timer fired: it is pending when idle is entered.
+    let deadline = Instant::now() + DEADLINE;
+    while read(&logs) != "/stats\r" {
+        assert!(Instant::now() < deadline, "input never read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        find(&pty.output(), b"IDLE").is_none(),
+        "boot timer fired too early for this test"
+    );
+    pty.expect("IDLE");
+    pty.expect("STATS");
+    pty.send("q");
+    assert_eq!(pty.wait().code(), Some(0));
+}
+
+#[test]
+fn unmatched_input_does_not_leak_into_a_later_notice() {
+    let home = TempHome::new().unwrap();
+    let scenario = inline_scenario(
+        &home,
+        "notice",
+        r#"
+        name = "notice"
+        start = "idle"
+        [states.idle]
+        screen = "IDLE"
+        on = [{ input = "/stats\r", goto = "idle" }]
+        after = { ms = 1000, goto = "limit" }
+        [states.limit]
+        screen = "LIMIT-NOTICE press enter"
+        on = [
+          { input = "\r", goto = "dismissed" },
+          { input = "?", effects = [{ kind = "output", text = "[still up]" }] },
+        ]
+        [states.dismissed]
+        screen = "DISMISSED"
+        on = [{ input = "q", effects = [{ kind = "exit", code = 0 }] }]
+        "#,
+    );
+    let mut command = home.command(FAKE_TUI);
+    command.env(SCENARIO_ENV, &scenario);
+    let mut pty = Pty::spawn(command);
+    pty.expect("IDLE");
+    pty.wait_raw();
+    // A prompt the idle state does not handle, submitted with Enter.
+    pty.send("hello there\r");
+    pty.expect("LIMIT-NOTICE press enter");
+    // Input is processed in order: had the stale Enter carried over, the
+    // notice would be gone before this probe is read.
+    pty.send("?");
+    pty.expect("[still up]");
+    assert!(find(&pty.output(), b"DISMISSED").is_none());
+    pty.send("\r");
+    pty.expect("DISMISSED");
+    pty.send("q");
     assert_eq!(pty.wait().code(), Some(0));
 }
 
