@@ -81,6 +81,13 @@ pub struct Kind {
     /// The provider versions this manifest is validated against, e.g.
     /// `>=2.1.81` or `>=1.2, <2`.
     pub versions: String,
+    /// Environment variables removed before every launch of this kind's
+    /// CLI, the hub's harness and client runs alike: a money and identity
+    /// guard, so no inherited variable can switch the CLI to paid credits,
+    /// another account or another backend. Applied before the harness's
+    /// own `env`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
 }
 
 /// How a provider finds its home directory, and what in it is private.
@@ -333,10 +340,12 @@ pub struct Run {
     /// its old limit notices: a screen limit notice within this many
     /// seconds of launch (or resume) may be such a redraw. It counts at once
     /// if this run already made a new turn since launch
-    /// ([`crate::RunEvent::Turn`]); otherwise it is held, and at launch +
-    /// this many seconds it counts only if no transcript progress
-    /// ([`crate::RunEvent::Progress`]) happened after the notice. The
-    /// provider exiting while a held notice is pending counts it. None: a
+    /// ([`crate::RunEvent::Turn`], failed or not); otherwise it is held,
+    /// and at launch + this many seconds it counts only if nothing after
+    /// the notice cleared it. A held notice is cleared by
+    /// [`crate::RunEvent::Progress`], or by a `Turn` that is not failed,
+    /// after it. The provider exiting while a held notice is pending counts
+    /// it. None: a
     /// notice is judged by the other evidence rules alone. 1 to 300.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub early_notice_s: Option<u64>,

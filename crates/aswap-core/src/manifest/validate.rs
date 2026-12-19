@@ -155,6 +155,13 @@ pub(super) fn manifest(m: &Manifest) -> Checked {
         "kind.binary_env",
         "not an environment variable name",
     )?;
+    for (i, name) in kind.env_remove.iter().enumerate() {
+        check(
+            env_name(name),
+            format!("kind.env_remove[{i}]"),
+            "not an environment variable name",
+        )?;
+    }
     check(
         versions(&kind.versions),
         "kind.versions",

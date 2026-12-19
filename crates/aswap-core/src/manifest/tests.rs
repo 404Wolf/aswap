@@ -48,6 +48,15 @@ fn the_synthetic_manifests_parse_with_every_section() {
     assert_eq!(m.usage.dismiss, [Key::Escape]);
     assert_eq!(m.run.switch_interval_s, 5);
     assert_eq!(m.run.early_notice_s, None);
+    assert!(m.kind.env_remove.is_empty());
+    let removing = FAKE.replace(
+        "binary_env = \"ASWAP_FAKE_BIN\"",
+        "binary_env = \"ASWAP_FAKE_BIN\"\nenv_remove = [\"FAKE_API_KEY\", \"FAKE_PROJECT\"]",
+    );
+    assert_eq!(
+        Manifest::parse(&removing).unwrap().kind.env_remove,
+        ["FAKE_API_KEY", "FAKE_PROJECT"]
+    );
     let early = FAKE.replace(
         "switch_interval_s = 5",
         "switch_interval_s = 5\nearly_notice_s = 15",
@@ -332,6 +341,12 @@ fn values_are_checked() {
             "switch_interval_s = 5",
             "switch_interval_s = 86400",
             "run.switch_interval_s",
+        ),
+        (
+            FAKE,
+            "binary_env = \"ASWAP_FAKE_BIN\"",
+            "binary_env = \"ASWAP_FAKE_BIN\"\nenv_remove = [\"FAKE_KEY\", \"fake-key\"]",
+            "kind.env_remove[1]",
         ),
         (
             FAKE,

@@ -121,8 +121,14 @@ pub enum RunEvent {
     /// supervisor adds the quiet time.
     Idle,
     /// Transcript: a new user turn by this run, at `at_ms` (the entry's
-    /// time, Unix milliseconds). See `run.early_notice_s` in the manifest.
-    Turn { at_ms: u64 },
+    /// time, Unix milliseconds); `failed` when the provider recorded the
+    /// turn as failed (it made no progress). See `run.early_notice_s` in
+    /// the manifest.
+    Turn {
+        at_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        failed: bool,
+    },
     /// Transcript: the provider made progress (model output, a tool
     /// result) at `at_ms` (the entry's time, Unix milliseconds). See
     /// `run.early_notice_s` in the manifest.
@@ -205,9 +211,20 @@ mod tests {
         assert_eq!(json, r#"{"event":"limit","source":"notice","id":42}"#);
         assert_eq!(serde_json::from_str::<RunEvent>(&json).unwrap(), numbered);
         assert_eq!(
-            serde_json::to_string(&RunEvent::Turn { at_ms: 7 }).unwrap(),
+            serde_json::to_string(&RunEvent::Turn {
+                at_ms: 7,
+                failed: false
+            })
+            .unwrap(),
             r#"{"event":"turn","at_ms":7}"#
         );
+        let failed = RunEvent::Turn {
+            at_ms: 7,
+            failed: true,
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert_eq!(json, r#"{"event":"turn","at_ms":7,"failed":true}"#);
+        assert_eq!(serde_json::from_str::<RunEvent>(&json).unwrap(), failed);
         assert_eq!(
             serde_json::to_string(&RunEvent::Progress { at_ms: 8 }).unwrap(),
             r#"{"event":"progress","at_ms":8}"#
