@@ -10,6 +10,7 @@ pub mod account;
 pub mod keeper;
 pub mod manifest;
 pub mod reset;
+pub mod run;
 pub mod screen;
 pub mod secret;
 pub mod select;
@@ -18,6 +19,7 @@ pub mod usage;
 
 pub use account::{Account, AccountId, IdentityHash, KindId};
 pub use manifest::Manifest;
+pub use run::{KindError, LaunchConstraints, LimitSource, RunEvent, ScreenRead, SessionId};
 pub use screen::{Key, Screen};
 pub use secret::Secret;
 pub use select::Prefer;

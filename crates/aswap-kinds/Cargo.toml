@@ -7,3 +7,14 @@ description = "aswap account kinds: the only crate that names a provider"
 publish = false
 
 [dependencies]
+aswap-core = { path = "../aswap-core" }
+base64.workspace = true
+chrono.workspace = true
+regex.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+aswap-testkit = { path = "../aswap-testkit" }
+serde_json.workspace = true
