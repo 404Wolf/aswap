@@ -1,5 +1,12 @@
 # aswap design
 
+> **M20 note.** aswap no longer refreshes OAuth tokens and has no HTTP client
+> or self-update: `src/refresh.rs`, `src/update.rs` and `reqwest` are deleted
+> (docs/ASWAPD-DESIGN.md rules 1–3, phase P1). Sections below that describe
+> token refresh, the refresh owner, pending rotations or `aswap update`
+> document the system being replaced; docs/ASWAPD-DESIGN.md is authoritative
+> and P17 rewrites this file.
+
 ## M0: reference findings
 
 Source reviewed: realiti4/claude-swap, local reference checkout supplied in
@@ -77,11 +84,10 @@ refresh token), a strict wall-clock timeout, and `PR_SET_PDEATHSIG(SIGKILL)`:
 - Agy (`src/agy.rs`): `env_clear()`, disposable `0700` `HOME` + XDG/temp tree (deleted on drop), and `PR_SET_PDEATHSIG(SIGKILL)`.
 Raw stdout, stderr, and sandbox debug logs never enter errors, caches, or logs.
 
-The **only** permitted HTTP client in `src/` is OAuth token refresh in
-`src/refresh.rs` (`https://platform.claude.com/v1/oauth/token` and
-`https://auth.openai.com/oauth/token`), which requires single-owner locking and
-atomic pending-sidecar crash recovery. `tests/no_direct_http_usage.rs` enforces
-this boundary automatically in `cargo test` and `nix flake check`.
+No crate has an HTTP client and nothing calls a provider endpoint, OAuth token
+refresh included (docs/ASWAPD-DESIGN.md rule 1). The no-HTTP guard,
+`crates/aswap-testkit/tests/no_http.rs` and the `no-http` Nix check, enforces
+this in `cargo test` and `nix flake check`.
 
 Store data only below XDG_DATA_HOME/aswap, with validated labels instead
 of email-based paths, private directories and files, a process-wide store

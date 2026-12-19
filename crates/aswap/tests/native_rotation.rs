@@ -316,7 +316,7 @@ fn a_same_account_login_not_saved_is_reported() {
 }
 
 #[test]
-fn restore_refuses_a_changed_or_pending_login_unless_forced_and_backs_it_up() {
+fn restore_refuses_a_changed_login_unless_forced_and_backs_it_up() {
     // agy.8 review M2.
     for provider in ["codex", "claude"] {
         let case = Case::new(provider);
@@ -332,17 +332,8 @@ fn restore_refuses_a_changed_or_pending_login_unless_forced_and_backs_it_up() {
         let refused = case.fails(&["restore", provider, "a", "--from", from]);
         assert!(refused.contains("changed since the backup"), "{refused}");
         assert_eq!(case.saved("a"), login(provider, "a", "a-newer"));
-        // A pending rotation: refused too.
-        let pending = case
-            .profile("a")
-            .join(format!("{}.pending", case.auth_file));
-        write(
-            &pending,
-            &json!({"replaces": "synthetic", "auth": login(provider, "a", "a-pending")}),
-        );
-        let refused = case.fails(&["restore", provider, "a", "--from", from]);
-        assert!(refused.contains("pending"), "{refused}");
-        // Forced: both are backed up first, then the backup is installed.
+        // Forced: the profile's login is backed up first, then the backup
+        // is installed.
         let before = case.backups();
         case.run(&["restore", provider, "a", "--from", from, "--force"]);
         assert_eq!(case.saved("a"), login(provider, "a", "a-elsewhere"));
@@ -356,7 +347,6 @@ fn restore_refuses_a_changed_or_pending_login_unless_forced_and_backs_it_up() {
             read(&made[0].join(case.auth_file)),
             login(provider, "a", "a-newer")
         );
-        assert!(made[0].join("pending-0.json").exists(), "{provider}");
     }
 }
 

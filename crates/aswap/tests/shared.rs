@@ -520,17 +520,19 @@ fn hand_out_child() {
     for round in 0..20 {
         let token = format!("synthetic-rotated-{round}");
         let started = std::time::Instant::now();
-        {
-            let _lock = store.lock().unwrap();
-            assert!(
-                aswap::refresh::refresh_with(&store, one, 1000, true, |_, _| Ok(
-                    json!({"access_token":token,"refresh_token":"synthetic-refresh-rotated","expires_in":3600})
-                ))
+        // A new login for the profile, handed out at once: no run has ticked.
+        let rotated = json!({"claudeAiOauth":{"accessToken":token,
+            "refreshToken":"synthetic-refresh-rotated","expiresAt":9999999999999u64}});
+        store::json_write(
+            &store
+                .profile(Provider::Claude, "one")
                 .unwrap()
-            );
-        }
+                .join(".credentials.json"),
+            &rotated,
+        )
+        .unwrap();
+        assert_eq!(aswap::shared::hand_out(&store, one, &rotated), VIEWS);
         slowest = slowest.max(started.elapsed());
-        // The refresh itself handed the token out: no run has ticked.
         for (_, view) in &runs {
             let now: serde_json::Value =
                 store::json_read(&view.path.join(".credentials.json")).unwrap();
@@ -543,7 +545,7 @@ fn hand_out_child() {
         reader.join().unwrap();
     }
     assert!(reads.load(Ordering::SeqCst) > 0);
-    eprintln!("slowest refresh with {VIEWS} views: {slowest:?}");
+    eprintln!("slowest hand-out to {VIEWS} views: {slowest:?}");
     let first: serde_json::Value = store::json_read(&native).unwrap();
     assert_eq!(first["mcpOAuth"], with_mcp["mcpOAuth"]);
     let kept: serde_json::Value = store::json_read(&moved.path.join(".credentials.json")).unwrap();

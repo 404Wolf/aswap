@@ -33,7 +33,7 @@ let
       autoReset = mkOption {
         type = types.enum [ "off" "dry-run" "on" ];
         default = "off";
-        description = "Codex only, and only while this provider's monitor is enabled (enable = true). On the refresh owner, when every usable Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose quota comes back farthest away (it resets the account's eligible windows). The monitor redeems, and so does a `run --auto` session waiting with no account to go to; both use one reset lock and journal. dry-run only logs what it would reset. Every aswap on the refresh owner should be this version or newer: older builds read `on` as dry-run.";
+        description = "Codex only, and only while this provider's monitor is enabled (enable = true). On the owner (it pushes the logins it holds), when every usable Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose quota comes back farthest away (it resets the account's eligible windows). The monitor redeems, and so does a `run --auto` session waiting with no account to go to; both use one reset lock and journal. dry-run only logs what it would reset. Every aswap on the owner should be this version or newer: older builds read `on` as dry-run.";
       };
     };
   };
@@ -175,7 +175,7 @@ in {
     refreshOwner = mkOption {
       type = types.nullOr types.bool;
       default = null;
-      description = "True enables this refresh owner; false disables refresh without syncHost; null preserves CLI configuration.";
+      description = "True makes this machine the owner (it pushes the logins it holds to sync followers; aswap never refreshes logins); false clears the sync role without syncHost; null preserves CLI configuration. Removed with SSH sync (M20 P14).";
     };
     syncHost = mkOption {
       type = types.nullOr types.str;
@@ -258,44 +258,12 @@ in {
         that no session runs (agy's own prompt-free refresh, `agy models`;
         one at a time, at most one attempt per account per 10 minutes,
         doubling after each failure up to 4 hours), then
-        reads its usage. A login received from a refresh owner is never
+        reads its usage. A login received from the owner is never
         renewed here. Off by default'';
       onCalendar = mkOption {
         type = types.str;
         default = "*:0/15";
         description = "When the renewal pass runs (systemd OnCalendar). Keep it under 20 minutes apart so every idle login stays live.";
-      };
-    };
-    autoUpdate = {
-      enable = mkEnableOption ''
-        zero-downtime self-update settings in aswap's config.toml. Off by
-        default: Nix/Home Manager installs are managed declaratively in
-        /nix/store, so in-place self-updates are refused unless a mutable
-        standalone target_path is configured'';
-      autoReexec = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Allow long-running monitor daemons (aswap auto <provider> watch) to re-exec cleanly between poll cycles when the on-disk binary changes.";
-      };
-      targetPath = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = "Optional absolute path to a mutable standalone aswap binary managed by `aswap update apply`.";
-      };
-      publicKeyEd25519 = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = "Optional hex-encoded 32-byte Ed25519 public key required to verify candidate binaries before staging.";
-      };
-      healthcheckTimeoutSeconds = mkOption {
-        type = types.addCheck types.int (n: n >= 1 && n <= 120);
-        default = 10;
-        description = "Timeout in seconds for pre-swap and post-swap healthcheck gates.";
-      };
-      keepBackups = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Keep `<target>.aswap-prev` for instant rollback.";
       };
     };
   };
@@ -312,20 +280,9 @@ in {
     xdg.configFile."aswap/sync-policy.json" = mkIf (cfg.syncProfiles != null) {
       text = builtins.toJSON cfg.syncProfiles;
     };
-    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null || cfg.autoUpdate.enable) {
+    xdg.configFile."aswap/config.toml" = mkIf (cfg.retention.enable || cfg.pollIntervalSeconds != null) {
       source = (pkgs.formats.toml {}).generate "aswap-config.toml" (lib.optionalAttrs (cfg.pollIntervalSeconds != null) {
         polling.interval_seconds = cfg.pollIntervalSeconds;
-      } // lib.optionalAttrs cfg.autoUpdate.enable {
-        update = {
-          enabled = true;
-          auto_reexec = cfg.autoUpdate.autoReexec;
-          healthcheck_timeout_secs = cfg.autoUpdate.healthcheckTimeoutSeconds;
-          keep_backups = cfg.autoUpdate.keepBackups;
-        } // lib.optionalAttrs (cfg.autoUpdate.targetPath != null) {
-          target_path = cfg.autoUpdate.targetPath;
-        } // lib.optionalAttrs (cfg.autoUpdate.publicKeyEd25519 != null) {
-          public_key_ed25519 = cfg.autoUpdate.publicKeyEd25519;
-        };
       } // lib.optionalAttrs cfg.retention.enable {
         retention = {
           enabled = true;

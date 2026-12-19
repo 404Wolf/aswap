@@ -100,12 +100,12 @@ fn finish(store: &Store, tx: Transaction) -> Result<()> {
     sync(&store.root)
 }
 pub fn rename(store: &Store, provider: Provider, old: &str, new: &str) -> Result<Account> {
-    // A running token refresh holds the account's refresh lock and then
+    // A running credential write holds the account's refresh lock and then
     // needs the store lock: let go and try again meanwhile (lock order).
     let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         match rename_once(store, provider, old, new) {
-            Err(Error(crate::refresh::BUSY)) if std::time::Instant::now() < end => {
+            Err(Error(crate::creds::BUSY)) if std::time::Instant::now() < end => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             result => return result,
@@ -135,11 +135,11 @@ fn rename_once(store: &Store, provider: Provider, old: &str, new: &str) -> Resul
     if !source.is_dir() {
         return Err(Error("profile directory is missing"));
     }
-    // A pending login (refresh.rs) is named after the old label: install a
-    // still-valid one now (and drop stale ones), so nothing refresh-capable
-    // is left under the old name and no valid login is lost. If the login
-    // can't be read, the rename stops here and the copies stay.
-    crate::refresh::settle_pending(store, &account)?;
+    // No credential write (agy renewal, a login install) while the profile
+    // moves. Under the store lock: only try (lock order; rename retries).
+    let _credentials = store
+        .try_refresh_lock(&account)?
+        .ok_or(Error(crate::creds::BUSY))?;
     for path in [
         store.profile(provider, new)?,
         store.sessions(provider, new)?,

@@ -207,7 +207,6 @@ pub fn run(
         account = chosen;
         lease
     })?;
-    let _ = crate::refresh::for_run(store, &account);
     let history_owner = account.label.clone();
     // Retain the history owner's lease even after switching credentials.
     let history_lease = auto.then(|| Arc::clone(&lease));
@@ -414,14 +413,12 @@ pub fn run(
             if syncing.as_ref().is_some_and(|s| s.is_finished())
                 && syncing.take().unwrap().join().unwrap_or(false)
             {
-                let _ = crate::refresh::for_run(store, &account);
                 let _ = view.sync(store, &account);
             }
             if syncing.is_none() && now() >= next_sync {
                 next_sync = now().saturating_add(30);
                 syncing = background_poll(store);
                 if syncing.is_none() {
-                    let _ = crate::refresh::for_run(store, &account);
                     let _ = view.sync(store, &account);
                 }
             }
@@ -743,7 +740,6 @@ pub fn run(
                 "aswap: {provider}:{} got a new token after this provider started; resuming on the same account",
                 account.label
             );
-            let _ = crate::refresh::for_run(store, &account);
             patiently("handing over the new token", || view.sync(store, &account))?;
             omit_one_shot(auto_args.as_ref().unwrap(), &mut terminal)?;
             switch_slot(store, &mut gate, &mut terminal)?;
@@ -1052,7 +1048,6 @@ pub fn run(
         drop(lease);
         account = next;
         lease = next_lease;
-        let _ = crate::refresh::for_run(store, &account);
         patiently("preparing the provider's view", || {
             view.select(store, &account)
         })?;
@@ -2360,7 +2355,7 @@ fn entries_from_cache(store: &Store, provider: Provider) -> Result<Vec<(Account,
             } else {
                 usage::Cached::default()
             };
-            let cache = usage::judged(cache, usage::local_login(store, &a, now()), false);
+            let cache = usage::judged(cache, usage::local_login(store, &a, now()));
             let cache = crate::agy::judged(store, &a, cache, now());
             Ok((a, cache))
         })
