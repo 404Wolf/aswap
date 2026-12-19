@@ -8,10 +8,16 @@
 //! points per run on it or on an alias of it (one identity shares quota),
 //! counting runs already there and runs assigned in this call, so runs
 //! spread instead of herding onto the single best account. The rule itself
-//! is the single-run [`Select::pick`] over these debited numbers: the
-//! threshold, `prefer`, hysteresis, cooldown and the last resort (any
-//! account whose debited use is under 100 %) are exactly the single-run
-//! rules. A forced run with nowhere to go waits.
+//! is the single-run [`Select::pick_scored`] over these debited numbers:
+//! the threshold, `prefer`, hysteresis and cooldown judge debited use (for
+//! a proactive move, the current account's raw use must exceed the
+//! target's debited use by the hysteresis); the last resort admits any
+//! account whose *raw* use is under 100 % and takes the least debited, so
+//! the debit spreads runs but never refuses an account with quota left. A
+//! forced run with nowhere to go waits.
+//!
+//! A launch pinned to `--account X` starts on X unless X is excluded; then
+//! a plain pin waits and `--account X --auto` is placed like any launch.
 //!
 //! The returned [`Plan`] is also the selection trace: every run's eligible
 //! accounts with their debited scores, every exclusion with its fixed
@@ -45,6 +51,53 @@ impl Default for Settings {
             threshold: DEFAULT_THRESHOLD,
             prefer: Prefer::default(),
             spread_debit: DEFAULT_SPREAD_DEBIT,
+        }
+    }
+}
+
+/// Why settings were refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsError {
+    /// The threshold is not a number from 0 to 100.
+    Threshold,
+    /// The spread debit is not a finite number from 0 to 100.
+    SpreadDebit,
+}
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Threshold => "threshold outside 0 to 100",
+            Self::SpreadDebit => "spread debit outside 0 to 100",
+        })
+    }
+}
+impl std::error::Error for SettingsError {}
+
+impl Settings {
+    /// Checks the ranges, for whoever parses settings.
+    pub fn check(&self) -> Result<(), SettingsError> {
+        if !(0.0..=100.0).contains(&self.threshold) {
+            return Err(SettingsError::Threshold);
+        }
+        if !(0.0..=100.0).contains(&self.spread_debit) {
+            return Err(SettingsError::SpreadDebit);
+        }
+        Ok(())
+    }
+    /// The settings [`assign`] uses: each value clamped into its range,
+    /// a value that is not a number replaced by its default.
+    pub fn clamped(self) -> Self {
+        let clamp = |v: f64, default: f64| {
+            if v.is_nan() {
+                default
+            } else {
+                v.clamp(0.0, 100.0)
+            }
+        };
+        Self {
+            threshold: clamp(self.threshold, DEFAULT_THRESHOLD),
+            prefer: self.prefer,
+            spread_debit: clamp(self.spread_debit, DEFAULT_SPREAD_DEBIT),
         }
     }
 }
@@ -116,7 +169,8 @@ enum LoadKey {
 pub enum Mode {
     /// Any allowed account.
     Auto,
-    /// `--account X` without `--auto`: told, never moved.
+    /// `--account X` without `--auto`: launched on X, then told, never
+    /// moved.
     Pinned(AccountId),
     /// `--account X --auto`: starts on X (reserved or not) and moves.
     PinnedAuto(AccountId),
@@ -145,7 +199,8 @@ pub struct Run<R> {
     pub force: Force,
     /// When it last switched (Unix seconds; 0 never).
     pub last_switch: u64,
-    /// Run-scoped exclusions (refusals, model rejections, aliases).
+    /// Run-scoped exclusions (refusals, model rejections). Each covers
+    /// the account's aliases too (same identity).
     #[serde(default)]
     pub rejected: BTreeSet<AccountId>,
     #[serde(default)]
@@ -175,8 +230,22 @@ pub enum Exclusion {
     Policy,
 }
 
-/// The fixed reason `account` is no target for `run`, if any.
-pub fn exclusion<R>(run: &Run<R>, pool: &Pool) -> Option<Exclusion> {
+/// The identities of the accounts `run` rejected, as `pool` knows them:
+/// rejecting an account rejects its aliases.
+pub fn rejected_identities<R>(run: &Run<R>, pool: &[Pool]) -> BTreeSet<IdentityHash> {
+    pool.iter()
+        .filter(|p| run.rejected.contains(&p.account.id))
+        .filter_map(|p| p.account.identity.clone())
+        .collect()
+}
+
+/// The fixed reason `account` is no target for `run`, if any;
+/// `rejected` is [`rejected_identities`] of the run.
+pub fn exclusion<R>(
+    run: &Run<R>,
+    rejected: &BTreeSet<IdentityHash>,
+    pool: &Pool,
+) -> Option<Exclusion> {
     let account = &pool.account;
     Some(if run.account.as_ref() == Some(&account.id) {
         Exclusion::Current
@@ -186,7 +255,12 @@ pub fn exclusion<R>(run: &Run<R>, pool: &Pool) -> Option<Exclusion> {
         Exclusion::NeedsLogin
     } else if !account.allowed(run.mode.pin()) {
         Exclusion::Reserved
-    } else if run.rejected.contains(&account.id) {
+    } else if run.rejected.contains(&account.id)
+        || account
+            .identity
+            .as_ref()
+            .is_some_and(|i| rejected.contains(i))
+    {
         Exclusion::Rejected
     } else if let (Some(model), Some(models)) = (&run.model, &pool.models)
         && !models.contains(model)
@@ -269,11 +343,12 @@ pub fn assign<R: Clone>(
     let candidates = |run: &Run<R>| -> (Vec<usize>, Excluded) {
         let mut eligible = Vec::new();
         let mut excluded = Vec::new();
+        let rejected = rejected_identities(run, pool);
         for (i, p) in pool.iter().enumerate() {
             if p.account.kind != run.kind {
                 continue;
             }
-            match exclusion(run, p) {
+            match exclusion(run, &rejected, p) {
                 Some(why) => excluded.push((p.account.id.clone(), why)),
                 None => eligible.push(i),
             }
@@ -294,16 +369,50 @@ pub fn assign<R: Clone>(
     let mut steps = Vec::with_capacity(runs.len());
     for (i, eligible, excluded) in order {
         let run = &runs[i];
-        if matches!(run.mode, Mode::Pinned(_)) {
+        let pinned_launch = run
+            .mode
+            .pin()
+            .filter(|_| run.account.is_none())
+            .and_then(|pin| {
+                eligible
+                    .iter()
+                    .copied()
+                    .find(|&k| &pool[k].account.id == pin)
+            });
+        if let Some(k) = pinned_launch {
+            let target = &pool[k];
+            *load.entry(target.load_key()).or_default() += 1;
             steps.push(Step {
                 run: run.id.clone(),
-                outcome: Outcome::Told,
+                outcome: Outcome::Move {
+                    to: target.account.id.clone(),
+                    last_resort: false,
+                },
                 eligible: Vec::new(),
                 excluded,
             });
             continue;
         }
-        let s = settings.get(&run.kind).copied().unwrap_or_default();
+        if matches!(run.mode, Mode::Pinned(_)) {
+            // Told when running; a launch whose pin is excluded waits.
+            let outcome = if run.account.is_some() {
+                Outcome::Told
+            } else {
+                Outcome::Wait
+            };
+            steps.push(Step {
+                run: run.id.clone(),
+                outcome,
+                eligible: Vec::new(),
+                excluded,
+            });
+            continue;
+        }
+        let s = settings
+            .get(&run.kind)
+            .copied()
+            .unwrap_or_default()
+            .clamped();
         let family = run.family.as_deref();
         let scored: Vec<Scored> = eligible
             .iter()
@@ -318,6 +427,13 @@ pub fn assign<R: Clone>(
                     weekly_reset: view.weekly_reset,
                     load: n,
                 }
+            })
+            .collect();
+        let raw: Vec<Candidate> = scored
+            .iter()
+            .map(|c| Candidate {
+                used: c.used,
+                weekly_reset: c.weekly_reset,
             })
             .collect();
         let debited: Vec<Candidate> = scored
@@ -344,7 +460,7 @@ pub fn assign<R: Clone>(
             pinned: run.account.is_some() && run.account.as_ref() == run.mode.pin(),
             force,
         };
-        let outcome = match select.pick(&debited) {
+        let outcome = match select.pick_scored(&raw, &debited) {
             Some(k) => {
                 let target = &pool[eligible[k]];
                 *load.entry(target.load_key()).or_default() += 1;

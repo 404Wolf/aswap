@@ -137,11 +137,11 @@ fn weekly_reset_prefers_the_soonest_reset_under_the_threshold() {
 
 #[test]
 fn last_resort_then_wait() {
-    // Nothing under 90 % after the debit: the least debited under 100 %,
-    // then wait.
-    let pool = vec![blocked(pool("a", 100.0)), pool("b", 92.0), pool("c", 95.0)];
+    // Nothing under 90 % after the debit: the least debited among accounts
+    // whose raw use is under 100 %, however loaded.
+    let fleet = vec![blocked(pool("a", 100.0)), pool("b", 92.0), pool("c", 95.0)];
     let runs: Vec<_> = (1..=3).map(|n| run(n, Some("a"))).collect();
-    let plan = assign(&runs, &pool, &headroom(), AT);
+    let plan = assign(&runs, &fleet, &headroom(), AT);
     assert_eq!(
         plan.outcome(&1),
         Some(&Outcome::Move {
@@ -150,7 +150,130 @@ fn last_resort_then_wait() {
         })
     );
     assert_eq!(to(&plan, 2).as_deref(), Some("c"));
-    assert_eq!(plan.outcome(&3), Some(&Outcome::Wait));
+    assert_eq!(to(&plan, 3).as_deref(), Some("b"));
+    // Raw use at 100 % is no quota: wait.
+    let plan = assign(
+        &runs[..1],
+        &[blocked(pool("a", 100.0)), pool("b", 100.0)],
+        &headroom(),
+        AT,
+    );
+    assert_eq!(plan.outcome(&1), Some(&Outcome::Wait));
+}
+
+#[test]
+fn the_debit_never_refuses_an_account_with_quota_left() {
+    // One account at 0 % with ten live runs (debited 100): a launch still
+    // lands on it, as the last resort.
+    let mut only = pool("a", 0.0);
+    only.load = 10;
+    let plan = assign(&[run(1, None)], &[only], &headroom(), AT);
+    assert_eq!(
+        plan.outcome(&1),
+        Some(&Outcome::Move {
+            to: id("a"),
+            last_resort: true
+        })
+    );
+    // A blocked run moves to B at 20 % with eight runs on it.
+    let mut b = pool("b", 20.0);
+    b.load = 8;
+    let plan = assign(
+        &[run(1, Some("x"))],
+        &[blocked(pool("x", 100.0)), b],
+        &headroom(),
+        AT,
+    );
+    assert_eq!(to(&plan, 1).as_deref(), Some("b"));
+}
+
+#[test]
+fn pinned_launches_start_on_their_pin() {
+    let fleet = vec![pool("x", 50.0), pool("b", 10.0)];
+    for mode in [Mode::Pinned(id("x")), Mode::PinnedAuto(id("x"))] {
+        let mut r = run(1, None);
+        r.mode = mode;
+        let plan = assign(&[r], &fleet, &headroom(), AT);
+        assert_eq!(
+            plan.outcome(&1),
+            Some(&Outcome::Move {
+                to: id("x"),
+                last_resort: false
+            })
+        );
+    }
+    // The pin excluded: a plain pin waits, `--auto` is placed normally.
+    let fleet = vec![blocked(pool("x", 50.0)), pool("b", 10.0)];
+    let mut r = run(1, None);
+    r.mode = Mode::Pinned(id("x"));
+    assert_eq!(
+        assign(&[r.clone()], &fleet, &headroom(), AT).outcome(&1),
+        Some(&Outcome::Wait)
+    );
+    r.mode = Mode::PinnedAuto(id("x"));
+    assert_eq!(
+        to(&assign(&[r], &fleet, &headroom(), AT), 1).as_deref(),
+        Some("b")
+    );
+}
+
+#[test]
+fn a_pinned_launch_carries_load_for_later_runs() {
+    // The pinned launch lands on B first (fewest choices), so the next
+    // launch sees B debited and takes C.
+    let pool = vec![pool("b", 10.0), pool("c", 15.0)];
+    let mut pinned = run(1, None);
+    pinned.mode = Mode::Pinned(id("b"));
+    pinned.rejected.insert(id("c"));
+    let plan = assign(&[run(2, None), pinned], &pool, &headroom(), AT);
+    assert_eq!(to(&plan, 1).as_deref(), Some("b"));
+    assert_eq!(to(&plan, 2).as_deref(), Some("c"));
+}
+
+#[test]
+fn rejecting_an_account_rejects_its_aliases() {
+    let same = IdentityHash::new("sha256:same").unwrap();
+    let mut b = pool("b", 10.0);
+    b.account.identity = Some(same.clone());
+    let mut b2 = pool("b2", 10.0);
+    b2.account.identity = Some(same);
+    let pool = vec![blocked(pool("a", 100.0)), b, b2, pool("c", 60.0)];
+    let mut r = run(1, Some("a"));
+    r.rejected.insert(id("b"));
+    let plan = assign(&[r], &pool, &headroom(), AT);
+    assert_eq!(to(&plan, 1).as_deref(), Some("c"));
+    assert!(
+        plan.steps[0]
+            .excluded
+            .contains(&(id("b2"), Exclusion::Rejected))
+    );
+}
+
+#[test]
+fn settings_are_checked_and_clamped() {
+    assert_eq!(Settings::default().check(), Ok(()));
+    let bad = |threshold, spread_debit| Settings {
+        threshold,
+        spread_debit,
+        prefer: Prefer::Headroom,
+    };
+    assert_eq!(bad(101.0, 10.0).check(), Err(SettingsError::Threshold));
+    assert_eq!(bad(f64::NAN, 10.0).check(), Err(SettingsError::Threshold));
+    assert_eq!(bad(90.0, -1.0).check(), Err(SettingsError::SpreadDebit));
+    assert_eq!(
+        bad(90.0, f64::INFINITY).check(),
+        Err(SettingsError::SpreadDebit)
+    );
+    assert_eq!(
+        bad(f64::NAN, f64::NAN).clamped(),
+        bad(DEFAULT_THRESHOLD, DEFAULT_SPREAD_DEBIT)
+    );
+    assert_eq!(bad(150.0, -5.0).clamped(), bad(100.0, 0.0));
+    // A negative debit never herds: it counts as zero.
+    let pool = vec![blocked(pool("a", 100.0)), pool("b", 10.0), pool("c", 30.0)];
+    let runs: Vec<_> = (1..=4).map(|n| run(n, Some("a"))).collect();
+    let plan = assign(&runs, &pool, &settings(-50.0, Prefer::Headroom), AT);
+    assert_eq!(counts(&plan), BTreeMap::from([("b".into(), 4)]));
 }
 
 #[test]
@@ -421,20 +544,31 @@ impl Rng {
 }
 
 /// Spec section 14, tier 1: no account receives more than its share while
-/// another eligible one has more debited headroom. For the last run placed
-/// on each account `a`, every account `b` eligible for that run had at
-/// least as much debited use then as `a` had, and `b`'s debited use only
-/// grows afterwards; so with final loads `L`:
+/// another eligible one has more debited headroom (under `prefer =
+/// headroom`; `weekly-reset` deliberately fills the soonest reset first).
+/// Loads are per identity (aliases share one). For the last run placed on
+/// each identity, on account `a`, every account `b` eligible for that run
+/// with quota left had at least as much debited use then as `a` had, and
+/// `b`'s debited use only grows afterwards; so with final loads `L`:
 /// `used(a) + d * (L(a) - 1) <= used(b) + d * L(b)`.
 #[test]
 fn property_no_account_gets_more_than_its_share() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for case in 0..2_000 {
+    for case in 0..3_000 {
         let accounts = 1 + rng.below(6) as usize;
         let debit = [0.0, 5.0, 10.0, 25.0][rng.below(4) as usize];
         let mut pool_: Vec<Pool> = vec![blocked(pool("src", 100.0))];
+        // Up to three identities; aliases share one reading.
+        let group_used: Vec<f64> = (0..3).map(|_| rng.below(101) as f64).collect();
         for i in 0..accounts {
-            let mut p = pool(&format!("p{i}"), rng.below(101) as f64);
+            let group = rng.below(5);
+            let mut p = if group < 3 {
+                let mut p = pool(&format!("p{i}"), group_used[group as usize]);
+                p.account.identity = Some(IdentityHash::new(format!("id{group}")).unwrap());
+                p
+            } else {
+                pool(&format!("p{i}"), rng.below(101) as f64)
+            };
             p.load = rng.below(4) as u32;
             pool_.push(p);
         }
@@ -442,7 +576,7 @@ fn property_no_account_gets_more_than_its_share() {
             .map(|n| {
                 let mut r = run(n, Some("src"));
                 for i in 0..accounts {
-                    if rng.below(4) == 0 {
+                    if rng.below(5) == 0 {
                         r.rejected.insert(id(&format!("p{i}")));
                     }
                 }
@@ -450,54 +584,59 @@ fn property_no_account_gets_more_than_its_share() {
             })
             .collect();
         let plan = assign(&runs, &pool_, &settings(debit, Prefer::Headroom), AT);
-        // Final loads.
-        let mut load: BTreeMap<AccountId, u32> = pool_
-            .iter()
-            .map(|p| (p.account.id.clone(), p.load))
-            .collect();
-        for s in &plan.steps {
-            if let Outcome::Move { to, .. } = &s.outcome {
-                *load.get_mut(to).unwrap() += 1;
-            }
-        }
-        let used = |a: &AccountId| {
-            pool_
-                .iter()
-                .find(|p| &p.account.id == a)
-                .unwrap()
-                .reading
-                .used
-                .unwrap()
+        let entry = |a: &AccountId| pool_.iter().find(|p| &p.account.id == a).unwrap();
+        let key = |a: &AccountId| match &entry(a).account.identity {
+            Some(i) => i.as_str().to_string(),
+            None => a.to_string(),
         };
-        let mut last: BTreeMap<AccountId, &Step<u32>> = BTreeMap::new();
+        let used = |a: &AccountId| entry(a).reading.used.unwrap();
+        // Final loads per identity.
+        let mut load: BTreeMap<String, u32> = BTreeMap::new();
+        for p in &pool_ {
+            *load.entry(key(&p.account.id)).or_default() += p.load;
+        }
+        let mut last: BTreeMap<String, (AccountId, &Step<u32>)> = BTreeMap::new();
         for s in &plan.steps {
             if let Outcome::Move { to, .. } = &s.outcome {
-                last.insert(to.clone(), s);
+                *load.get_mut(&key(to)).unwrap() += 1;
+                last.insert(key(to), (to.clone(), s));
             }
         }
-        for (a, step) in &last {
-            let mine = used(a) + debit * f64::from(load[a] - 1);
-            assert!(mine < 100.0, "case {case}: {a} over 100 %");
+        for (k, (a, step)) in &last {
+            assert!(used(a) < 100.0, "case {case}: {a} has no quota");
+            let mine = used(a) + debit * f64::from(load[k] - 1);
             let r = runs.iter().find(|r| r.id == step.run).unwrap();
+            let rejected = rejected_identities(r, &pool_);
             for p in &pool_ {
                 let b = &p.account.id;
-                if b == a || exclusion(r, p).is_some() {
+                if b == a || used(b) >= 100.0 || exclusion(r, &rejected, p).is_some() {
                     continue;
                 }
-                let theirs = used(b) + debit * f64::from(load[b]);
+                let theirs = used(b) + debit * f64::from(load[&key(b)]);
                 assert!(
                     mine <= theirs,
                     "case {case}: {a} at {mine} while {b} eligible at {theirs}"
                 );
             }
         }
-        // Every forced run either moved or found nothing under 100 %.
+        // A forced run waits only when no eligible account has quota left,
+        // and never lands on an alias of an account it rejected.
         for s in &plan.steps {
-            if s.outcome == Outcome::Wait {
-                assert!(
-                    s.eligible.iter().all(|c| c.debited.unwrap() >= 100.0),
+            let r = runs.iter().find(|r| r.id == s.run).unwrap();
+            match &s.outcome {
+                Outcome::Wait => assert!(
+                    s.eligible.iter().all(|c| c.used.unwrap() >= 100.0),
                     "case {case}"
-                );
+                ),
+                Outcome::Move { to, .. } => assert!(
+                    !rejected_identities(r, &pool_).iter().any(|i| entry(to)
+                        .account
+                        .identity
+                        .as_ref()
+                        == Some(i)),
+                    "case {case}: {to} is a rejected alias"
+                ),
+                _ => {}
             }
         }
     }

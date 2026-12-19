@@ -26,8 +26,8 @@ impl HostPolicy {
     }
 }
 
-/// Whether `text` matches `pattern` (`*` and `?` wildcards), in linear
-/// time: the classic backtrack-to-last-star walk.
+/// Whether `text` matches `pattern` (`*` and `?` wildcards): the classic
+/// backtrack-to-last-star walk, O(pattern × text) at worst.
 pub fn glob(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();

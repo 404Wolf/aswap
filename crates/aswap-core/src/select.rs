@@ -90,23 +90,37 @@ pub struct Select {
 impl Select {
     /// The index of the candidate to switch to; none to stay.
     pub fn pick(&self, candidates: &[Candidate]) -> Option<usize> {
+        self.pick_scored(candidates, candidates)
+    }
+
+    /// [`Select::pick`] when the ranking score differs from the reading:
+    /// `scored[i]` is `raw[i]` with its use raised (the fleet's load
+    /// debit). The threshold pass, `prefer` and hysteresis judge the
+    /// scores; the last resort admits any candidate whose *raw* use is
+    /// under [`LAST_RESORT_CEILING`] and takes the lowest score, so a load
+    /// debit ranks accounts but never refuses one with quota left.
+    pub fn pick_scored(&self, raw: &[Candidate], scored: &[Candidate]) -> Option<usize> {
+        debug_assert_eq!(raw.len(), scored.len());
         if self.force == Force::None
             && (self.pinned || self.cooling || self.current.is_none_or(|v| v < self.threshold))
         {
             return None;
         }
         let forced = self.force != Force::None;
-        let best = |ceiling: f64, prefer: Prefer| {
-            rank(candidates, prefer, |c| {
-                c.used.filter(|v| {
-                    *v < ceiling
-                        && (forced || self.current.is_some_and(|u| u - v >= HYSTERESIS_POINTS))
-                })
+        let under_threshold = rank(scored, self.prefer, |_, c| {
+            c.used.filter(|v| {
+                *v < self.threshold
+                    && (forced || self.current.is_some_and(|u| u - v >= HYSTERESIS_POINTS))
             })
-        };
-        best(self.threshold, self.prefer).or_else(|| {
+        });
+        under_threshold.or_else(|| {
             (self.force == Force::Exhausted)
-                .then(|| best(LAST_RESORT_CEILING, Prefer::Headroom))
+                .then(|| {
+                    rank(scored, Prefer::Headroom, |i, c| {
+                        c.used
+                            .filter(|_| raw[i].used.is_some_and(|v| v < LAST_RESORT_CEILING))
+                    })
+                })
                 .flatten()
         })
     }
@@ -121,7 +135,7 @@ pub fn earlier_reset(
     threshold: f64,
     current_reset: Option<u64>,
 ) -> Option<usize> {
-    let best = rank(candidates, Prefer::WeeklyReset, |c| {
+    let best = rank(candidates, Prefer::WeeklyReset, |_, c| {
         c.used.filter(|v| *v < threshold)
     })?;
     let sooner = match (candidates[best].weekly_reset, current_reset) {
@@ -138,7 +152,7 @@ pub fn earlier_reset(
 fn rank(
     candidates: &[Candidate],
     prefer: Prefer,
-    used: impl Fn(&Candidate) -> Option<f64>,
+    used: impl Fn(usize, &Candidate) -> Option<f64>,
 ) -> Option<usize> {
     candidates
         .iter()
@@ -151,7 +165,7 @@ fn rank(
             Some((
                 i,
                 (prefer == Prefer::WeeklyReset && reset.is_none(), reset),
-                used(c)?,
+                used(i, c)?,
             ))
         })
         .min_by(|a, b| {
