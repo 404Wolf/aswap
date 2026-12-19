@@ -971,13 +971,11 @@ pub fn prepare_view(view: &Path, home: &Path) -> Result<()> {
             symlink(&source, view.join(name)).safe("cannot link shared agy state")?;
         }
     }
-    if view.join("skills").symlink_metadata().is_err() {
-        if let Some(agents_skills) = home.parent().map(|p| p.join(".agents").join("skills")) {
-            if agents_skills.exists() {
-                symlink(&agents_skills, view.join("skills"))
-                    .safe("cannot link shared ~/.agents/skills")?;
-            }
-        }
+    if view.join("skills").symlink_metadata().is_err()
+        && let Some(agents_skills) = home.parent().map(|p| p.join(".agents").join("skills"))
+        && agents_skills.exists()
+    {
+        symlink(&agents_skills, view.join("skills")).safe("cannot link shared ~/.agents/skills")?;
     }
     let app = view.join(APP);
     store::private_dir(&app)?;
@@ -2524,7 +2522,10 @@ esac
 
         prepare_view(&view, &gemini_home).unwrap();
 
-        assert_eq!(std::fs::read_link(view.join("skills")).unwrap(), agents_skills);
+        assert_eq!(
+            std::fs::read_link(view.join("skills")).unwrap(),
+            agents_skills
+        );
     }
 
     #[test]
@@ -2541,6 +2542,9 @@ esac
 
         prepare_view(&view, &gemini_home).unwrap();
 
-        assert_eq!(std::fs::read_link(view.join("skills")).unwrap(), gemini_skills);
+        assert_eq!(
+            std::fs::read_link(view.join("skills")).unwrap(),
+            gemini_skills
+        );
     }
 }

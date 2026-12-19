@@ -1060,8 +1060,9 @@ fn execute(cli: Cli) -> Result<i32> {
                         aswap::coordination::spawn_sync(&store);
                         let update_cfg = store::update_config().unwrap_or_default();
                         if update_cfg.auto_reexec {
-                            aswap::update::BinaryWatch::current_exe()
-                                .map(|w| (w, Duration::from_secs(update_cfg.healthcheck_timeout_secs)))
+                            aswap::update::BinaryWatch::current_exe().map(|w| {
+                                (w, Duration::from_secs(update_cfg.healthcheck_timeout_secs))
+                            })
                         } else {
                             None
                         }
@@ -1179,15 +1180,16 @@ fn execute(cli: Cli) -> Result<i32> {
         Action::Update { action } => {
             let cfg = store::update_config()?;
             let state_dir = store::update_state_dir()?;
-            let resolve_target = |override_path: Option<std::path::PathBuf>| -> Result<std::path::PathBuf> {
-                if let Some(p) = override_path {
-                    return Ok(p);
-                }
-                if let Some(p) = cfg.target_path.clone() {
-                    return Ok(p);
-                }
-                std::env::current_exe().safe("cannot determine current executable path")
-            };
+            let resolve_target =
+                |override_path: Option<std::path::PathBuf>| -> Result<std::path::PathBuf> {
+                    if let Some(p) = override_path {
+                        return Ok(p);
+                    }
+                    if let Some(p) = cfg.target_path.clone() {
+                        return Ok(p);
+                    }
+                    std::env::current_exe().safe("cannot determine current executable path")
+                };
             match action {
                 UpdateAction::Healthcheck => {
                     output(

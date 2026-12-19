@@ -305,6 +305,13 @@ restart is refused; --continue/--last are never used as a fallback. Tracker
 metadata observations are conservative; provider versions that move recording
 outside the child process tree may require an explicit session UUID.
 
+An idle run must cost next to nothing: wrappers live for days. Codex and agy
+trees are fully rescanned (a readlink per descriptor) only when a process's
+fd count or children change, a descriptor naming a conversation is closed or
+replaced, a diagnostic asks for a fresh look, or 20 s passed; otherwise a
+tick costs a stat and a read per process. This holds before any rollout
+exists, so a provider left at a fresh prompt is not rescanned every 250 ms.
+
 Commands inherit the OS working directory; no current_dir/chdir operation is
 applied. Synthetic process tests invoke aswap from a separate project directory,
 verify os.getcwd() inside both providers and through a forced switch, and assert
@@ -507,7 +514,10 @@ current transcript is followed when the conversation changes (a /clear), and
 the conversation's subagent transcripts written since launch
 (`<id>/subagents/`, and workflow agents in `subagents/workflows/wf_*/`) are
 read too, since a subagent may record a limit before
-the main thread does. Transcript content is neither retained nor logged. While no transcript is
+the main thread does. A long session accumulates hundreds of these, so they
+are not stat'ed every second: inotify watches each directory listed, and
+they are listed again only after it reports a change (or a minute passed, or
+a read stopped short). Without inotify every one-second look lists them. Transcript content is neither retained nor logged. While no transcript is
 known, a limit notice on screen counts if shown 10 seconds or more after
 launch, when a redraw is over. The 2026-11-14 incident: a resumed conversation
 that had ended on a weekly limit redrew the notice, and the run rejected and

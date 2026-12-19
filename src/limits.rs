@@ -53,8 +53,16 @@ pub struct Limits {
     main: Option<Tail>,
     /// Its subagents' transcripts written since launch: a subagent can hit a
     /// limit (and record it only there) before the main thread calls again.
-    subagents: std::collections::BTreeMap<PathBuf, Tail>,
+    /// Hashed, not ordered: a long session keeps hundreds of them, looked
+    /// up every second, and ordered `PathBuf` keys compare component by
+    /// component.
+    subagents: std::collections::HashMap<PathBuf, Tail>,
     scanned: Option<Instant>,
+    /// When the subagent transcripts were last listed and read.
+    listed: Option<Instant>,
+    /// Kernel notice of writes under the subagent directories, so an idle
+    /// session does not stat every subagent transcript every second.
+    watch: Option<Watch>,
     seen: bool,
     screen_seen: bool,
     pending: Option<PendingScreen>,
@@ -160,6 +168,8 @@ impl Limits {
             main,
             subagents: Default::default(),
             scanned: None,
+            listed: None,
+            watch: None,
             seen: false,
             screen_seen: false,
             pending: None,
@@ -205,6 +215,8 @@ impl Limits {
             self.main = current.map(|path| Tail::found(path, self.launched_wall));
             self.subagents.clear();
             self.scanned = None;
+            self.listed = None;
+            self.watch = None;
             self.pending = None;
         }
         if let Some(tail) = &mut self.main {
@@ -572,21 +584,47 @@ impl Limits {
     /// Whether a subagent transcript under `dir` (`<id>/subagents/`, up to
     /// two levels deep) written since launch gained a limit entry. Looked at
     /// once a second, or now when `fresh`.
+    ///
+    /// A long session keeps hundreds of subagent transcripts. While inotify
+    /// watches every directory listed, they are listed and read again only
+    /// after the kernel reported a change there (or `WATCHED_RESCAN` passed),
+    /// not every second. Without a watch every look lists them.
     fn subagents_limited(&mut self, dir: &std::path::Path, fresh: bool) -> bool {
         if !fresh && self.scanned.is_some_and(|at| at.elapsed() < SCAN) {
             return false;
         }
         self.scanned = Some(Instant::now());
+        // Drain before listing: a write after this drain is either seen by
+        // the listing below or reported again for the next look.
+        let quiet = self.watch.as_mut().is_some_and(Watch::quiet);
+        if !fresh && quiet && self.listed.is_some_and(|at| at.elapsed() < WATCHED_RESCAN) {
+            return false;
+        }
+        self.listed = Some(Instant::now());
+        #[cfg(test)]
+        SUBAGENT_LISTINGS.with(|listings| listings.set(listings.get() + 1));
+        if self.watch.is_none() {
+            self.watch = Watch::new();
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.armed = true;
+        }
         let since = self.launched_wall;
         let mut files = Vec::new();
-        subagent_files(dir, 0, since, &mut files);
+        subagent_files(dir, 0, since, self.watch.as_mut(), &mut files);
         let mut found = false;
+        let mut behind = false;
         for (path, metadata) in files {
             let tail = self
                 .subagents
-                .entry(path.clone())
-                .or_insert_with(|| Tail::found(path, since));
+                .entry(path)
+                .or_insert_with_key(|path| Tail::found(path.clone(), since));
             found |= tail.read(since, &metadata);
+            // More is queued than one read takes, or it could not be read.
+            behind |= tail.read_stamp.is_none();
+        }
+        if behind && let Some(watch) = &mut self.watch {
+            watch.armed = false;
         }
         found
     }
@@ -594,16 +632,107 @@ impl Limits {
 
 /// How often subagent transcripts are looked for.
 const SCAN: Duration = Duration::from_secs(1);
+#[cfg(test)]
+thread_local! {
+    static SUBAGENT_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// How often watched subagent transcripts are listed and read even though
+/// the kernel reported no change, in case a notice was lost.
+const WATCHED_RESCAN: Duration = Duration::from_secs(60);
+
+/// An inotify instance watching the subagent directories.
+struct Watch {
+    fd: std::os::fd::OwnedFd,
+    /// Whether every directory of the last listing is watched and every
+    /// transcript in it was read to its end: only then can a quiet queue
+    /// stand for an unchanged listing.
+    armed: bool,
+}
+
+impl Watch {
+    /// Writes, truncation, metadata changes and entries added, removed or
+    /// renamed in a watched directory, or the directory itself going away.
+    const EVENTS: u32 = libc::IN_MODIFY
+        | libc::IN_ATTRIB
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF
+        | libc::IN_ONLYDIR;
+
+    fn new() -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: inotify_init1 takes no pointers; a non-negative result is
+        // a new descriptor owned by nothing else.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        (fd >= 0).then(|| Self {
+            // SAFETY: see above.
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            armed: false,
+        })
+    }
+
+    /// Watch `dir` before it is listed; a directory that can't be watched
+    /// disarms the shortcut.
+    fn add(&mut self, dir: &std::path::Path) {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let added = std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            let wd = unsafe {
+                libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), Self::EVENTS)
+            };
+            wd >= 0
+        });
+        self.armed &= added;
+    }
+
+    /// Whether nothing changed since the last listing: armed, and no event
+    /// (an overflow included) is queued. Drains the queue.
+    fn quiet(&mut self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut events = false;
+        let mut buffer = [0u8; 4096];
+        loop {
+            // SAFETY: the buffer is valid for writes of its length.
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            if n > 0 {
+                events = true;
+                continue;
+            }
+            let error = (n < 0).then(|| std::io::Error::last_os_error().kind());
+            if error == Some(std::io::ErrorKind::Interrupted) {
+                continue;
+            }
+            // Empty (EAGAIN), or an error: never call an unreadable queue quiet.
+            let empty = error == Some(std::io::ErrorKind::WouldBlock);
+            return self.armed && empty && !events;
+        }
+    }
+}
 
 /// `.jsonl` files under `dir`, at most two levels down, modified since `since`:
 /// `subagents/agent-*.jsonl` and workflow agents'
 /// `subagents/workflows/wf_*/agent-*.jsonl`.
+/// Each directory listed is watched first, when `watch` is given.
 fn subagent_files(
     dir: &std::path::Path,
     depth: usize,
     since: SystemTime,
+    mut watch: Option<&mut Watch>,
     out: &mut Vec<(PathBuf, Metadata)>,
 ) {
+    if let Some(watch) = watch.as_deref_mut() {
+        watch.add(dir);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -613,7 +742,7 @@ fn subagent_files(
         };
         let path = entry.path();
         if kind.is_dir() && depth < 2 {
-            subagent_files(&path, depth + 1, since, out);
+            subagent_files(&path, depth + 1, since, watch.as_deref_mut(), out);
         } else if kind.is_file()
             && path.extension().is_some_and(|e| e == "jsonl")
             && let Ok(metadata) = entry.metadata()
@@ -1365,6 +1494,92 @@ mod tests {
         )
         .unwrap();
         assert!(limits.check(Some(&tracker), false, true));
+    }
+
+    #[test]
+    fn idle_subagent_transcripts_are_not_listed_again_until_one_changes() {
+        let (home, _path, tracker) = setup("");
+        let mut limits = Limits::new(Some(&tracker));
+        let dir = home
+            .path()
+            .join("projects")
+            .join("-synthetic")
+            .join(ID)
+            .join("subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        // A long session's many finished subagents.
+        for n in 0..200 {
+            std::fs::write(
+                dir.join(format!("agent-{n}.jsonl")),
+                entry(SystemTime::now(), "server_error") + "\n",
+            )
+            .unwrap();
+        }
+        let listings = || SUBAGENT_LISTINGS.with(std::cell::Cell::get);
+        let look = |limits: &mut Limits| {
+            limits.scanned = limits.scanned.map(|at| at - SCAN);
+            limits.check(Some(&tracker), false, false)
+        };
+        assert!(!look(&mut limits));
+        let first = listings();
+        if limits.watch.is_none() {
+            // No inotify here: every look lists them, as before.
+            return;
+        }
+        for _ in 0..5 {
+            assert!(!look(&mut limits));
+        }
+        assert_eq!(listings(), first, "an idle session lists nothing");
+        // A subagent resumed long after it finished hits the limit.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("agent-7.jsonl"))
+            .unwrap()
+            .write_all((entry(SystemTime::now(), "rate_limit") + "\n").as_bytes())
+            .unwrap();
+        assert!(look(&mut limits));
+        assert_eq!(listings(), first + 1);
+    }
+
+    #[test]
+    fn a_new_workflow_directory_is_watched_once_listed() {
+        let (home, _path, tracker) = setup("");
+        let mut limits = Limits::new(Some(&tracker));
+        let dir = home
+            .path()
+            .join("projects")
+            .join("-synthetic")
+            .join(ID)
+            .join("subagents");
+        let look = |limits: &mut Limits| {
+            limits.scanned = limits.scanned.map(|at| at - SCAN);
+            limits.check(Some(&tracker), false, false)
+        };
+        // Not created yet: nothing to watch, so it is looked for each time.
+        assert!(!look(&mut limits));
+        let listings = SUBAGENT_LISTINGS.with(std::cell::Cell::get);
+        assert!(!look(&mut limits));
+        assert_eq!(SUBAGENT_LISTINGS.with(std::cell::Cell::get), listings + 1);
+        let workflow = dir.join("workflows").join("wf_synthetic");
+        std::fs::create_dir_all(&workflow).unwrap();
+        assert!(!look(&mut limits));
+        assert!(!look(&mut limits));
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(
+            workflow.join("agent-c3.jsonl"),
+            entry(SystemTime::now(), "server_error") + "\n",
+        )
+        .unwrap();
+        assert!(!look(&mut limits));
+        // An append to an agent in the new directory is noticed.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(workflow.join("agent-c3.jsonl"))
+            .unwrap()
+            .write_all((entry(SystemTime::now(), "rate_limit") + "\n").as_bytes())
+            .unwrap();
+        assert!(look(&mut limits));
     }
 
     #[test]

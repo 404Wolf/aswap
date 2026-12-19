@@ -1,0 +1,100 @@
+#!/bin/sh
+# Measure what an idle `aswap run` supervisor costs, against a synthetic
+# provider: a process tree holding many descriptors and, for Claude, many
+# subagent transcripts. Everything runs in a throwaway sandbox (see
+# scripts/isolated); no real provider, login or history is touched, and only
+# processes this script started are stopped.
+#
+#   scripts/bench-idle-run [aswap-binary] [claude|codex] [seconds]
+#
+# Knobs (environment): FAKE_FDS (descriptors per process, 300),
+# FAKE_CHILDREN (4), FAKE_SUBAGENTS (Claude subagent transcripts, 0),
+# FAKE_WRITER (Codex holds its rollout open, 1), WARMUP (seconds, 10).
+# Needs python3 and script(1). Prints the supervisor's CPU use.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${ASWAP_BENCH_SANDBOX:-}" ]; then
+  export ASWAP_BENCH_SANDBOX=1
+  exec "$here/isolated" "$0" "$@"
+fi
+bin=$(realpath "${1:-$here/../target/release/aswap}")
+provider=${2:-claude}
+seconds=${3:-30}
+id=11111111-2222-4333-8444-555555555555
+fakes="$HOME/fake-bin"
+mkdir -p "$fakes" "$HOME/other"
+python=$(command -v python3)
+for name in claude codex; do
+  cat > "$fakes/$name" <<EOF
+#!$python
+import json, os, pathlib, subprocess, sys, time
+provider = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+if '-p' in args or 'app-server' in args or '--help' in args:
+    sys.exit(1)  # no usage reads or help in this benchmark
+home = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR' if provider == 'claude' else 'CODEX_HOME'])
+role = os.environ.get('FAKE_ROLE', 'main')
+held = [open(pathlib.Path(os.environ['FAKE_OTHER']) / f'{role}-{n}', 'a')
+        for n in range(int(os.environ.get('FAKE_FDS', '300')))]
+if provider == 'claude':
+    t = home / 'projects' / '-synthetic' / '$id.jsonl'
+    t.parent.mkdir(parents=True, exist_ok=True)
+    if role == 'main':
+        t.write_text('{"type":"user"}\n')
+        (home / 'sessions').mkdir(exist_ok=True)
+        (home / 'sessions' / f'{os.getpid()}.json').write_text(
+            json.dumps({'pid': os.getpid(), 'sessionId': '$id'}))
+        sub = t.with_suffix('') / 'subagents'
+        sub.mkdir(parents=True, exist_ok=True)
+        for n in range(int(os.environ.get('FAKE_SUBAGENTS', '0'))):
+            (sub / f'agent-{n}.jsonl').write_text('{"type":"user"}\n')
+else:
+    t = home / 'sessions' / '2026' / '01' / '01' / 'rollout-synthetic-$id.jsonl'
+    t.parent.mkdir(parents=True, exist_ok=True)
+    if role == 'main':
+        t.touch()
+    if role == 'child0' and os.environ.get('FAKE_WRITER', '1') == '1':
+        held.append(open(t, 'a'))
+if role == 'main':
+    for k in range(int(os.environ.get('FAKE_CHILDREN', '4'))):
+        subprocess.Popen([sys.executable, sys.argv[0]] + args,
+                         env=dict(os.environ, FAKE_ROLE=f'child{k}'),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+while True:
+    time.sleep(3600)
+EOF
+  chmod 700 "$fakes/$name"
+done
+export FAKE_OTHER="$HOME/other" PATH="$fakes:$PATH"
+if [ "$provider" = claude ]; then
+  printf '{"claudeAiOauth":{"accessToken":"synthetic-access"}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+  export ASWAP_CLAUDE_BIN="$fakes/claude"
+  resume="--resume $id"
+else
+  printf '{"tokens":{"access_token":"synthetic-access"}}' > "$CODEX_HOME/auth.json"
+  export ASWAP_CODEX_BIN="$fakes/codex"
+  resume="--model synthetic-model resume $id"
+fi
+"$bin" add "$provider" synthetic > /dev/null
+cd "$HOME"
+script -qfec "exec '$bin' run $provider --auto -- $resume" /dev/null < /dev/null > "$HOME/run.log" 2>&1 &
+terminal=$!
+stop() {
+  [ -n "${pid:-}" ] && kill "$pid" 2> /dev/null || true
+  # Only this sandbox's fakes carry its private path.
+  pkill -f -- "$fakes/" 2> /dev/null || true
+}
+trap stop EXIT
+sleep "${WARMUP:-10}"
+# The supervisor this script started: script(1)'s own child, never another run.
+pid=
+for candidate in $(pgrep -f "^$bin run $provider" || true); do
+  [ "$(awk '{print $4}' "/proc/$candidate/stat" 2> /dev/null)" = "$terminal" ] && pid=$candidate
+done
+[ -n "$pid" ] || { cat "$HOME/run.log"; exit 1; }
+ticks() { awk '{print $14 + $15}' "/proc/$pid/stat"; }
+before=$(ticks)
+sleep "$seconds"
+after=$(ticks)
+awk -v t=$((after - before)) -v s="$seconds" -v hz="$(getconf CLK_TCK)" 'BEGIN {
+  printf "idle supervisor: %d ticks in %ds = %.2f%% of one CPU\n", t, s, 100 * t / hz / s }'
