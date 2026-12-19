@@ -16,7 +16,7 @@ pub mod select;
 pub mod time;
 pub mod usage;
 
-pub use account::{Account, AccountId, IdentityHash, KindId};
+pub use account::{Account, AccountId, AccountState, IdentityHash, KindId};
 pub use manifest::Manifest;
 pub use screen::{Key, Screen};
 pub use secret::Secret;

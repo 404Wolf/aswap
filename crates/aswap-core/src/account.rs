@@ -150,6 +150,32 @@ impl From<IdentityHash> for String {
     }
 }
 
+/// An account's lifecycle state, as the hub stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    Active,
+    /// A login flow is running (`aswapd login`).
+    Login,
+    NeedsLogin,
+    Disabled,
+}
+impl AccountState {
+    pub const ALL: [Self; 4] = [Self::Active, Self::Login, Self::NeedsLogin, Self::Disabled];
+    /// The stored text of this state (as serde writes it).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Login => "login",
+            Self::NeedsLogin => "needs_login",
+            Self::Disabled => "disabled",
+        }
+    }
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == text)
+    }
+}
+
 /// One account: a login of one kind, under a user-chosen label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -202,6 +228,16 @@ mod tests {
         assert_eq!(AccountId::new("a".repeat(65)), Err(IdError::TooLong));
         assert!(IdentityHash::new("sha256:abc").is_ok());
         assert_eq!(IdentityHash::new("x y"), Err(IdError::Character));
+    }
+
+    #[test]
+    fn account_states_serialize_as_their_stored_text() {
+        for state in AccountState::ALL {
+            let json = serde_json::to_string(&state).unwrap();
+            assert_eq!(json, format!("\"{}\"", state.as_str()));
+            assert_eq!(AccountState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(AccountState::parse("Active"), None);
     }
 
     #[test]
