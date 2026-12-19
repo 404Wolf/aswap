@@ -1,0 +1,9 @@
+[package]
+name = "aswapd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "aswap hub daemon"
+publish = false
+
+[dependencies]

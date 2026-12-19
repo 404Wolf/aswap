@@ -1,0 +1,9 @@
+[package]
+name = "aswap-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "aswap OS layer: PTY, process hygiene, vt100 screens and exec handoff"
+publish = false
+
+[dependencies]

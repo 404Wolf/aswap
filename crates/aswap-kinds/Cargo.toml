@@ -1,0 +1,9 @@
+[package]
+name = "aswap-kinds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "aswap account kinds: the only crate that names a provider"
+publish = false
+
+[dependencies]

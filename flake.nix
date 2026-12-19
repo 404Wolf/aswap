@@ -17,6 +17,10 @@
           version = "0.2.2-preview.agy.12";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # One Cargo workspace: build and test every crate, install the
+          # aswap and aswapd binaries.
+          cargoBuildFlags = [ "--workspace" ];
+          cargoTestFlags = [ "--workspace" ];
           # `aswap --version` names the source revision (build.rs).
           ASWAP_SOURCE_REV = self.shortRev or self.dirtyShortRev or "dirty";
           # nixpkgs' cargoSetupHook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1
@@ -50,6 +54,7 @@
       packages = eachSystem (system: { default = packageFor system; aswap = packageFor system; });
       apps = eachSystem (system: {
         default = { type = "app"; program = "${self.packages.${system}.default}/bin/aswap"; meta.description = "Manage isolated provider accounts"; };
+        aswapd = { type = "app"; program = "${self.packages.${system}.default}/bin/aswapd"; meta.description = "aswap hub daemon"; };
       });
       devShells = eachSystem (system: let pkgs = pkgsFor system; in {
         default = pkgs.mkShell {
@@ -118,12 +123,17 @@
           };
         in {
           tests = package;
+          binaries = pkgs.runCommand "aswap-binaries" { } ''
+            ${package}/bin/aswap --version
+            ${package}/bin/aswapd
+            touch $out
+          '';
           clippy = package.overrideAttrs (old: {
             pname = "aswap-clippy";
             nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.clippy ];
             buildPhase = ''
               runHook preBuild
-              cargo clippy --offline --locked --all-targets -- -D warnings
+              cargo clippy --offline --locked --workspace --all-targets -- -D warnings
               runHook postBuild
             '';
             doCheck = false;

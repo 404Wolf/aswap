@@ -81,6 +81,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "aswap-core"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
+name = "aswap-kinds"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
+name = "aswap-proto"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
+name = "aswap-pty"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
+name = "aswap-store"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
+name = "aswap-testkit"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
+name = "aswapd"
+version = "0.2.2-preview.agy.12"
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

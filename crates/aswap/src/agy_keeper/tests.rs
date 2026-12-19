@@ -1090,23 +1090,39 @@ fn checks_of_one_identity_are_at_least_20_hours_apart() {
 
 #[test]
 fn a_deadline_kills_what_the_prompt_started_too() {
+    // The deadline has to pass after the prompt started its background
+    // child, and only the prompt knows when that was: under load a short
+    // deadline can fire before the shell got that far. The pid file appears
+    // atomically (written, then renamed), so a run without it was killed
+    // before the child's pid was known; it is retried with a doubled
+    // deadline instead of being judged on a child that never ran. The
+    // child sleeps far longer than any deadline or wait here, so only the
+    // kill can end it in time.
     let root = tempfile::tempdir().unwrap();
     let pid_file = root.path().join("grandchild");
-    let sent = run_bounded(
-        Command::new("sh").args([
-            "-c",
-            "sleep 30 & echo $! > \"$1\"; wait",
-            "sh",
-            pid_file.to_str().unwrap(),
-        ]),
-        root.path(),
-        Duration::from_millis(500),
-    );
-    assert!(sent.timed_out);
-    let pid = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .to_owned();
+    let started = Instant::now();
+    let mut deadline = Duration::from_millis(500);
+    let pid = loop {
+        let sent = run_bounded(
+            Command::new("sh").args([
+                "-c",
+                "sleep 3600 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+                "sh",
+                pid_file.to_str().unwrap(),
+            ]),
+            root.path(),
+            deadline,
+        );
+        assert!(sent.timed_out);
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            break pid.trim().to_owned();
+        }
+        assert!(
+            deadline < Duration::from_secs(16),
+            "the prompt never started its background child"
+        );
+        deadline *= 2;
+    };
     // Gone, or a zombie waiting for its new parent to reap it.
     let alive = || {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -1114,7 +1130,8 @@ fn a_deadline_kills_what_the_prompt_started_too() {
             .and_then(|stat| stat.rsplit(") ").next().map(|rest| !rest.starts_with('Z')))
             .unwrap_or(false)
     };
-    let end = Instant::now() + Duration::from_secs(5);
+    // SIGKILL is already sent; only its delivery is waited for.
+    let end = Instant::now() + Duration::from_secs(30);
     while alive() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1122,6 +1139,8 @@ fn a_deadline_kills_what_the_prompt_started_too() {
         !alive(),
         "the prompt's background child outlived the deadline"
     );
+    // Gone long before its own sleep could have ended: it was killed.
+    assert!(started.elapsed() < Duration::from_secs(600));
 }
 
 #[test]

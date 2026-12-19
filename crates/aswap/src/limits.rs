@@ -1268,6 +1268,64 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// The kernel reports a file closed after writing (IN_CLOSE_WRITE) when
+    /// its LAST descriptor closes. A fork on another test thread inherits
+    /// the descriptor `fs::write` just used and holds it until the child
+    /// execs, so under load that report can come well after `fs::write`
+    /// returned, and after a watch added later would call the session idle.
+    /// Waiting for every report first leaves only the test's own changes.
+    struct Closes(std::os::fd::OwnedFd);
+
+    impl Closes {
+        fn watch(dir: &std::path::Path) -> Self {
+            use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+            // SAFETY: no pointers; a non-negative result is a new descriptor.
+            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+            assert!(fd >= 0, "inotify_init1");
+            // SAFETY: owned by nothing else.
+            let closes = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `path` is NUL-terminated and outlives the call.
+            let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CLOSE_WRITE) };
+            assert!(wd >= 0, "inotify_add_watch");
+            closes
+        }
+
+        /// Block until `count` distinct files were reported closed.
+        fn wait_for(self, count: usize) {
+            use std::os::fd::AsRawFd;
+            let mut names = std::collections::HashSet::new();
+            let mut buffer = [0u8; 4096];
+            while names.len() < count {
+                let mut ready = libc::pollfd {
+                    fd: self.0.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd. The bound only keeps a broken
+                // kernel from hanging the suite; reports normally come at once.
+                let polled = unsafe { libc::poll(&mut ready, 1, 120_000) };
+                assert!(
+                    polled > 0,
+                    "{} of {count} files reported closed",
+                    names.len()
+                );
+                // SAFETY: the buffer is valid for writes of its length.
+                let n = unsafe {
+                    libc::read(self.0.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len())
+                };
+                assert!(n > 0, "inotify read: {}", std::io::Error::last_os_error());
+                let mut at = 0;
+                while at < n as usize {
+                    let len = u32::from_ne_bytes(buffer[at + 12..at + 16].try_into().unwrap());
+                    let name = &buffer[at + 16..at + 16 + len as usize];
+                    names.insert(name.split(|b| *b == 0).next().unwrap_or(name).to_vec());
+                    at += 16 + len as usize;
+                }
+            }
+        }
+    }
+
     const ID: &str = "11111111-2222-4333-8444-555555555555";
 
     fn stamp(at: SystemTime) -> String {
@@ -1509,6 +1567,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         // A long session's many finished subagents.
+        let closed = Closes::watch(&dir);
         for n in 0..200 {
             std::fs::write(
                 dir.join(format!("agent-{n}.jsonl")),
@@ -1516,6 +1575,7 @@ mod tests {
             )
             .unwrap();
         }
+        closed.wait_for(200);
         let listings = || SUBAGENT_LISTINGS.with(std::cell::Cell::get);
         let look = |limits: &mut Limits| {
             limits.scanned = limits.scanned.map(|at| at - SCAN);

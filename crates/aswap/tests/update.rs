@@ -11,11 +11,23 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Barrier},
+    sync::{Arc, Barrier, Mutex, MutexGuard},
     thread,
     time::Duration,
 };
 use tempfile::TempDir;
+
+/// Every test here writes a script and then executes it. A fork from another
+/// test thread in this process inherits the writer's descriptor for that
+/// script until the child execs (O_CLOEXEC only closes it at exec), and
+/// executing a file some process still holds open for writing fails with
+/// ETXTBSY ("Text file busy"). Running these tests one at a time leaves no
+/// other thread to fork while a script is being written.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn write_exec_script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -41,6 +53,7 @@ fn healthy_script(version: &str) -> String {
 
 #[test]
 fn atomic_swap_with_sha256_and_ed25519_verification() {
+    let _serial = serial();
     let dir = TempDir::new().unwrap();
     let bin_dir = dir.path().join("bin");
     let state_dir = dir.path().join("state");
@@ -126,6 +139,7 @@ fn atomic_swap_with_sha256_and_ed25519_verification() {
 
 #[test]
 fn running_session_continues_uninterrupted_during_atomic_swap() {
+    let _serial = serial();
     let dir = TempDir::new().unwrap();
     let bin_dir = dir.path().join("bin");
     let state_dir = dir.path().join("state");
@@ -187,6 +201,7 @@ fn running_session_continues_uninterrupted_during_atomic_swap() {
 
 #[test]
 fn bad_binary_rejected_and_post_swap_failure_auto_rolls_back() {
+    let _serial = serial();
     let dir = TempDir::new().unwrap();
     let bin_dir = dir.path().join("bin");
     let state_dir = dir.path().join("state");
@@ -271,6 +286,7 @@ fn bad_binary_rejected_and_post_swap_failure_auto_rolls_back() {
 
 #[test]
 fn concurrent_updates_serialize_safely_under_flock() {
+    let _serial = serial();
     let dir = TempDir::new().unwrap();
     let bin_dir = dir.path().join("bin");
     let state_dir = dir.path().join("state");
@@ -330,6 +346,7 @@ fn concurrent_updates_serialize_safely_under_flock() {
 
 #[test]
 fn opt_in_gate_and_nix_store_protection() {
+    let _serial = serial();
     let dir = TempDir::new().unwrap();
     let candidate = dir.path().join("cand");
     write_exec_script(&candidate, &healthy_script("2.0.0"));
@@ -372,6 +389,7 @@ fn opt_in_gate_and_nix_store_protection() {
 
 #[test]
 fn cli_update_healthcheck_and_status_json() {
+    let _serial = serial();
     let exe = env!("CARGO_BIN_EXE_aswap");
     let out = Command::new(exe)
         .args(["update", "healthcheck", "--json"])

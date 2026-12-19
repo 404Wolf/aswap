@@ -657,7 +657,7 @@ include newly written index backups.
 
 ```sh
 nix develop                          # also installs the secret-scanning git hooks
-scripts/isolated cargo test --locked
+scripts/isolated cargo test --workspace --locked
 nix flake check
 ```
 

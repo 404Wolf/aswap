@@ -1,0 +1,9 @@
+[package]
+name = "aswap-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "aswap core types and pure policy (no I/O)"
+publish = false
+
+[dependencies]
