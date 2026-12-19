@@ -5,21 +5,22 @@ use aswap_store::conformance::{self, Subject, test_key};
 use aswap_store::{
     AccountSpec, Error, FileStore, Generation, MasterKey, SealedRow, Secret, TokenStore,
 };
+use aswap_testkit::{TempStore, creds};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const CAP: usize = 16;
 
 struct Files {
-    _root: tempfile::TempDir,
+    temp: TempStore,
     dir: PathBuf,
 }
 
 impl Files {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("store");
-        Self { _root: root, dir }
+        let temp = TempStore::new().unwrap();
+        let dir = temp.path().to_path_buf();
+        Self { temp, dir }
     }
 }
 
@@ -66,11 +67,12 @@ fn files_are_private_and_writes_leave_no_temp_files() {
         .put_secret(
             a.clone(),
             Generation::NONE,
-            &Secret::new(b"synthetic-credential".to_vec()),
+            &Secret::new(creds::token("fake", 1).into_bytes()),
         )
         .unwrap();
     let _lease = store.lease_daemon("hub").unwrap();
     assert_eq!(mode(&files.dir), 0o700);
+    assert!(files.temp.too_open().unwrap().is_empty());
     let mut names = Vec::new();
     for entry in std::fs::read_dir(&files.dir).unwrap() {
         let path = entry.unwrap().path();
