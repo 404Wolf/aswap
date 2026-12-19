@@ -33,7 +33,7 @@ let
       autoReset = mkOption {
         type = types.enum [ "off" "dry-run" "on" ];
         default = "off";
-        description = "Codex only, and only while this provider's monitor is enabled (enable = true). On the refresh owner, when every usable Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose quota comes back farthest away (it resets the account's eligible windows). The monitor redeems, and so does a `run --auto` session waiting with no account to go to; both use one reset lock and journal. dry-run only logs what it would reset. Every aswap on the refresh owner should be this version or newer: older builds read `on` as dry-run.";
+        description = "Codex only, and only while this provider's monitor is enabled (enable = true). On the owner (it pushes the logins it holds), when every usable Codex account is out of weekly usage, redeem one earned usage-limit reset credit on the account whose quota comes back farthest away (it resets the account's eligible windows). The monitor redeems, and so does a `run --auto` session waiting with no account to go to; both use one reset lock and journal. dry-run only logs what it would reset. Every aswap on the owner should be this version or newer: older builds read `on` as dry-run.";
       };
     };
   };
@@ -175,7 +175,7 @@ in {
     refreshOwner = mkOption {
       type = types.nullOr types.bool;
       default = null;
-      description = "True enables this refresh owner; false disables refresh without syncHost; null preserves CLI configuration.";
+      description = "True makes this machine the owner (it pushes the logins it holds to sync followers; aswap never refreshes logins); false clears the sync role without syncHost; null preserves CLI configuration. Removed with SSH sync (M20 P14).";
     };
     syncHost = mkOption {
       type = types.nullOr types.str;
@@ -258,7 +258,7 @@ in {
         that no session runs (agy's own prompt-free refresh, `agy models`;
         one at a time, at most one attempt per account per 10 minutes,
         doubling after each failure up to 4 hours), then
-        reads its usage. A login received from a refresh owner is never
+        reads its usage. A login received from the owner is never
         renewed here. Off by default'';
       onCalendar = mkOption {
         type = types.str;

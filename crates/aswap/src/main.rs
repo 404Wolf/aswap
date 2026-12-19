@@ -137,7 +137,7 @@ enum Action {
     },
     /// Show all profiles and quota windows, refreshing through cache/backoff.
     Status { provider: Option<Provider> },
-    /// Configure one refresh owner, or pull access-only profiles/cache over SSH.
+    /// Configure the owner (pushes the logins it holds), or pull access-only profiles/cache over SSH.
     Sync {
         host: Option<String>,
         #[arg(long, conflicts_with_all=["host","serve","off"])]
@@ -371,11 +371,7 @@ fn snapshot_renewing(
                 }
             };
             // A locally expired login shows over any cached usage error.
-            let cached = usage::judged(
-                cached,
-                usage::local_login(store, &account, aswap::now()),
-                true,
-            );
+            let cached = usage::judged(cached, usage::local_login(store, &account, aswap::now()));
             result.rows.push(SnapshotRow {
                 store,
                 active: state.active.get(&account.provider) == Some(&account.label),
@@ -1078,19 +1074,19 @@ fn execute(cli: Cli) -> Result<i32> {
                 output(
                     &json!({"refresh_owner":false,"role":"refresh-disabled"}),
                     cli.json,
-                    "Background OAuth refresh disabled; profiles retained".into(),
+                    "Sync role cleared; profiles retained".into(),
                 )?;
             } else if owner {
                 aswap::coordination::owner(&store)?;
                 output(
                     &json!({"refresh_owner":true}),
                     cli.json,
-                    "Configured this machine as refresh owner".into(),
+                    "Configured this machine as the owner (pushes the logins it holds)".into(),
                 )?;
             } else {
                 if host.is_none() && aswap::coordination::settings(&store)?.host.is_none() {
                     return Err(Error(
-                        "no refresh owner configured; use sync SSH_ALIAS or sync --owner",
+                        "no owner configured; use sync SSH_ALIAS or sync --owner",
                     ));
                 }
                 let count = if let Some(host) = host {
@@ -1101,7 +1097,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 output(
                     &json!({"synced":true,"profiles":count,"role":"follower"}),
                     cli.json,
-                    format!("Synced {count} profiles from refresh owner (access-only credentials)"),
+                    format!("Synced {count} profiles from the owner (access-only credentials)"),
                 )?;
             }
         }

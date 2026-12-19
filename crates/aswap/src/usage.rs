@@ -357,7 +357,6 @@ impl Cached {
             "sync-unavailable" => "sync-unavailable",
             "owner-profile-missing" => "owner-profile-missing",
             "claude-login-expired" => "claude-login-expired",
-            "claude-access-stale" => "claude-access-stale",
             "claude-cli-start-failed" => "claude-cli-start-failed",
             "claude-cli-timeout" => "claude-cli-timeout",
             "claude-cli-failed" => "claude-cli-failed",
@@ -1242,14 +1241,13 @@ pub fn rate_limited_last_known(c: &Cached, at: u64) -> Option<f64> {
         .reduce(f64::max)
 }
 /// What this profile's own login file says about its access token, from
-/// metadata only (its expiry, whether a refresh token is present).
+/// metadata only (its expiry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Login {
     /// Not expired, or nothing known locally (not Claude, no file).
     Valid,
-    /// Expired, with a refresh token to renew it from.
-    Renewable,
-    /// Expired with nothing to renew it from.
+    /// Expired. aswap never renews a Claude login (docs/ASWAPD-DESIGN.md
+    /// rule 1), refresh token or not.
     Expired,
 }
 pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
@@ -1264,56 +1262,26 @@ pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
         return Login::Valid;
     };
     if crate::creds::expires_at(account.provider, &auth).is_none_or(|expiry| expiry > at) {
-        return Login::Valid;
-    }
-    let refreshable = auth
-        .pointer("/claudeAiOauth/refreshToken")
-        .and_then(Value::as_str)
-        .is_some_and(|t| !t.is_empty());
-    if refreshable {
-        Login::Renewable
+        Login::Valid
     } else {
         Login::Expired
     }
 }
 /// The row as selection (and, with `display`, status) should judge it: a
 /// locally expired login wins over any usage error but an auth one, which
-/// already says the login is the trouble. Selection skips an expired login
-/// with nothing to renew it from; status also says when a renewable one
-/// is stale rather than showing the usage error it hides. Never stored.
-pub fn judged(mut c: Cached, login: Login, display: bool) -> Cached {
-    let class = match login {
-        Login::Valid => return c,
-        Login::Expired => "claude-login-expired",
-        Login::Renewable if display && c.error.is_some() => "claude-access-stale",
-        Login::Renewable => return c,
-    };
+/// already says the login is the trouble. Selection skips an expired
+/// login, and status says it expired rather than showing the usage error
+/// it hides. Never stored.
+pub fn judged(mut c: Cached, login: Login) -> Cached {
+    if login == Login::Valid {
+        return c;
+    }
     if !auth_failure(&c) {
-        c.error = Some(class.into());
+        c.error = Some("claude-login-expired".into());
         c.http_status = None;
         c.retry_after = None;
     }
     c
-}
-/// A renewal attempted outside a usage fetch failed: the row says so (an
-/// auth-class failure) and keeps its usage backoff.
-fn record_refresh_failure(store: &Store, account: &Account, failure: &Failure) -> Result<()> {
-    let _lock = store.lock()?;
-    let state = store.load()?;
-    if store
-        .account(&state, account.provider, Some(&account.label))
-        .is_err()
-    {
-        return Ok(());
-    }
-    let path = store
-        .profile(account.provider, &account.label)?
-        .join("usage-cache.json");
-    let mut c = read_cache(&path, true)?;
-    c.error = Some(failure.kind.to_owned());
-    c.http_status = failure.status;
-    c.auth_digest = credential_digest(store, account);
-    store::json_write(&path, &c)
 }
 /// A short hash of this profile's login (its access and refresh tokens),
 /// to tell whether it changed; never the login itself.
@@ -1567,35 +1535,18 @@ where
 /// `cached_mode_with`, renewing a locally expired Claude login with
 /// `refresh` even while the usage check waits out a backoff (tests give
 /// both the refresh and the fetch).
-pub fn cached_mode_refreshing<F>(
+pub fn cached_mode_judged<F>(
     store: &Store,
     account: &Account,
     at: u64,
     force: bool,
-    refresh: impl Fn(bool) -> std::result::Result<bool, Failure>,
     fetcher: F,
 ) -> Result<Cached>
 where
     F: FnOnce(&Path) -> std::result::Result<Usage, Failure>,
 {
-    // A fetch renews a due login itself (fetch_refreshing); a backoff
-    // skips the fetch, and with it the only renewal of an idle login, for
-    // as long as a Retry-After lasts. Renew it anyway: the token endpoint
-    // is not the usage endpoint, and refresh keeps its own backoff.
-    if local_login(store, account, at) == Login::Renewable {
-        let waiting = {
-            let _lock = store.lock()?;
-            let path = store
-                .profile(account.provider, &account.label)?
-                .join("usage-cache.json");
-            !force && at < read_cache(&path, true)?.next_poll_at
-        };
-        if waiting && let Err(failure) = refresh(false) {
-            record_refresh_failure(store, account, &failure)?;
-        }
-    }
     let cached = cached_mode_with(store, account, at, force, fetcher)?;
-    Ok(judged(cached, local_login(store, account, at), false))
+    Ok(judged(cached, local_login(store, account, at)))
 }
 pub fn cached(store: &Store, account: &Account) -> Result<Cached> {
     cached_force(store, account, false)
@@ -1737,7 +1688,7 @@ fn cached_renewing(
         }
         renew(store, account)
     };
-    cached_mode_refreshing(store, account, now(), force, refresh, |p| {
+    cached_mode_judged(store, account, now(), force, |p| {
         fetch_refreshing(account, p, refresh, |p| {
             fetch_with_agy_program(account, p, store.agy_program())
         })

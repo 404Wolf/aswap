@@ -228,7 +228,7 @@ fn idle_profiles(store: &Store) -> Result<Vec<store::Guard>> {
         .map(|a| {
             store
                 .lease_label(a)
-                .map_err(|_| Error("stop running profiles before changing refresh ownership"))
+                .map_err(|_| Error("stop running profiles before changing sync ownership"))
         })
         .collect()
 }
@@ -278,7 +278,7 @@ pub fn configure(store: &Store, host: &str) -> Result<usize> {
         }
         // Repeating the same alias is an explicit poll. Keep its retry history
         // and packet ordering even if the exchange fails.
-        // Adopting a refresh owner from an unconfigured/off state only pulls
+        // Adopting an owner from an unconfigured/off state only pulls
         // access-only tokens atomically and is safe while profiles are running.
         if current.host.as_deref() != Some(host) {
             store::json_write(
@@ -582,7 +582,7 @@ fn install_permitted(
         store::private_dir(&path)?;
         let auth = crate::creds::access_only(p.account.provider, &p.auth);
         if write_changed(&path.join(p.account.provider.auth_file()), &auth)? {
-            // The owner's refresh already revoked the old token here too.
+            // A newer login from the owner: running views get it at once.
             crate::shared::hand_out(store, &p.account, &auth);
             changed = true;
         }

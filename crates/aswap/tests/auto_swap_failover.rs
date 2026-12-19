@@ -141,15 +141,15 @@ fn adopt_refresh_owner_live_while_profile_is_running() {
     // Hold an active profile lease (simulating a running Claude agent session).
     let _lease = store.lease(&acct).unwrap();
 
-    // Adopting a refresh owner from the unconfigured/off state must NOT fail with
-    // "stop running profiles before changing refresh ownership".
+    // Adopting an owner from the unconfigured/off state must NOT fail with
+    // "stop running profiles before changing sync ownership".
     // (The subsequent SSH poll to the synthetic host will fail, which is expected;
     // what matters is that coordination.json was written and the ownership gate passed.)
     let res = aswap::coordination::configure(&store, "synthetic-owner");
     if let Err(err) = res {
         assert_ne!(
-            err.0, "stop running profiles before changing refresh ownership",
-            "live adoption of a refresh owner must not require stopping running profiles"
+            err.0, "stop running profiles before changing sync ownership",
+            "live adoption of an owner must not require stopping running profiles"
         );
     }
     let settings = aswap::coordination::settings(&store).unwrap();
