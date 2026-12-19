@@ -150,6 +150,18 @@ impl From<IdentityHash> for String {
     }
 }
 
+/// An account's login state on the hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    Active,
+    /// A login is in progress.
+    Login,
+    /// The login is gone; it needs a fresh one.
+    NeedsLogin,
+    Disabled,
+}
+
 /// One account: a login of one kind, under a user-chosen label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -202,6 +214,20 @@ mod tests {
         assert_eq!(AccountId::new("a".repeat(65)), Err(IdError::TooLong));
         assert!(IdentityHash::new("sha256:abc").is_ok());
         assert_eq!(IdentityHash::new("x y"), Err(IdError::Character));
+    }
+
+    #[test]
+    fn account_states_are_snake_case_words() {
+        let all = [
+            (AccountState::Active, "\"active\""),
+            (AccountState::Login, "\"login\""),
+            (AccountState::NeedsLogin, "\"needs_login\""),
+            (AccountState::Disabled, "\"disabled\""),
+        ];
+        for (state, text) in all {
+            assert_eq!(serde_json::to_string(&state).unwrap(), text);
+            assert_eq!(serde_json::from_str::<AccountState>(text).unwrap(), state);
+        }
     }
 
     #[test]
