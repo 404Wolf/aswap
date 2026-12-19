@@ -124,7 +124,7 @@ impl TokenStore for FileStore {
             s.daemon = Some(DaemonRow {
                 host: host.clone(),
                 pid,
-                rev: env!("CARGO_PKG_VERSION").into(),
+                rev: crate::REV.into(),
                 started_at: at,
                 heartbeat_at: at,
             });

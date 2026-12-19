@@ -24,6 +24,10 @@ pub use types::{
 
 use aswap_core::AccountId;
 
+/// This build's release, as a daemon lease records it: `ASWAP_REV` at
+/// build time (see `build.rs`), else the crate version.
+pub const REV: &str = env!("ASWAP_REV");
+
 /// aswapd's store (section 5). Implementations: [`FileStore`] here,
 /// `PgStore` (P6b).
 pub trait TokenStore: Send + Sync {

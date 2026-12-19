@@ -84,7 +84,10 @@ fn files_are_private_and_writes_leave_no_temp_files() {
         !raw.windows(9).any(|w| w == b"synthetic"),
         "plaintext secret on disk"
     );
-    assert_eq!(store.daemon().unwrap().unwrap().host.as_str(), "hub");
+    let daemon = store.daemon().unwrap().unwrap();
+    assert_eq!(daemon.host.as_str(), "hub");
+    assert_eq!(daemon.rev, aswap_store::REV);
+    assert!(!aswap_store::REV.is_empty());
 }
 
 #[test]
