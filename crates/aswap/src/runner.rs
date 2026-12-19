@@ -2355,7 +2355,7 @@ fn entries_from_cache(store: &Store, provider: Provider) -> Result<Vec<(Account,
             } else {
                 usage::Cached::default()
             };
-            let cache = usage::judged(cache, usage::local_login(store, &a, now()), false);
+            let cache = usage::judged(cache, usage::local_login(store, &a, now()));
             let cache = crate::agy::judged(store, &a, cache, now());
             Ok((a, cache))
         })

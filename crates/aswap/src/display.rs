@@ -144,11 +144,6 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         }
         // The access token expired and nothing here can renew it.
         "claude-login-expired" => ("Claude login expired".into(), Some(readd)),
-        // Expired, with a refresh token: the next refresh or run renews it.
-        "claude-access-stale" => (
-            "Claude access token expired; renews on the next refresh or run".into(),
-            None,
-        ),
         // No refresh token: running the account cannot renew it.
         "agy-usage-access-expired" => ("Agy access token expired".into(), Some(sign_in)),
         // The refresh token remains; agy renews the access token itself.
@@ -177,18 +172,18 @@ fn problem(row: &Row<'_>, now: u64) -> Option<(String, Option<String>)> {
         },
         "network" => (format!("network error · {retry}"), None),
         "sync-unavailable" => (
-            "refresh owner unreachable over SSH; showing the last synced data".into(),
+            "owner unreachable over SSH; showing the last synced data".into(),
             None,
         ),
         "owner-profile-missing" => (
-            "the refresh owner has no profile with this login".into(),
+            "the owner has no profile with this login".into(),
             Some(format!(
                 "on the owner: aswap add {} <label>",
                 clean(row.provider)
             )),
         ),
         "refresh-owner-required" => (
-            "no machine refreshes logins".into(),
+            "no owner pushes logins".into(),
             Some("on one machine: aswap sync --owner".into()),
         ),
         "provider-limit" => (format!("hit the provider usage limit · {retry}"), None),

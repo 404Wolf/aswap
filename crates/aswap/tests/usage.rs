@@ -1971,40 +1971,6 @@ fn expired_claude(refresh_token: bool) -> (tempfile::TempDir, Store, Account) {
     drop(_guard);
     (t, store, a)
 }
-fn renew_to(store: &Store, expires_at: u64) {
-    let path = store
-        .profile(Provider::Claude, "expired")
-        .unwrap()
-        .join(Provider::Claude.auth_file());
-    let mut auth: serde_json::Value = aswap::store::json_read(&path).unwrap();
-    auth["claudeAiOauth"]["expiresAt"] = (expires_at * 1000).into();
-    aswap::store::json_write(&path, &auth).unwrap();
-}
-
-/// A usage 429 backoff must not stop an idle login's renewal: the login is
-/// renewed (one token request, no usage request) and its Retry-After kept.
-#[test]
-fn an_expired_claude_login_renews_while_its_usage_check_waits_out_a_429() {
-    let (_t, store, a) = expired_claude(true);
-    let refreshes = std::cell::Cell::new(0);
-    let row = usage::cached_mode_refreshing(
-        &store,
-        &a,
-        1000,
-        false,
-        |_| {
-            refreshes.set(refreshes.get() + 1);
-            renew_to(&store, 90_000);
-            Ok(true)
-        },
-        |_| panic!("polled usage during its Retry-After"),
-    )
-    .unwrap();
-    assert_eq!(refreshes.get(), 1, "the expired login was not renewed");
-    assert_eq!(usage::local_login(&store, &a, 1000), usage::Login::Valid);
-    assert_eq!(row.http_status, Some(429));
-    assert_eq!(row.next_poll_at, 3500);
-}
 
 /// A login that could not renew is judged by that, over its cached 429:
 /// its row says so, and it is no rate-limited fallback.
@@ -2016,48 +1982,25 @@ fn a_cached_429_never_hides_an_expired_claude_login() {
     // No refresh token: expired.
     let (_t, store, a) = expired_claude(false);
     assert_eq!(usage::local_login(&store, &a, at), usage::Login::Expired);
-    let row =
-        usage::cached_mode_refreshing(&store, &a, at, false, |_| Ok(false), |_| panic!("polled"))
-            .unwrap();
+    let row = usage::cached_mode_judged(&store, &a, at, false, |_| panic!("polled")).unwrap();
     assert_eq!(row.diagnostic().unwrap()["class"], "claude-login-expired");
     let entries = [spent.clone(), (a.clone(), row.clone())];
     assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
     let text = render(&row, at);
     assert!(text.contains("Claude login expired"), "{text}");
     assert!(!text.contains("rate-limited"), "{text}");
-    // A refresh that fails: the failure, not the 429.
+    // With a refresh token too: aswap never renews it (spec rule 1), so it
+    // is expired, skipped and shown so.
     let (_t, store, a) = expired_claude(true);
-    let row = usage::cached_mode_refreshing(
-        &store,
-        &a,
-        at,
-        false,
-        |_| Err(usage::Failure::new("refresh-http-error")),
-        |_| panic!("polled"),
-    )
-    .unwrap();
+    assert_eq!(usage::local_login(&store, &a, at), usage::Login::Expired);
+    let row = usage::cached_mode_judged(&store, &a, at, false, |_| panic!("polled")).unwrap();
+    assert_eq!(row.diagnostic().unwrap()["class"], "claude-login-expired");
     assert!(!usage::rate_limited_last_known(&row, at).is_some());
-    let entries = [spent.clone(), (a.clone(), row.clone())];
-    assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
-    assert!(!render(&row, at).contains("rate-limited"));
-    // Renewable but not renewed here (no refresh owner): still a fallback
-    // (a run renews it), and its row says it is stale, not rate-limited.
-    let (_t, store, a) = expired_claude(true);
-    assert_eq!(usage::local_login(&store, &a, at), usage::Login::Renewable);
-    let row =
-        usage::cached_mode_refreshing(&store, &a, at, false, |_| Ok(false), |_| panic!("polled"))
-            .unwrap();
     let entries = [spent, (a.clone(), row.clone())];
-    assert_eq!(
-        usage::choose("current", &entries, &settings, at, true, None).map(|a| a.label.as_str()),
-        Some("expired")
-    );
-    let shown = usage::judged(row, usage::local_login(&store, &a, at), true);
-    let text = render(&shown, at);
-    assert!(
-        text.contains("Claude access token expired; renews"),
-        "{text}"
-    );
+    assert!(usage::choose("current", &entries, &settings, at, true, None).is_none());
+    let text = render(&row, at);
+    assert!(text.contains("Claude login expired"), "{text}");
+    assert!(!text.contains("rate-limited"), "{text}");
 }
 fn render(c: &Cached, at: u64) -> String {
     aswap::display::render(
@@ -2226,10 +2169,10 @@ fn a_401_is_sticky_until_the_credential_changes() {
     assert_eq!(stored.auth_digest.as_deref().map(str::len), Some(16));
 }
 
-/// A renewal that fails during a usage 429 records its failure, but the
-/// 429's Retry-After still holds every read, forced ones too.
+/// A usage 429's Retry-After holds every read of an expired login, forced
+/// ones too.
 #[test]
-fn a_failed_renewal_never_opens_a_running_retry_after() {
+fn an_expired_login_never_opens_a_running_retry_after() {
     let (_t, store, a) = store_with_one();
     let path = store
         .profile(Provider::Claude, "one")
@@ -2244,15 +2187,11 @@ fn a_failed_renewal_never_opens_a_running_retry_after() {
     .unwrap();
     let e = Endpoint::new();
     e.answer(Err(usage::Failure::http(429, 3000)));
-    let never = |_: bool| -> std::result::Result<bool, usage::Failure> { Ok(false) };
-    usage::cached_mode_refreshing(&store, &a, 1000, false, never, e.fetch()).unwrap();
-    let failing = |_: bool| -> std::result::Result<bool, usage::Failure> {
-        Err(usage::Failure::new("refresh-http-error"))
-    };
-    let row = usage::cached_mode_refreshing(&store, &a, 1400, false, failing, e.fetch()).unwrap();
-    assert_eq!(row.error.as_deref(), Some("refresh-http-error"));
+    usage::cached_mode_judged(&store, &a, 1000, false, e.fetch()).unwrap();
+    let row = usage::cached_mode_judged(&store, &a, 1400, false, e.fetch()).unwrap();
+    assert_eq!(row.error.as_deref(), Some("claude-login-expired"));
     for (at, force) in [(1500, true), (3999, true), (2000, false)] {
-        usage::cached_mode_refreshing(&store, &a, at, force, never, |_| {
+        usage::cached_mode_judged(&store, &a, at, force, |_| {
             panic!("asked at {at} inside the Retry-After")
         })
         .unwrap();
@@ -2334,11 +2273,9 @@ fn the_rate_limited_fallback_and_judged_edges() {
     let mut auth = rate_limited(0.0, 9000);
     auth.error = Some("http-401".into());
     auth.http_status = Some(401);
-    for login in [usage::Login::Expired, usage::Login::Renewable] {
-        let shown = usage::judged(auth.clone(), login, true);
-        assert_eq!(shown.error.as_deref(), Some("http-401"));
-        assert_eq!(shown.http_status, Some(401));
-    }
+    let shown = usage::judged(auth, usage::Login::Expired);
+    assert_eq!(shown.error.as_deref(), Some("http-401"));
+    assert_eq!(shown.http_status, Some(401));
 }
 
 /// An alias waiting out its own 429 keeps its own retry time even when a

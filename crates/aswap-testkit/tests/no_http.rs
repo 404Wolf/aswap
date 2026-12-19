@@ -410,13 +410,67 @@ fn provider_addresses(text: &str) -> Vec<String> {
     found
 }
 
+/// The one file that may name a provider host without a scheme: Codex's
+/// identity claims are JSON objects keyed by a URL, read through JSON
+/// pointers (`/https:~1~1api.openai.com~1auth`). Only that form is allowed.
+const CLAIM_KEY_FILE: &str = "crates/aswap/src/identity.rs";
+const CLAIM_KEY_PREFIX: &str = "https:~1~1";
+
+/// Provider host names without a scheme (`api.anthropic.com`, assembled into
+/// a URL elsewhere): a denied domain or a subdomain of one, as a whole
+/// token. With `claim_keys`, a host inside a JSON-pointer claim key is
+/// allowed.
+fn bare_provider_hosts(text: &str, claim_keys: bool) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let host_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    let mut found = Vec::new();
+    for domain in PROVIDER_DOMAINS {
+        for (at, _) in lower.match_indices(domain) {
+            let end = at + domain.len();
+            // `Claude.command` is no host: the token must end here.
+            if lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                continue;
+            }
+            let start = lower[..at]
+                .char_indices()
+                .rev()
+                .take_while(|&(_, c)| host_char(c))
+                .last()
+                .map_or(at, |(i, _)| i);
+            let host = lower[start..end].trim_start_matches(['.', '-']);
+            if host != domain && !host.ends_with(&format!(".{domain}")) {
+                continue;
+            }
+            let subdomain_of = |h: &str| h == domain || h.ends_with(&format!(".{domain}"));
+            if claim_keys
+                && let Some(p) = lower[..at].rfind(CLAIM_KEY_PREFIX)
+                && let key = &lower[p + CLAIM_KEY_PREFIX.len()..end]
+                && key.chars().all(host_char)
+                && subdomain_of(key)
+            {
+                continue;
+            }
+            found.push(host.to_owned());
+        }
+    }
+    found
+}
+
 #[test]
 fn shipped_sources_address_no_provider() {
     let mut violations = Vec::new();
     for (file, _, shipped) in sources() {
+        let claim_keys = file == CLAIM_KEY_FILE;
         for (n, line) in shipped.lines().enumerate() {
             for address in provider_addresses(line) {
                 violations.push(format!("{file}:{}: {address}", n + 1));
+            }
+            for host in bare_provider_hosts(line, claim_keys) {
+                violations.push(format!("{file}:{}: {host}", n + 1));
             }
         }
     }
@@ -448,10 +502,11 @@ fn nothing_opens_a_connection_outside_the_hub_link() {
     );
 }
 
-/// The `aswap` and `aswapd` executables built next to this test (cargo
-/// builds `aswap` for its own integration tests in `cargo test --workspace`;
-/// `aswapd` is there once built). The Nix `no-http` check scans both
-/// installed binaries unconditionally.
+/// The `aswap` and `aswapd` executables built next to this test. `cargo
+/// test --workspace` builds `aswap` for its own integration tests; `aswapd`
+/// is scanned once built. Run alone (`cargo test -p aswap-testkit`) there
+/// may be none: the test then says it skipped. The Nix `no-http` check
+/// scans both installed binaries unconditionally and is authoritative.
 #[test]
 fn the_built_binaries_contain_no_http_client() {
     let exe = std::env::current_exe().unwrap();
@@ -464,11 +519,14 @@ fn the_built_binaries_contain_no_http_client() {
         .map(|name| dir.join(name))
         .filter(|path| path.is_file())
         .collect();
-    assert!(
-        !binaries.is_empty(),
-        "no aswap binary in {}: run `cargo test --workspace`",
-        dir.display()
-    );
+    if binaries.is_empty() {
+        eprintln!(
+            "SKIPPED: no aswap or aswapd binary in {}; run `cargo test --workspace` \
+             (the Nix no-http check scans the installed binaries)",
+            dir.display()
+        );
+        return;
+    }
     for binary in binaries {
         let bytes = fs::read(&binary).unwrap();
         for symbol in DENIED_SYMBOLS {
@@ -496,6 +554,20 @@ fn the_guard_recognizes_what_it_forbids() {
     );
     assert!(provider_addresses("https://example.invalid/claude.ai").is_empty());
     assert!(provider_addresses(concat!("https://notopenai", ".com")).is_empty());
+    let host = concat!("api.anthropic", ".com");
+    assert_eq!(
+        bare_provider_hosts(&format!("const HOST: &str = \"{host}\";"), false),
+        [host]
+    );
+    assert_eq!(
+        bare_provider_hosts(concat!("\"cloudcode-pa.googleapis", ".com/v1\""), false),
+        [concat!("cloudcode-pa.googleapis", ".com")]
+    );
+    assert!(bare_provider_hosts("Provider::Claude.command(profile)", false).is_empty());
+    assert!(bare_provider_hosts(concat!("notopenai", ".com"), false).is_empty());
+    let claim = concat!("\"/https:~1~1api.openai", ".com~1auth\"");
+    assert!(bare_provider_hosts(claim, true).is_empty());
+    assert_eq!(bare_provider_hosts(claim, false).len(), 1);
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let file = dir.join("sample.rs");
