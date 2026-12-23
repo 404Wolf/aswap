@@ -307,18 +307,20 @@ pub fn run(
             account.label,
             std::process::id()
         );
-        // A restarted or `--resume`d provider redraws the conversation it
-        // resumes, including any historical login error from scrollback; hold
-        // its login errors until the transcript shows a new turn (or the
-        // startup quiet window expires). Only enable the quiet window on
-        // initial launch when a pre-existing transcript file actually exists
-        // to replay.
+        // A restarted or `--resume`/`--continue` provider redraws the
+        // conversation it resumes, including any historical login error from
+        // scrollback. Enable the resume guard both when the exact transcript is
+        // already known and when an ID-less `--continue` / picker `--resume`
+        // launches in a Claude home that already contains persisted transcripts
+        // (so early redraws before Tracker discovers the session ID cannot
+        // falsely latch auth).
         let resumed = switches > 0
             || (auto_args.as_ref().is_some_and(|a| a.resuming)
-                && tracker
+                && (tracker
                     .as_ref()
                     .and_then(crate::session::Tracker::transcript)
-                    .is_some());
+                    .is_some()
+                    || (provider == Provider::Claude && claude_has_existing_transcripts(store))));
         let mut quiet = Quiet::new(tracker.as_ref());
         let mut limits = crate::limits::Limits::new(tracker.as_ref()).with_owner_quota(follower);
         let mut cmd = store.command(provider, &view.path)?;
@@ -373,6 +375,8 @@ pub fn run(
         }
         let mut limited = false;
         let mut expired = false;
+        let mut auth_confirmed = false;
+        let mut pending_screen_auth: Option<Instant> = None;
         let mut unsupported = false;
         let mut urgent = false;
         let mut reported_none = false;
@@ -440,14 +444,18 @@ pub fn run(
             if view.needs_sync(store, &account) {
                 let _ = view.sync(store, &account);
             }
+            let fresh_screen_auth = terminal.as_mut().is_some_and(Terminal::take_screen_auth);
+            if fresh_screen_auth {
+                pending_screen_auth = Some(Instant::now());
+            }
             if let Some(tracker) = &mut tracker {
                 // Refresh while the provider still owns its descriptors. A
                 // diagnostic can be followed immediately by provider exit.
                 let fresh = (screen_limit.any() && !limited)
-                    || terminal.as_ref().is_some_and(|t| {
-                        (t.auth_expired && auth_seen.is_none())
-                            || (t.model_unsupported && !unsupported)
-                    });
+                    || (fresh_screen_auth && auth_seen.is_none())
+                    || terminal
+                        .as_ref()
+                        .is_some_and(|t| t.model_unsupported && !unsupported);
                 let observed = if fresh {
                     tracker.observe_now(child.0.id())
                 } else {
@@ -471,6 +479,9 @@ pub fn run(
             }
             if let Some(terminal) = &mut terminal {
                 quiet.apply(terminal, tracker.as_ref());
+                if terminal.take_screen_auth() {
+                    pending_screen_auth = Some(Instant::now());
+                }
             }
             if let Some(status) = child.0.try_wait().safe("cannot wait for provider")? {
                 break status;
@@ -489,7 +500,24 @@ pub fn run(
                     "aswap: current account rejected the session model; looking for a compatible account"
                 );
             }
-            let auth_failed = !expired && terminal.as_ref().is_some_and(|t| t.auth_expired);
+            if pending_screen_auth.is_some_and(|at| at.elapsed() >= AUTH_SETTLE) {
+                pending_screen_auth = None;
+            }
+            let screen_auth = pending_screen_auth.is_some();
+            if !auth_confirmed {
+                auth_confirmed = auth_seen_live(
+                    store,
+                    &account,
+                    &mut limits,
+                    tracker.as_ref(),
+                    terminal.as_ref(),
+                    screen_auth,
+                    resumed,
+                    launched.as_deref(),
+                    false,
+                );
+            }
+            let auth_failed = !expired && auth_confirmed;
             if auth_failed && auth_seen.is_none() {
                 auth_seen = Some(Instant::now());
                 if !settle.is_zero() && syncing.is_none() {
@@ -667,10 +695,13 @@ pub fn run(
         };
         drop(child);
         hiccups.running = false;
+        let mut exit_screen_auth = pending_screen_auth
+            .take()
+            .is_some_and(|at| at.elapsed() < AUTH_SETTLE);
         if let Some(terminal) = &mut terminal {
             let screen_limit = terminal.child_exit_signals()?;
-            // Refresh only for Claude limit detection or unresolved held errors.
-            let needs_transcript = (!limited && provider == Provider::Claude)
+            // Refresh only for Claude transcript detection or unresolved held errors.
+            let needs_transcript = ((!limited || !auth_confirmed) && provider == Provider::Claude)
                 || (terminal.quiet_auth
                     && !terminal.held_auth.is_empty()
                     && quiet.transcript.is_none());
@@ -692,6 +723,7 @@ pub fn run(
                 );
             }
             quiet.apply(terminal, tracker.as_ref());
+            exit_screen_auth |= terminal.take_screen_auth();
         }
         hiccups.note(
             "saving the provider's view",
@@ -700,7 +732,20 @@ pub fn run(
         if !auto {
             return Ok(status.code().unwrap_or(1));
         }
-        let auth_failed = terminal.as_ref().is_some_and(|t| t.auth_expired);
+        if !auth_confirmed {
+            auth_confirmed = auth_seen_live(
+                store,
+                &account,
+                &mut limits,
+                tracker.as_ref(),
+                terminal.as_ref(),
+                exit_screen_auth,
+                resumed,
+                launched.as_deref(),
+                true,
+            );
+        }
+        let auth_failed = auth_confirmed;
         unsupported |=
             provider == Provider::Codex && terminal.as_ref().is_some_and(|t| t.model_unsupported);
         if auth_failed
@@ -781,7 +826,6 @@ pub fn run(
         if pass && (status.success() || !terminal.as_ref().is_some_and(Terminal::may_rerun)) {
             return Ok(status.code().unwrap_or(1));
         }
-        expired |= terminal.as_ref().is_some_and(|t| t.auth_expired);
         let did_limit = limited || expired || unsupported;
         // The provider is gone: wait out store trouble rather than give up
         // the session.
@@ -1269,6 +1313,71 @@ fn limit_seen(
         now,
     )
 }
+/// Whether Claude's shared `projects/` history already contains any `.jsonl`
+/// transcript file that an ID-less `--continue` or picker `--resume` could
+/// replay before `Tracker` learns the session ID.
+fn claude_has_existing_transcripts(store: &Store) -> bool {
+    let Ok(home) = store.provider_home(Provider::Claude) else {
+        return false;
+    };
+    let Ok(projects) = std::fs::read_dir(home.join("projects")) else {
+        return false;
+    };
+    for project in projects.flatten() {
+        let Ok(kind) = project.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        if entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the provider hit a live authentication failure on this launch.
+///
+/// For Claude, mirrors [`limit_seen`]: Claude records every live API auth
+/// failure as `{"isApiErrorMessage": true, "error": "authentication_failed"}`
+/// in its transcript (main or subagent). Once a transcript is known or a
+/// session is resuming existing history, raw PTY text is never trusted on its
+/// own because Claude's Ink TUI re-renders historical `Login expired` lines
+/// across turns, spinner frames, and terminal resizes until new output scrolls
+/// them off-screen. Screen-only Claude auth notices with a known/resumed
+/// transcript count only when corroborated by local/cached access-token expiry
+/// matching the launched credentials.
+#[allow(clippy::too_many_arguments)]
+fn auth_seen_live(
+    store: &Store,
+    account: &Account,
+    limits: &mut crate::limits::Limits,
+    tracker: Option<&crate::session::Tracker>,
+    terminal: Option<&Terminal>,
+    screen_auth: bool,
+    resumed: bool,
+    launched: Option<&[u8]>,
+    exited: bool,
+) -> bool {
+    if account.provider != Provider::Claude {
+        return terminal.is_some_and(|t| t.auth_expired);
+    }
+    if tracker.is_some() && limits.check_auth(tracker, exited) {
+        return true;
+    }
+    if !limits.transcript_known() && !resumed {
+        return terminal.is_some_and(|t| t.auth_expired);
+    }
+    screen_auth && usage::cached_access_auth_expired(store, account, launched, now())
+}
+
 /// Same-account restarts after a provider error that followed a token rotation.
 const AUTH_RESTARTS: u32 = 3;
 /// How long a follower waits for the owner's rotated token after a login error.
@@ -1498,7 +1607,9 @@ impl Quiet {
         self.check();
         if let Some(recorded) = self.recorded {
             let live = recorded + RESUME_LIVE;
-            terminal.auth_expired |= terminal.held_auth.iter().any(|at| *at > live);
+            if terminal.held_auth.iter().any(|at| *at > live) {
+                terminal.mark_screen_auth();
+            }
             if Instant::now() > live {
                 terminal.quiet_auth = false;
             }

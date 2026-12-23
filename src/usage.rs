@@ -1294,7 +1294,13 @@ pub fn local_login(store: &Store, account: &Account, at: u64) -> Login {
     else {
         return Login::Valid;
     };
-    if crate::refresh::expires_at(account.provider, &auth).is_none_or(|expiry| expiry > at) {
+    local_login_from_value(account.provider, &auth, at)
+}
+pub(crate) fn local_login_from_value(provider: Provider, auth: &Value, at: u64) -> Login {
+    if provider != Provider::Claude {
+        return Login::Valid;
+    }
+    if crate::refresh::expires_at(provider, auth).is_none_or(|expiry| expiry > at) {
         return Login::Valid;
     }
     let refreshable = auth
@@ -1356,7 +1362,10 @@ pub(crate) fn credential_digest(store: &Store, account: &Account) -> Option<Stri
             .join(account.provider.auth_file()),
     )
     .ok()?;
-    let (access, refresh) = match account.provider {
+    credential_digest_from_value(account.provider, &auth)
+}
+pub(crate) fn credential_digest_from_value(provider: Provider, auth: &Value) -> Option<String> {
+    let (access, refresh) = match provider {
         Provider::Claude => ("/claudeAiOauth/accessToken", "/claudeAiOauth/refreshToken"),
         Provider::Codex => ("/tokens/access_token", "/tokens/refresh_token"),
         Provider::Agy => ("/token/access_token", "/token/refresh_token"),
@@ -1922,10 +1931,56 @@ pub fn prefer_at_launch<'a>(
     (best.0.label != current && sooner).then_some(&best.0)
 }
 
+/// Lock-free corroboration for a screen-only Claude auth notice when a
+/// transcript is known or being resumed: reads a single snapshot of the
+/// profile's credentials and returns true only when that snapshot matches the
+/// child's `launched_access` fingerprint AND either the access token is locally
+/// expired with no refresh token, or the persisted usage cache carries a
+/// matching `auth_digest` with an access-token expiry (`http-401` /
+/// `claude-login-expired`).
+pub fn cached_access_auth_expired(
+    store: &Store,
+    account: &Account,
+    launched_access: Option<&[u8]>,
+    at: u64,
+) -> bool {
+    let Some(expected) = launched_access else {
+        return false;
+    };
+    let Ok(profile) = store.profile(account.provider, &account.label) else {
+        return false;
+    };
+    let Ok(auth) = store::json_read::<Value>(&profile.join(account.provider.auth_file())) else {
+        return false;
+    };
+    if access_token_digest_from_value(account.provider, &auth).as_deref() != Some(expected) {
+        return false;
+    }
+    if local_login_from_value(account.provider, &auth, at) == Login::Expired {
+        return true;
+    }
+    let Ok(cache) = store::json_read::<Cached>(&profile.join("usage-cache.json")) else {
+        return false;
+    };
+    if !matches!(
+        cache.error.as_deref(),
+        Some("http-401" | "claude-login-expired")
+    ) {
+        return false;
+    }
+    matches!(
+        (&cache.auth_digest, credential_digest_from_value(account.provider, &auth)),
+        (Some(recorded), Some(current)) if recorded == &current
+    )
+}
+
 /// SHA-256 digest of an auth file's access token (used to compare a launched
 /// view's token against the canonical profile under the store lock).
 pub fn access_token_digest(provider: Provider, path: &Path) -> Option<Vec<u8>> {
     let auth: Value = store::json_read(path).ok()?;
+    access_token_digest_from_value(provider, &auth)
+}
+pub(crate) fn access_token_digest_from_value(provider: Provider, auth: &Value) -> Option<Vec<u8>> {
     let pointer = match provider {
         Provider::Claude => "/claudeAiOauth/accessToken",
         Provider::Codex => "/tokens/access_token",

@@ -64,6 +64,7 @@ pub struct Limits {
     /// session does not stat every subagent transcript every second.
     watch: Option<Watch>,
     seen: bool,
+    auth_seen: bool,
     screen_seen: bool,
     pending: Option<PendingScreen>,
     /// A Codex quota read running in the background.
@@ -171,6 +172,7 @@ impl Limits {
             listed: None,
             watch: None,
             seen: false,
+            auth_seen: false,
             screen_seen: false,
             pending: None,
             reading: None,
@@ -200,12 +202,10 @@ impl Limits {
     pub fn transcript_known(&self) -> bool {
         self.main.is_some()
     }
-    pub fn check(&mut self, tracker: Option<&Tracker>, screen: bool, fresh: bool) -> bool {
-        if self.seen {
-            return true;
-        }
+    fn scan_transcripts(&mut self, tracker: Option<&Tracker>, fresh: bool) {
         // Follow the tracker: a /clear or another conversation picked inside
-        // the provider moves its writes, limits included, to a new transcript.
+        // the provider moves its writes, limits and auth errors included, to a
+        // new transcript.
         let session_id = tracker.and_then(Tracker::known_id);
         let current = tracker.and_then(Tracker::transcript);
         if self.session_id.as_deref() != session_id
@@ -220,14 +220,38 @@ impl Limits {
             self.pending = None;
         }
         if let Some(tail) = &mut self.main {
-            self.seen = std::fs::metadata(&tail.path)
-                .is_ok_and(|metadata| tail.read(self.launched_wall, &metadata));
+            let main_signals = std::fs::metadata(&tail.path)
+                .ok()
+                .map_or_else(TranscriptSignals::default, |metadata| {
+                    tail.read(self.launched_wall, &metadata)
+                });
             let dir = tail.path.with_extension("").join("subagents");
-            self.seen |= self.subagents_limited(&dir, fresh);
+            let sub_signals = self.subagents_signals(&dir, fresh);
+            self.seen |= main_signals.limit || sub_signals.limit;
+            self.auth_seen |= main_signals.auth || sub_signals.auth;
+        }
+    }
+
+    pub fn check(&mut self, tracker: Option<&Tracker>, screen: bool, fresh: bool) -> bool {
+        if self.seen {
+            return true;
+        }
+        self.scan_transcripts(tracker, fresh);
+        if self.main.is_some() {
             return self.seen;
         }
         self.screen_seen |= screen && self.launched.elapsed() >= UNCONFIRMED;
         self.screen_seen
+    }
+
+    /// Whether Claude's main or subagent transcript gained a live
+    /// `authentication_failed` API error entry since this launch.
+    pub fn check_auth(&mut self, tracker: Option<&Tracker>, fresh: bool) -> bool {
+        if self.auth_seen {
+            return true;
+        }
+        self.scan_transcripts(tracker, fresh);
+        self.auth_seen
     }
 
     /// Whether a Codex usage limit is live. A quota notice on screen
@@ -589,16 +613,16 @@ impl Limits {
     /// watches every directory listed, they are listed and read again only
     /// after the kernel reported a change there (or `WATCHED_RESCAN` passed),
     /// not every second. Without a watch every look lists them.
-    fn subagents_limited(&mut self, dir: &std::path::Path, fresh: bool) -> bool {
+    fn subagents_signals(&mut self, dir: &std::path::Path, fresh: bool) -> TranscriptSignals {
         if !fresh && self.scanned.is_some_and(|at| at.elapsed() < SCAN) {
-            return false;
+            return TranscriptSignals::default();
         }
         self.scanned = Some(Instant::now());
         // Drain before listing: a write after this drain is either seen by
         // the listing below or reported again for the next look.
         let quiet = self.watch.as_mut().is_some_and(Watch::quiet);
         if !fresh && quiet && self.listed.is_some_and(|at| at.elapsed() < WATCHED_RESCAN) {
-            return false;
+            return TranscriptSignals::default();
         }
         self.listed = Some(Instant::now());
         #[cfg(test)]
@@ -612,14 +636,14 @@ impl Limits {
         let since = self.launched_wall;
         let mut files = Vec::new();
         subagent_files(dir, 0, since, self.watch.as_mut(), &mut files);
-        let mut found = false;
+        let mut found = TranscriptSignals::default();
         let mut behind = false;
         for (path, metadata) in files {
             let tail = self
                 .subagents
                 .entry(path)
                 .or_insert_with_key(|path| Tail::found(path.clone(), since));
-            found |= tail.read(since, &metadata);
+            found.merge(tail.read(since, &metadata));
             // More is queued than one read takes, or it could not be read.
             behind |= tail.read_stamp.is_none();
         }
@@ -753,6 +777,19 @@ fn subagent_files(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct TranscriptSignals {
+    limit: bool,
+    auth: bool,
+}
+
+impl TranscriptSignals {
+    fn merge(&mut self, other: Self) {
+        self.limit |= other.limit;
+        self.auth |= other.auth;
+    }
+}
+
 impl Tail {
     fn at(path: PathBuf, offset: u64, skipping: bool) -> Self {
         let anchor = File::open(&path)
@@ -787,17 +824,17 @@ impl Tail {
     }
 
     /// Read what was appended since the last read; whether it holds a limit
-    /// entry stamped at or after `since`.
-    fn read(&mut self, since: SystemTime, metadata: &Metadata) -> bool {
+    /// or authentication-failure entry stamped at or after `since`.
+    fn read(&mut self, since: SystemTime, metadata: &Metadata) -> TranscriptSignals {
         if self.read_stamp.as_ref() == Some(&TranscriptVersion::from_metadata(metadata)) {
-            return false;
+            return TranscriptSignals::default();
         }
         self.read_stamp = None;
         let Ok(mut file) = File::open(&self.path) else {
-            return false;
+            return TranscriptSignals::default();
         };
         let Ok(metadata) = file.metadata() else {
-            return false;
+            return TranscriptSignals::default();
         };
         let len = metadata.len();
         if len < self.offset
@@ -812,14 +849,14 @@ impl Tail {
         }
         if len == self.offset {
             self.read_stamp = Some(TranscriptVersion::from_metadata(&metadata));
-            return false;
+            return TranscriptSignals::default();
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return false;
+            return TranscriptSignals::default();
         }
         let mut chunk = Vec::new();
         let Ok(n) = (&mut file).take(STEP).read_to_end(&mut chunk) else {
-            return false;
+            return TranscriptSignals::default();
         };
         self.offset += n as u64;
         if self.offset == len {
@@ -829,7 +866,7 @@ impl Tail {
             .extend_from_slice(&chunk[chunk.len().saturating_sub(ANCHOR)..]);
         let excess = self.anchor.len().saturating_sub(ANCHOR);
         self.anchor.drain(..excess);
-        let mut found = false;
+        let mut found = TranscriptSignals::default();
         for byte in chunk {
             if byte != b'\n' {
                 if self.partial.len() < LINE {
@@ -839,15 +876,64 @@ impl Tail {
                 }
                 continue;
             }
-            if !self.skipping {
-                found |= serde_json::from_slice::<Value>(&self.partial)
-                    .is_ok_and(|entry| limit_entry(&entry, since));
+            if !self.skipping
+                && let Ok(entry) = serde_json::from_slice::<Value>(&self.partial)
+            {
+                found.limit |= limit_entry(&entry, since);
+                found.auth |= auth_entry(&entry, since);
             }
             self.partial.clear();
             self.skipping = false;
         }
         found
     }
+}
+
+/// A Claude transcript entry recording an authentication failure at or after `since`.
+/// Excludes transient Cloudflare 403 WAF pages so they never poison a healthy OAuth login.
+pub fn auth_entry(entry: &Value, since: SystemTime) -> bool {
+    if entry.get("isApiErrorMessage").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(at) = entry
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    else {
+        return false;
+    };
+    if at < chrono::DateTime::<chrono::Utc>::from(since - Duration::from_millis(1)) {
+        return false;
+    }
+    if entry.get("error").and_then(Value::as_str) != Some("authentication_failed") {
+        return false;
+    }
+    if entry
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block["type"] == "text"
+                    && block["text"]
+                        .as_str()
+                        .is_some_and(crate::terminal::is_cloudflare_waf_403)
+            })
+        })
+    {
+        return false;
+    }
+    if entry
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .is_some_and(crate::terminal::is_cloudflare_waf_403)
+        || entry
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(crate::terminal::is_cloudflare_waf_403)
+    {
+        return false;
+    }
+    true
 }
 
 /// A Claude transcript entry recording a usage-limit error at or after `since`.
@@ -1836,5 +1922,119 @@ mod tests {
                 || clock.get(),
             ));
         }
+    }
+
+    #[test]
+    fn a_redrawn_auth_error_is_not_live_and_an_appended_one_is() {
+        let old = hours_ago(4);
+        let auth_json = |at: SystemTime, text: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": stamp(at),
+                "isApiErrorMessage": true,
+                "error": "authentication_failed",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            })
+            .to_string()
+        };
+        let (_home, path, tracker) = setup(
+            &(auth_json(
+                old,
+                "Please run /login · API Error: 401 OAuth access token has expired.",
+            ) + "\n"),
+        );
+        let mut limits = Limits::new(Some(&tracker));
+        // Historical authentication_failed in the resumed transcript never counts.
+        assert!(!limits.check_auth(Some(&tracker), false));
+        assert!(!limits.check_auth(Some(&tracker), true));
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // A new user prompt and a rate_limit error do not trigger auth_seen.
+        writeln!(
+            file,
+            "{{\"type\":\"user\",\"timestamp\":\"{}\"}}",
+            stamp(SystemTime::now())
+        )
+        .unwrap();
+        writeln!(file, "{}", entry(SystemTime::now(), "rate_limit")).unwrap();
+        // Transient Cloudflare 403 WAF pages must not poison an OAuth profile
+        // even if they also contain an auth phrase.
+        for waf in [
+            "Please run /login · API Error: 403 Attention Required! | Cloudflare",
+            "Please run /login · API Error: 403 Login expired | Cloudflare",
+        ] {
+            writeln!(file, "{}", auth_json(SystemTime::now(), waf)).unwrap();
+        }
+        assert!(!limits.check_auth(Some(&tracker), false));
+        assert!(limits.check(Some(&tracker), false, false));
+
+        // A live 401 authentication_failed (even if mentioning Cloudflare) written
+        // in two chunks is detected even after a limit was already seen.
+        let line = auth_json(
+            SystemTime::now(),
+            "Please run /login · API Error: 401 OAuth access token has expired (via Cloudflare).",
+        ) + "\n";
+        let (a, b) = line.split_at(45);
+        file.write_all(a.as_bytes()).unwrap();
+        assert!(!limits.check_auth(Some(&tracker), false));
+        file.write_all(b.as_bytes()).unwrap();
+        assert!(limits.check_auth(Some(&tracker), false));
+        assert!(
+            limits.check_auth(Some(&tracker), false),
+            "auth_seen stays latched"
+        );
+    }
+
+    #[test]
+    fn an_auth_failure_in_a_subagent_and_late_discovered_transcript() {
+        let (home, path, tracker) = setup("");
+        let mut limits = Limits::new(Some(&tracker));
+        assert!(!limits.check_auth(Some(&tracker), false));
+        let sub_dir = path.with_extension("").join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let sub = sub_dir.join("agent-1.jsonl");
+        std::fs::write(
+            &sub,
+            format!("{}\n", entry(SystemTime::now(), "authentication_failed")),
+        )
+        .unwrap();
+        assert!(limits.check_auth(Some(&tracker), true));
+        assert!(!limits.check(Some(&tracker), false, true));
+
+        // Late discovery ignores historical authentication_failed from before launch.
+        let other = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+        let late_path = home
+            .path()
+            .join("projects")
+            .join("-synthetic")
+            .join(format!("{other}.jsonl"));
+        std::fs::write(
+            &late_path,
+            format!(
+                "{}\n{{\"type\":\"user\",\"timestamp\":\"{}\"}}\n",
+                entry(hours_ago(2), "authentication_failed"),
+                stamp(SystemTime::now()),
+            ),
+        )
+        .unwrap();
+        let late_tracker = Tracker::new(
+            crate::provider::Provider::Claude,
+            home.path(),
+            Some(other.into()),
+        )
+        .unwrap();
+        let mut late_limits = Limits::new(None);
+        assert!(!late_limits.check_auth(Some(&late_tracker), false));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&late_path)
+            .unwrap()
+            .write_all(format!("{}\n", entry(SystemTime::now(), "authentication_failed")).as_bytes())
+            .unwrap();
+        assert!(late_limits.check_auth(Some(&late_tracker), false));
     }
 }

@@ -56,6 +56,7 @@ pub struct Terminal {
     pub agy: bool,
     last_input: Option<std::time::Instant>,
     pub auth_expired: bool,
+    screen_auth: bool,
     pub model_unsupported: bool,
     /// While set, login errors in the output are held in `held_auth` (with
     /// the time each was read) rather than counted: the provider may be
@@ -201,6 +202,7 @@ impl Terminal {
             agy: false,
             last_input: None,
             auth_expired: false,
+            screen_auth: false,
             model_unsupported: false,
             quiet_auth: false,
             held_auth: Vec::new(),
@@ -238,6 +240,7 @@ impl Terminal {
             agy: false,
             last_input: None,
             auth_expired: false,
+            screen_auth: false,
             model_unsupported: false,
             quiet_auth: false,
             held_auth: Vec::new(),
@@ -296,6 +299,7 @@ impl Terminal {
         self.diagnostics = fresh(&mut self.diagnostics, self.codex, self.agy);
         self.last_input = None;
         self.auth_expired = false;
+        self.screen_auth = false;
         self.model_unsupported = false;
         self.quiet_auth = false;
         self.held_auth.clear();
@@ -475,6 +479,7 @@ impl Terminal {
         };
         self.last_input = None;
         self.auth_expired = false;
+        self.screen_auth = false;
         self.model_unsupported = false;
         self.quiet_auth = false;
         self.held_auth.clear();
@@ -692,11 +697,20 @@ impl Terminal {
         Ok((limited, more_output))
     }
 
+    pub fn take_screen_auth(&mut self) -> bool {
+        std::mem::take(&mut self.screen_auth)
+    }
+
+    pub(crate) fn mark_screen_auth(&mut self) {
+        self.auth_expired = true;
+        self.screen_auth = true;
+    }
+
     fn apply_signals(&mut self, (limits, auth, model): (ScreenLimits, bool, bool)) -> ScreenLimits {
         if auth && self.quiet_auth {
             self.held_auth.push(std::time::Instant::now());
-        } else {
-            self.auth_expired |= auth;
+        } else if auth {
+            self.mark_screen_auth();
         }
         self.model_unsupported |= model;
         limits
@@ -1216,6 +1230,8 @@ fn starts_with_code(text: &str, code: &str) -> bool {
 fn diagnostic_line(line: &str, on_codex: bool) -> (bool, bool, bool) {
     let effective = line
         .strip_prefix("please run /login \u{b7} ")
+        .or_else(|| line.strip_prefix("failed to authenticate. "))
+        .or_else(|| line.strip_prefix("failed to authenticate: "))
         .unwrap_or(line);
     let api = effective
         .strip_prefix("api error:")
@@ -1228,6 +1244,7 @@ fn diagnostic_line(line: &str, on_codex: bool) -> (bool, bool, bool) {
         || line.starts_with("login expired \u{b7} sign in again")
         || line.starts_with("not logged in \u{b7} please run /login")
         || line.starts_with("your login expired. sign in again")
+        || line.starts_with("failed to authenticate: ")
         || notice
         || line.starts_with("you're out of extra usage");
     let Some(text) = api.or(standalone.then_some(line)) else {
@@ -1241,11 +1258,23 @@ fn diagnostic_line(line: &str, on_codex: bool) -> (bool, bool, bool) {
             || notice
             || line.contains("out of extra usage")
     };
+    let is_403 = api.is_some_and(|t| starts_with_code(t, "403"));
     (
         limit,
-        auth_message(text) || starts_with_code(text, "401"),
+        !is_403 && !is_cloudflare_waf_403(line) && (auth_message(text) || starts_with_code(text, "401")),
         unsupported_model_message(text),
     )
+}
+
+/// Whether `text` is a transient Cloudflare HTTP 403 WAF challenge page rather
+/// than an expired OAuth login (requires both a 403 status and a Cloudflare/WAF
+/// marker so explicit 401 OAuth errors mentioning Cloudflare are never ignored).
+pub(crate) fn is_cloudflare_waf_403(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("api error: 403")
+        || lower.contains("http 403")
+        || lower.contains("status 403"))
+        && (lower.contains("cloudflare") || lower.contains("attention required!"))
 }
 
 pub(crate) fn claude_compaction_limit(line: &str) -> bool {
@@ -1484,6 +1513,7 @@ pub fn auth_message(text: &str) -> bool {
         "login expired",
         "not logged in \u{b7} please run /login",
         "oauth token revoked",
+        "oauth session expired",
         "token has expired",
         "token is expired",
         "authentication token expired",
@@ -1952,5 +1982,32 @@ mod review_fixture_tests {
             // room for prose, a redraw or a model bucket.
         }
         assert!(genuine >= 60, "{genuine}");
+    }
+
+    #[test]
+    fn failed_to_authenticate_is_detected_and_cloudflare_403_is_ignored() {
+        for line in [
+            "Failed to authenticate. API Error: 401 OAuth access token is invalid.\n",
+            "Failed to authenticate: OAuth session expired and could not be refreshed\n",
+            "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.\n",
+            "Failed to authenticate. API Error: 401 OAuth access token has expired (via Cloudflare)\n",
+        ] {
+            let mut d = Diagnostics::default();
+            let (_, auth, _) = d.feed(line.as_bytes());
+            assert!(auth, "must detect: {line:?}");
+        }
+        for waf in [
+            "∷ Please run /login · API Error: 403 Attention Required! | Cloudflare\n",
+            "∷ Please run /login · API Error: 403 Login expired | Cloudflare\n",
+            "∷ Please run /login · API Error: 403 Login expired\r\n| Cloudflare\r\n",
+        ] {
+            let mut d = Diagnostics::default();
+            let (_, auth, _) = d.feed(waf.as_bytes());
+            let (_, tail_auth, _) = d.finish();
+            assert!(
+                !auth && !tail_auth,
+                "Cloudflare 403 WAF page must not trigger auth_expired: {waf:?}"
+            );
+        }
     }
 }

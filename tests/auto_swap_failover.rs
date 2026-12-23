@@ -531,3 +531,143 @@ fn mark_auth_expired_for_skips_if_credentials_rotated_and_preserve_auth_expired_
     assert_eq!(judged.error.as_deref(), Some("claude-login-expired"));
     assert_eq!(judged.health(at), usage::AccountHealth::AuthExpired);
 }
+
+#[test]
+fn cached_access_auth_expired_corroborates_only_active_access_expiry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = aswap::store::Store::open(dir.path().to_path_buf()).unwrap();
+    let at = aswap::now();
+    let resets_at = at + 7200;
+    let acct = Account {
+        provider: Provider::Claude,
+        label: "chatgpt1".into(),
+    };
+    {
+        let _lock = store.lock().unwrap();
+        let mut state = store.load().unwrap();
+        state.accounts.push(acct.clone());
+        store.save(&state).unwrap();
+    }
+    let profile = store.profile(Provider::Claude, "chatgpt1").unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    aswap::store::json_write(
+        &profile.join(".credentials.json"),
+        &serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "synthetic-healthy-token",
+                "expiresAt": (at + 3600) * 1000
+            }
+        }),
+    )
+    .unwrap();
+    aswap::store::json_write(
+        &profile.join("usage-cache.json"),
+        &fresh_cache(20.0, at.saturating_sub(60), resets_at),
+    )
+    .unwrap();
+    let launched =
+        usage::access_token_digest(Provider::Claude, &profile.join(".credentials.json")).unwrap();
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&launched),
+        at
+    ));
+
+    // A refresh-token failure alone while the access token is still valid must
+    // not corroborate a screen redraw into interrupting live work.
+    let mut refresh_fail = fresh_cache(20.0, at.saturating_sub(60), resets_at);
+    refresh_fail.error = Some("refresh-invalid-grant".into());
+    aswap::store::json_write(&profile.join("usage-cache.json"), &refresh_fail).unwrap();
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&launched),
+        at
+    ));
+
+    // A legacy/digestless http-401 cache entry must NOT corroborate (could be
+    // stale across a rotation).
+    let mut legacy_401 = fresh_cache(20.0, at.saturating_sub(60), resets_at);
+    legacy_401.error = Some("http-401".into());
+    legacy_401.http_status = Some(401);
+    legacy_401.auth_digest = None;
+    aswap::store::json_write(&profile.join("usage-cache.json"), &legacy_401).unwrap();
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&launched),
+        at
+    ));
+
+    // Matching http-401 with matching auth_digest and launch token corroborates.
+    usage::mark_auth_expired(&store, &acct).unwrap();
+    assert!(usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&launched),
+        at
+    ));
+    // Missing launch fingerprint never skips launch binding.
+    assert!(!usage::cached_access_auth_expired(&store, &acct, None, at));
+    // A different launch-view token must NOT be corroborated by the canonical profile's 401.
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(b"different-launch-view-digest"),
+        at
+    ));
+
+    // Rotating the access token invalidates both launched_access and auth_digest.
+    aswap::store::json_write(
+        &profile.join(".credentials.json"),
+        &serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "synthetic-rotated-token",
+                "expiresAt": (at + 3600) * 1000
+            }
+        }),
+    )
+    .unwrap();
+    let rotated =
+        usage::access_token_digest(Provider::Claude, &profile.join(".credentials.json")).unwrap();
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&launched),
+        at
+    ));
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&rotated),
+        at
+    ));
+
+    // Locally expired access token with no refresh token corroborates when it
+    // matches the launched access token.
+    aswap::store::json_write(
+        &profile.join(".credentials.json"),
+        &serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "synthetic-expired-token",
+                "expiresAt": (at.saturating_sub(60)) * 1000
+            }
+        }),
+    )
+    .unwrap();
+    let expired_digest =
+        usage::access_token_digest(Provider::Claude, &profile.join(".credentials.json")).unwrap();
+    assert!(usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&expired_digest),
+        at
+    ));
+    assert!(!usage::cached_access_auth_expired(
+        &store,
+        &acct,
+        Some(&rotated),
+        at
+    ));
+}
