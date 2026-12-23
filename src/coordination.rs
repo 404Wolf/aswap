@@ -581,11 +581,16 @@ fn install_permitted(
         let path = store.profile(p.account.provider, &p.account.label)?;
         store::private_dir(&path)?;
         let auth = crate::refresh::access_only(p.account.provider, &p.auth);
-        if write_changed(&path.join(p.account.provider.auth_file()), &auth)? {
+        let auth_path = path.join(p.account.provider.auth_file());
+        let old_access = crate::usage::access_token_digest(p.account.provider, &auth_path);
+        let auth_changed = write_changed(&auth_path, &auth)?;
+        if auth_changed {
             // The owner's refresh already revoked the old token here too.
             crate::shared::hand_out(store, &p.account, &auth);
             changed = true;
         }
+        let new_access = crate::usage::access_token_digest(p.account.provider, &auth_path);
+        let token_rotated = old_access != new_access;
         if p.account.provider == Provider::Claude {
             write_changed(
                 &path.join(".claude.json"),
@@ -595,6 +600,9 @@ fn install_permitted(
         let cache_path = path.join("usage-cache.json");
         if let Ok(old) = store::json_read(&cache_path) {
             p.cache.preserve_limits(&old);
+            if !token_rotated {
+                p.cache.preserve_auth_expired(&old);
+            }
         }
         write_changed(&cache_path, &p.cache)?;
         if !state

@@ -23,6 +23,33 @@ fn provider_processes_share_state_preserve_cwd_and_resume_exact_session() {
 fn expired_login_switches_and_resumes_exact_session() {
     runner_case("Login expired · Please run /login");
 }
+#[test]
+fn claude_proportion_glyph_and_wrapped_expired_login_switches_and_resumes_session() {
+    diagnostic_case(
+        "∷ Login expired ·\nPlease run /login",
+        "claude-login-expired",
+    );
+    diagnostic_case(
+        "∷ Login expired · Please run /lo\ngin",
+        "claude-login-expired",
+    );
+    diagnostic_case(
+        "∷ Please run /login · API Error:\n401 OAuth access token has expired.",
+        "claude-login-expired",
+    );
+    diagnostic_case(
+        "∷ Login expired · Sign in again to continue",
+        "claude-login-expired",
+    );
+}
+
+#[test]
+fn claude_initial_resume_redrawn_login_expired_does_not_switch_or_poison_healthy_account() {
+    diagnostic_case(
+        "∷ Login expired · Please run /login\n∷ Please run /login · API Error: 401 OAuth access token has expired.",
+        "claude-resume-auth-redraw",
+    );
+}
 fn runner_case(failure: &str) {
     diagnostic_case(failure, "");
 }
@@ -103,7 +130,7 @@ transcript.parent.mkdir(parents=True,exist_ok=True)
 if 'synthetic-second' in auth or 'synthetic-rotated' in auth:
     if scenario=='codex-rotated': assert 'synthetic-rotated' in auth
     if scenario=='codex-exhausted': assert 'synthetic-second' in auth
-    assert scenario not in ('claude-healthy-menu','claude-startup-redraw','codex-redraw')
+    assert scenario not in ('claude-healthy-menu','claude-startup-redraw','claude-resume-auth-redraw','codex-redraw')
     expected=base+sticky
     assert args==expected or args==expected+['--','You were interrupted by a usage-limit account switch. Continue exactly where you left off.']
     assert transcript.read_text().startswith('synthetic shared conversation')
@@ -113,7 +140,11 @@ if 'synthetic-second' in auth or 'synthetic-rotated' in auth:
         assert result.returncode!=0
     sys.exit(0)
 assert args==base+sticky
-transcript.write_text('synthetic shared conversation')
+if scenario=='claude-resume-auth-redraw':
+    with transcript.open('a') as f:
+        f.write('{"type":"session-owner"}\n{"type":"permission-mode"}\n')
+else:
+    transcript.write_text('synthetic shared conversation')
 if provider=='claude': (p/'sessions'/(str(os.getpid())+'.json')).write_text(json.dumps({'pid':os.getpid(),'sessionId':id}))
 profile=pathlib.Path(os.environ['XDG_DATA_HOME'])/'aswap'/'profiles'/provider/'one'
 def replace_json(path, data):
@@ -138,10 +169,10 @@ if provider=='claude' and not scenario and 'limit' in os.environ['ASWAP_TEST_FAI
     with transcript.open('a') as t:
         t.write('\n'+json.dumps({'type':'assistant','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'isApiErrorMessage':True,'error':'rate_limit'})+'\n')
 if 'synthetic-clean' in auth: sys.exit(0)
-if scenario in ('claude-healthy-menu','claude-startup-redraw','codex-redraw'):
+if scenario in ('claude-healthy-menu','claude-startup-redraw','claude-resume-auth-redraw','codex-redraw'):
     # A resumed Codex redraws an old notice, then keeps working past the
     # early window (15 s) and the quota check at its end.
-    time.sleep(18 if scenario=='codex-redraw' else .8)
+    time.sleep(18 if scenario=='codex-redraw' else 1.2 if scenario=='claude-resume-auth-redraw' else .8)
     (p/'completed').write_text('provider continued')
     sys.exit(0)
 with transcript.open('a') as held:
@@ -308,6 +339,24 @@ fn runner_child() {
                 )
                 .unwrap();
             }
+            let claude_transcript = source
+                .join("projects/-synthetic")
+                .join(format!("{ID}.jsonl"));
+            let codex_rollout = source
+                .join("sessions/2026/01/01")
+                .join(format!("rollout-synthetic-{ID}.jsonl"));
+            if scenario == "claude-resume-auth-redraw" {
+                fs::create_dir_all(claude_transcript.parent().unwrap()).unwrap();
+                fs::write(
+                    &claude_transcript,
+                    "{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+                )
+                .unwrap();
+            } else if provider == Provider::Claude && claude_transcript.exists() {
+                let _ = fs::remove_file(&claude_transcript);
+            } else if provider == Provider::Codex && codex_rollout.exists() {
+                let _ = fs::remove_file(&codex_rollout);
+            }
             assert_eq!(
                 aswap::runner::run(&store, provider, Some("one"), &initial, true).unwrap(),
                 0
@@ -326,7 +375,10 @@ fn runner_child() {
                 .unwrap();
             if matches!(
                 scenario.as_str(),
-                "claude-healthy-menu" | "claude-startup-redraw" | "codex-redraw"
+                "claude-healthy-menu"
+                    | "claude-startup-redraw"
+                    | "claude-resume-auth-redraw"
+                    | "codex-redraw"
             ) {
                 assert!(
                     views
@@ -334,6 +386,12 @@ fn runner_child() {
                         .any(|path| path.join("completed").exists()
                             && !path.join("resume-args").exists())
                 );
+                if scenario == "claude-resume-auth-redraw" {
+                    assert!(
+                        store::json_read::<Cached>(&cache).unwrap().error.is_none(),
+                        "redrawn scrollback on --resume must not poison healthy account cache"
+                    );
+                }
             } else {
                 assert!(
                     views

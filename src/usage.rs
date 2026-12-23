@@ -398,11 +398,26 @@ impl Cached {
             serde_json::json!({"class":class,"http_status":status,"retry_after_seconds":self.retry_after,"source":if error.starts_with("refresh-"){"oauth-refresh"}else if error.starts_with("codex-"){"codex-app-server"}else if error.starts_with("claude-cli-"){"claude-cli"}else{"usage"}}),
         )
     }
+    /// Whether this cached reading represents an expired or revoked login
+    /// (independent of wall clock).
+    pub fn is_auth_expired(&self) -> bool {
+        (self.error.is_some() && self.http_status == Some(401))
+            || self.error.as_deref().is_some_and(|e| {
+                matches!(
+                    e,
+                    "http-401"
+                        | "refresh-http-401"
+                        | "refresh-invalid-grant"
+                        | "claude-login-expired"
+                        | "agy-refresh-invalid-grant"
+                        | "agy-usage-access-expired"
+                        | "agy-usage-auth-unavailable"
+                )
+            })
+    }
     /// Classify this account's health at `at` for selection and observability.
     pub fn health(&self, at: u64) -> AccountHealth {
-        if self.error.as_deref() == Some("http-401")
-            || (self.error.is_some() && self.http_status == Some(401))
-        {
+        if self.is_auth_expired() {
             return AccountHealth::AuthExpired;
         }
         if !self.unverified_limits.is_empty()
@@ -495,6 +510,22 @@ impl Cached {
             .iter()
             .chain(self.unverified_limits.iter().map(UnverifiedLimit::window))
             .filter_map(|window| window.resets_at)
+    }
+
+    /// Preserve a locally observed live `http-401` across an owner sync packet
+    /// that delivered the exact same credentials unless the owner's snapshot is
+    /// a strictly newer successful reading (or is already auth-expired itself).
+    pub fn preserve_auth_expired(&mut self, old: &Self) {
+        if !self.is_auth_expired()
+            && old.error.as_deref() == Some("http-401")
+            && !(self.error.is_none() && self.fetched_at > old.last_attempt)
+        {
+            self.error = old.error.clone();
+            self.http_status = old.http_status.or(Some(401));
+            self.auth_digest = old.auth_digest.clone();
+            self.last_attempt = self.last_attempt.max(old.last_attempt);
+            self.next_poll_at = self.next_poll_at.max(old.next_poll_at);
+        }
     }
 
     // A successful poll can omit a window. Keep its hard limit separate from
@@ -1288,7 +1319,7 @@ pub fn judged(mut c: Cached, login: Login, display: bool) -> Cached {
         Login::Renewable if display && c.error.is_some() => "claude-access-stale",
         Login::Renewable => return c,
     };
-    if !auth_failure(&c) {
+    if !c.is_auth_expired() && (login == Login::Expired || !auth_failure(&c)) {
         c.error = Some(class.into());
         c.http_status = None;
         c.retry_after = None;
@@ -1720,11 +1751,11 @@ fn cached_renewing(store: &Store, account: &Account, force: bool, renew: bool) -
             .profile(account.provider, &account.label)?
             .join("usage-cache.json");
         let mut cached = read_cache(&path, force)?;
-        if result.is_err() {
+        if result.is_err() && !cached.is_auth_expired() {
             cached.error = Some("sync-unavailable".into());
             cached.http_status = None;
         }
-        return Ok(cached);
+        return Ok(judged(cached, local_login(store, account, now()), false));
     }
 
     // A refresh rewrites shared state (views, aliases): it takes the store
@@ -1891,12 +1922,48 @@ pub fn prefer_at_launch<'a>(
     (best.0.label != current && sooner).then_some(&best.0)
 }
 
+/// SHA-256 digest of an auth file's access token (used to compare a launched
+/// view's token against the canonical profile under the store lock).
+pub fn access_token_digest(provider: Provider, path: &Path) -> Option<Vec<u8>> {
+    let auth: Value = store::json_read(path).ok()?;
+    let pointer = match provider {
+        Provider::Claude => "/claudeAiOauth/accessToken",
+        Provider::Codex => "/tokens/access_token",
+        Provider::Agy => "/token/access_token",
+    };
+    let token = auth.pointer(pointer)?.as_str()?;
+    Some(
+        ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+            .as_ref()
+            .to_vec(),
+    )
+}
+
 /// A provider rejected this session's credentials; preserve quota as last-known.
 pub fn mark_auth_expired(store: &Store, account: &Account) -> Result<()> {
+    mark_auth_expired_for(store, account, None)
+}
+
+/// Like [`mark_auth_expired`], but when `expected_access` (the access-token
+/// digest from the launched view) is provided, skips stamping `http-401` if the
+/// canonical profile's access token already rotated under the store lock.
+pub fn mark_auth_expired_for(
+    store: &Store,
+    account: &Account,
+    expected_access: Option<&[u8]>,
+) -> Result<()> {
     let _lock = store.lock()?;
-    let path = store
-        .profile(account.provider, &account.label)?
-        .join("usage-cache.json");
+    let profile = store.profile(account.provider, &account.label)?;
+    if let Some(expected) = expected_access {
+        let current_access = access_token_digest(
+            account.provider,
+            &profile.join(account.provider.auth_file()),
+        );
+        if current_access.as_deref() != Some(expected) {
+            return Ok(());
+        }
+    }
+    let path = profile.join("usage-cache.json");
     let mut entry: Cached = if path.exists() {
         store::json_read(&path)?
     } else {

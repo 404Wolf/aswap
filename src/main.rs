@@ -1098,6 +1098,7 @@ fn execute(cli: Cli) -> Result<i32> {
                             }
                             Err(err) => return Err(err),
                         };
+                        let switched = selected.is_some();
                         let mut report = json!({"provider":provider,"selected":selected});
                         if let Some(step) = &reset {
                             report["usage_reset"] = json!(step);
@@ -1113,8 +1114,34 @@ fn execute(cli: Cli) -> Result<i32> {
                             break;
                         }
                         // A post-reset re-read due sooner wakes the monitor for it.
+                        // Sleep in short slices so an expired/exhausted active account
+                        // (from sync, local token expiry, or a live session's 401)
+                        // switches the default within seconds instead of waiting 15m.
+                        // If the tick just ran and made no progress even though the
+                        // local cache already predicted failover (e.g. follower SSH
+                        // outage masked the backup), avoid a tight 5s retry loop and
+                        // retry on a bounded 60s cadence instead.
+                        let still_failing =
+                            !switched && runner::active_needs_failover(&store, provider, now());
                         let wait = aswap::reset::monitor_wait(&store, provider, now());
-                        std::thread::sleep(Duration::from_secs(wait));
+                        let wait = if still_failing { wait.min(60) } else { wait };
+                        let deadline = std::time::Instant::now() + Duration::from_secs(wait);
+                        loop {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(remaining.min(Duration::from_secs(5)));
+                            if let Some((watch, timeout)) = &binary_watch {
+                                watch.reexec_if_changed(*timeout);
+                            }
+                            if !still_failing
+                                && runner::active_needs_failover(&store, provider, now())
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             }

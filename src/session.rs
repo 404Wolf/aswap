@@ -26,6 +26,9 @@ pub struct AutoArgs {
     pub id: Option<String>,
     pub one_shot: bool,
     pub ambiguous: bool,
+    /// Whether the initial invocation resumes or continues an existing
+    /// conversation whose saved scrollback the provider may redraw on startup.
+    pub resuming: bool,
 }
 impl AutoArgs {
     pub fn parse(provider: Provider, args: &[String]) -> Result<Self> {
@@ -57,6 +60,7 @@ impl AutoArgs {
         let mut selection = false;
         let mut fork = false;
         let mut one_shot = false;
+        let mut resuming = false;
         if provider == Provider::Codex
             && args
                 .first()
@@ -65,6 +69,7 @@ impl AutoArgs {
             selection = true;
             one_shot = args[0] == "exec";
             fork = args[0] == "fork";
+            resuming = matches!(args[0].as_str(), "resume" | "fork");
             i = 1;
             if let Some(value) = args.get(i).filter(|s| !s.starts_with('-')) {
                 if valid_id(value) {
@@ -99,6 +104,8 @@ impl AutoArgs {
                 || (provider == Provider::Agy && key == "--conversation");
             if takes_session {
                 selection = true;
+                resuming |= (provider == Provider::Claude && matches!(key, "--resume" | "-r"))
+                    || (provider == Provider::Agy && key == "--conversation");
                 let value = inline.or_else(|| {
                     args.get(i + 1)
                         .filter(|s| !s.starts_with('-'))
@@ -118,6 +125,7 @@ impl AutoArgs {
                 || (provider == Provider::Agy && matches!(key, "--continue" | "-c"))
             {
                 selection = true;
+                resuming = true;
                 fork |= key == "--fork-session";
             } else if matches!(provider, Provider::Claude | Provider::Agy)
                 && matches!(key, "--print" | "-p" | "--prompt")
@@ -273,6 +281,7 @@ impl AutoArgs {
             id,
             one_shot,
             ambiguous,
+            resuming,
         })
     }
     pub fn resume(

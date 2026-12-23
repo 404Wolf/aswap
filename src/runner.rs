@@ -307,10 +307,18 @@ pub fn run(
             account.label,
             std::process::id()
         );
-        // A restarted provider redraws the conversation it resumes, including
-        // the login error that ended the previous one; hold its login errors
-        // until the transcript shows which ones are live.
-        let resumed = switches > 0;
+        // A restarted or `--resume`d provider redraws the conversation it
+        // resumes, including any historical login error from scrollback; hold
+        // its login errors until the transcript shows a new turn (or the
+        // startup quiet window expires). Only enable the quiet window on
+        // initial launch when a pre-existing transcript file actually exists
+        // to replay.
+        let resumed = switches > 0
+            || (auto_args.as_ref().is_some_and(|a| a.resuming)
+                && tracker
+                    .as_ref()
+                    .and_then(crate::session::Tracker::transcript)
+                    .is_some());
         let mut quiet = Quiet::new(tracker.as_ref());
         let mut limits = crate::limits::Limits::new(tracker.as_ref()).with_owner_quota(follower);
         let mut cmd = store.command(provider, &view.path)?;
@@ -366,6 +374,7 @@ pub fn run(
         let mut limited = false;
         let mut expired = false;
         let mut unsupported = false;
+        let mut urgent = false;
         let mut reported_none = false;
         let mut reported_cap = false;
         // How this launch rejected its account: once, so a session that sits
@@ -474,6 +483,7 @@ pub fn run(
                 && terminal.as_ref().is_some_and(|t| t.model_unsupported)
             {
                 unsupported = true;
+                urgent = true;
                 models.reject(&account);
                 eprintln!(
                     "aswap: current account rejected the session model; looking for a compatible account"
@@ -532,19 +542,21 @@ pub fn run(
             }
             if auth_failed && auth_seen.is_some_and(|at| at.elapsed() >= settle) {
                 expired = true;
+                urgent = true;
+                let expected = (auth_restarts < AUTH_RESTARTS)
+                    .then_some(launched.as_deref())
+                    .flatten();
                 hiccups.note(
                     "recording the expired login",
-                    usage::mark_auth_expired(store, &account),
+                    usage::mark_auth_expired_for(store, &account, expected),
                 );
                 eprintln!(
                     "aswap: login expired for {provider}:{}; looking for another eligible account",
                     account.label
                 );
             }
-            if auto
-                && (limited || expired || unsupported)
-                && (expired || unsupported || wake.due(now()))
-            {
+            if auto && (limited || expired || unsupported) && (urgent || wake.due(now())) {
+                urgent = false;
                 let decided = (|| -> Result<Option<Account>> {
                     let limit = !expired && !unsupported;
                     if rejected_as.is_none() || (rejected_as == Some(true) && !limit) {
@@ -607,11 +619,23 @@ pub fn run(
                 if let Some(choice) = &decided {
                     target = choice.clone();
                 } else {
+                    target = None;
                     wake.retry(now());
                 }
-                // A one-shot call is never stopped midway: it ends, and
-                // its exit decides (see `pass` below).
-                if target.is_some() && !restarts.capped() && !pass {
+                if decided.is_some() && target.is_none() && !reported_none {
+                    models.report_none();
+                    reported_none = true;
+                }
+                if limited && !expired && !unsupported && target.is_none() && decided.is_some() {
+                    wake.report(provider, &account.label, now());
+                }
+            }
+            // Once an eligible target is chosen, retry resume-ID discovery
+            // promptly each tick (pure local check) rather than stalling behind
+            // a long quota-reset wake if the session transcript appears late.
+            // A one-shot call is never stopped midway: its exit decides (`pass`).
+            if auto && (limited || expired || unsupported) && target.is_some() {
+                if !restarts.capped() && !pass {
                     match prepare_live_resume(
                         store,
                         provider,
@@ -630,19 +654,11 @@ pub fn run(
                             }
                         }
                     }
-                }
-                if target.is_some() && restarts.capped() && !reported_cap {
+                } else if restarts.capped() && !reported_cap {
                     eprintln!(
                         "aswap: usage-limit resume is waiting for the eight-restarts-per-hour cap"
                     );
                     reported_cap = true;
-                }
-                if decided.is_some() && target.is_none() && !reported_none {
-                    models.report_none();
-                    reported_none = true;
-                }
-                if limited && !expired && !unsupported && target.is_none() && decided.is_some() {
-                    wake.report(provider, &account.label, now());
                 }
             }
             if terminal.is_none() {
@@ -785,9 +801,12 @@ pub fn run(
                 }
             }
             if expired {
+                let expected = (auth_restarts < AUTH_RESTARTS)
+                    .then_some(launched.as_deref())
+                    .flatten();
                 hiccups.note(
                     "recording the expired login",
-                    usage::mark_auth_expired(store, &account),
+                    usage::mark_auth_expired_for(store, &account, expected),
                 );
                 eprintln!(
                     "aswap: login expired for {provider}:{}; selecting another account",
@@ -1265,34 +1284,149 @@ const QUIET_STEP: Duration = Duration::from_millis(25);
 /// Maximum transcript data read once when the path is learned after launch.
 const QUIET_HISTORY: u64 = 1024 * 1024;
 
-fn first_transcript_write(path: &Path, since: SystemTime) -> Option<SystemTime> {
-    let mut file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    let modified = metadata.modified().ok().filter(|at| *at >= since)?;
-    let created = metadata.created().ok().filter(|at| *at >= since);
-    // A new file has the first write at its head. For an older file, look
-    // for the first record from this launch in its recent tail.
-    let offset = if created.is_some() {
-        0
-    } else {
-        metadata.len().saturating_sub(QUIET_HISTORY)
+/// Claude Code appends non-turn metadata lines (e.g. `session-owner`,
+/// `permission-mode`, `mode`, `atis-latch`) to a resumed transcript during
+/// startup before any user prompt or API call. Those writes must not end the
+/// redraw quiet window early.
+fn is_startup_metadata_line(line: &[u8]) -> bool {
+    let Ok(entry) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return false;
     };
-    file.seek(SeekFrom::Start(offset)).ok()?;
+    entry
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "session-owner"
+                    | "permission-mode"
+                    | "mode"
+                    | "atis-latch"
+                    | "ai-title"
+                    | "last-prompt"
+                    | "api-request-route"
+            )
+        })
+}
+
+/// Returns `(first_turn_time_since_launch, last_complete_newline_offset)`.
+fn first_transcript_write(path: &Path, since: SystemTime) -> (Option<SystemTime>, u64) {
+    let Ok(mut file) = File::open(path) else {
+        return (None, 0);
+    };
+    let Ok(metadata) = file.metadata() else {
+        return (None, 0);
+    };
+    let file_len = metadata.len();
+    let offset = metadata
+        .created()
+        .ok()
+        .filter(|at| *at >= since)
+        .map_or_else(|| file_len.saturating_sub(QUIET_HISTORY), |_| 0);
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return (None, 0);
+    }
     let mut bytes = Vec::new();
-    file.take(QUIET_HISTORY).read_to_end(&mut bytes).ok()?;
-    let recorded = bytes
+    if file.take(QUIET_HISTORY).read_to_end(&mut bytes).is_err() {
+        return (None, 0);
+    }
+    let complete_offset = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(offset, |last_nl| {
+            offset.saturating_add((last_nl + 1) as u64)
+        });
+    let Some(modified) = metadata.modified().ok().filter(|at| *at >= since) else {
+        return (None, complete_offset);
+    };
+    let created = metadata.created().ok().filter(|at| *at >= since);
+    let mut saw_historical_or_metadata = false;
+    let mut saw_unparsed_or_untimed_turn = false;
+    let mut recorded = None;
+    for line in bytes
         .split_inclusive(|byte| *byte == b'\n')
         .skip(usize::from(offset != 0))
-        .find_map(|line| {
-            let entry: serde_json::Value =
-                serde_json::from_slice(line.strip_suffix(b"\n")?).ok()?;
-            let timestamp = entry.get("timestamp")?.as_str()?;
-            let at = SystemTime::from(chrono::DateTime::parse_from_rfc3339(timestamp).ok()?);
-            (at >= since).then_some(at)
-        });
+    {
+        let Some(trimmed) = line.strip_suffix(b"\n") else {
+            continue;
+        };
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_startup_metadata_line(trimmed) {
+            saw_historical_or_metadata = true;
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+            if let Some(timestamp) = entry.get("timestamp").and_then(serde_json::Value::as_str)
+                && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(timestamp)
+            {
+                let at = SystemTime::from(parsed);
+                if at >= since {
+                    if recorded.is_none() {
+                        recorded = Some(at);
+                    }
+                } else {
+                    saw_historical_or_metadata = true;
+                }
+            } else {
+                saw_unparsed_or_untimed_turn = true;
+            }
+        } else {
+            saw_unparsed_or_untimed_turn = true;
+        }
+    }
+    if let Some(at) = recorded {
+        return (Some(at), complete_offset);
+    }
+    // An existing transcript modified since launch whose complete lines in the
+    // recent tail are only historical turns and/or Claude startup metadata
+    // (including when an incomplete metadata row is still mid-flush) has NOT
+    // recorded a new turn yet.
+    if created.is_none() && saw_historical_or_metadata && !saw_unparsed_or_untimed_turn {
+        return (None, complete_offset);
+    }
     // A newly created file can also mark its first write on filesystems
     // with birth times. With neither signal, use the observed mtime.
-    Some(recorded.or(created).unwrap_or(modified))
+    (Some(created.unwrap_or(modified)), complete_offset)
+}
+
+/// Whether complete newline-terminated lines newly appended to `path` after
+/// `offset` contain a non-metadata transcript record. Incomplete trailing bytes
+/// (mid-flush writes) are retained for the next check so a split metadata row
+/// is never misclassified as malformed JSON.
+fn transcript_recorded_turn(path: &Path, offset: &mut u64) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if len == *offset {
+        return false;
+    }
+    let start = if len < *offset {
+        0
+    } else {
+        (*offset).max(len.saturating_sub(QUIET_HISTORY))
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(QUIET_HISTORY).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return false;
+    };
+    let complete = &bytes[..=last_nl];
+    *offset = start.saturating_add(complete.len() as u64);
+    complete
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .any(|line| !is_startup_metadata_line(line))
 }
 
 /// Tells a restarted provider's redrawn login errors from live ones by when
@@ -1303,15 +1437,21 @@ struct Quiet {
     since_wall: SystemTime,
     transcript: Option<std::path::PathBuf>,
     launch: Option<crate::shared::Stamp>,
+    offset: u64,
     recorded: Option<Instant>,
 }
 impl Quiet {
     fn new(tracker: Option<&crate::session::Tracker>) -> Self {
         let transcript = tracker.and_then(|t| t.transcript());
+        let offset = transcript
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
         Self {
             since: Instant::now(),
             since_wall: SystemTime::now(),
             launch: transcript.as_deref().and_then(crate::shared::stamp),
+            offset,
             transcript,
             recorded: None,
         }
@@ -1324,10 +1464,14 @@ impl Quiet {
         if self.recorded.is_some() {
             return;
         }
-        if let Some(path) = &self.transcript
-            && crate::shared::stamp(path) != self.launch
-        {
-            self.recorded = Some(Instant::now());
+        if let Some(path) = &self.transcript {
+            let current = crate::shared::stamp(path);
+            if current != self.launch {
+                self.launch = current;
+                if transcript_recorded_turn(path, &mut self.offset) {
+                    self.recorded = Some(Instant::now());
+                }
+            }
         }
     }
     /// Count held login errors that are live, and stop holding once nothing
@@ -1340,9 +1484,13 @@ impl Quiet {
             && let Some(path) = tracker.and_then(crate::session::Tracker::transcript)
         {
             // The prompt may have been followed by more writes before this
-            // lookup. Date it from the first record of this launch.
+            // lookup. Date it from the first record of this launch, and keep
+            // `self.offset` at the last complete newline boundary so an
+            // in-flight trailing metadata line is parsed whole once flushed.
             self.launch = crate::shared::stamp(&path);
-            self.recorded = first_transcript_write(&path, self.since_wall)
+            let (first, complete_offset) = first_transcript_write(&path, self.since_wall);
+            self.offset = complete_offset;
+            self.recorded = first
                 .and_then(|at| at.duration_since(self.since_wall).ok())
                 .map(|elapsed| (self.since + elapsed).min(Instant::now()));
             self.transcript = Some(path);
@@ -1465,6 +1613,71 @@ mod quiet_tests {
         assert!(
             terminal.auth_expired,
             "the second error followed the prompt"
+        );
+    }
+
+    #[test]
+    fn split_metadata_writes_and_late_metadata_only_transcript_stay_quiet() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "22222222-3333-4444-8555-666666666666";
+        let dir = home.path().join("projects/-synthetic");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(
+            &path,
+            "{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+
+        // Case 1: Split write of a metadata row must NOT trigger recorded early.
+        let tracker = Tracker::new(Provider::Claude, home.path(), Some(id.into())).unwrap();
+        let mut quiet = Quiet::new(Some(&tracker));
+        let mut terminal = Terminal::open().unwrap();
+        terminal.quiet_auth = true;
+        {
+            let mut file = File::options().append(true).open(&path).unwrap();
+            file.write_all(b"{\"type\":\"session-").unwrap();
+        }
+        quiet.check();
+        assert!(
+            quiet.recorded.is_none(),
+            "incomplete metadata write must not record turn"
+        );
+        {
+            let mut file = File::options().append(true).open(&path).unwrap();
+            file.write_all(b"owner\"}\n").unwrap();
+        }
+        quiet.check();
+        assert!(
+            quiet.recorded.is_none(),
+            "completed metadata row must not record turn"
+        );
+
+        // Case 2: Late discovery of an existing transcript modified ONLY by a
+        // partial (mid-flush) metadata write must return None AND retain the
+        // pre-partial complete-record offset so finishing the metadata row
+        // later still does not falsely trigger a turn.
+        std::thread::sleep(Duration::from_millis(20));
+        let after_create = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        let complete_before = fs::metadata(&path).unwrap().len();
+        {
+            let mut file = File::options().append(true).open(&path).unwrap();
+            file.write_all(b"{\"type\":\"permission-").unwrap();
+        }
+        let (first, mut complete_offset) = first_transcript_write(&path, after_create);
+        assert!(
+            first.is_none(),
+            "incomplete metadata append after launch must not count as a turn"
+        );
+        assert_eq!(complete_offset, complete_before);
+        {
+            let mut file = File::options().append(true).open(&path).unwrap();
+            file.write_all(b"mode\"}\n").unwrap();
+        }
+        assert!(
+            !transcript_recorded_turn(&path, &mut complete_offset),
+            "completing the late-discovered partial metadata row must stay quiet"
         );
     }
 }
@@ -2283,6 +2496,36 @@ pub fn observations(
     store: &Store,
     provider: Provider,
 ) -> Result<(Vec<(Account, usage::Cached)>, store::Auto)> {
+    // On a follower, poll once and read every profile's usage cache under a
+    // single store lock instead of taking store.lock() and polling per profile
+    // (cuts flock contention by ~9x during multi-session recovery storms).
+    if provider != Provider::Agy && crate::coordination::follower(store)? {
+        let sync_ok = crate::coordination::poll(store, None, false).is_ok();
+        let _lock = store.lock()?;
+        let state = store.load()?;
+        let settings = state.auto.get(&provider).cloned().unwrap_or_default();
+        let at = now();
+        let entries = state
+            .accounts
+            .into_iter()
+            .filter(|a| a.provider == provider)
+            .map(|a| {
+                let path = store.profile(provider, &a.label)?.join("usage-cache.json");
+                let mut cache = if path.exists() {
+                    store::json_read(&path)?
+                } else {
+                    usage::Cached::default()
+                };
+                if !sync_ok && !cache.is_auth_expired() {
+                    cache.error = Some("sync-unavailable".into());
+                    cache.http_status = None;
+                }
+                let cache = usage::judged(cache, usage::local_login(store, &a, at), false);
+                Ok((a, cache))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((entries, settings));
+    }
     let (accounts, settings) = {
         let _lock = store.lock()?;
         let state = store.load()?;
@@ -2347,7 +2590,46 @@ pub fn tick(store: &Store, provider: Provider, activate_live: bool) -> Result<Op
     Ok(Some(account.label.clone()))
 }
 
+/// Pure local check (no network or SSH) for whether the active default account
+/// is now unusable (`AuthExpired` or `Exhausted`) and another cached account is
+/// eligible, so `aswap auto watch` can wake immediately instead of sleeping for
+/// the full poll interval.
+pub fn active_needs_failover(store: &Store, provider: Provider, at: u64) -> bool {
+    if provider == Provider::Agy {
+        return false;
+    }
+    let Ok(_lock) = store.lock() else {
+        return false;
+    };
+    let Ok(state) = store.load() else {
+        return false;
+    };
+    let settings = state.auto.get(&provider).cloned().unwrap_or_default();
+    if !settings.enabled {
+        return false;
+    }
+    let Some(current) = state.active.get(&provider) else {
+        return false;
+    };
+    let Ok(entries) = entries_from_cache_at(store, provider, at) else {
+        return false;
+    };
+    let Some((_, current_cache)) = entries.iter().find(|(a, _)| a.label == *current) else {
+        return false;
+    };
+    current_cache.is_exhausted_or_unusable(at)
+        && usage::choose(current, &entries, &settings, at, false, None).is_some()
+}
+
 fn entries_from_cache(store: &Store, provider: Provider) -> Result<Vec<(Account, usage::Cached)>> {
+    entries_from_cache_at(store, provider, now())
+}
+
+fn entries_from_cache_at(
+    store: &Store,
+    provider: Provider,
+    at: u64,
+) -> Result<Vec<(Account, usage::Cached)>> {
     store
         .load()?
         .accounts
@@ -2360,8 +2642,8 @@ fn entries_from_cache(store: &Store, provider: Provider) -> Result<Vec<(Account,
             } else {
                 usage::Cached::default()
             };
-            let cache = usage::judged(cache, usage::local_login(store, &a, now()), false);
-            let cache = crate::agy::judged(store, &a, cache, now());
+            let cache = usage::judged(cache, usage::local_login(store, &a, at), false);
+            let cache = crate::agy::judged(store, &a, cache, at);
             Ok((a, cache))
         })
         .collect()
