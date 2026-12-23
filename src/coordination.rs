@@ -315,6 +315,11 @@ struct Profile {
     /// The request nonce this profile's reading answers (see Request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     answered: Option<String>,
+    /// Set by the owner only when `cache.is_auth_expired()` carries a non-empty
+    /// `auth_digest` matching the owner's current credentials for the exported
+    /// access token (never set for legacy digestless cache rows).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auth_error_verified: bool,
 }
 
 mod packet_cache {
@@ -504,6 +509,11 @@ fn packet_with(
             nonce
         });
         let auth: Value = store::json_read(&path.join(account.provider.auth_file()))?;
+        let auth_error_verified = cache.is_auth_expired()
+            && matches!(
+                (&cache.auth_digest, crate::usage::credential_digest_from_value(account.provider, &auth)),
+                (Some(recorded), Some(current)) if recorded == &current
+            );
         let config = if account.provider == Provider::Claude && path.join(".claude.json").exists() {
             crate::shared::account_config(&store::json_read(&path.join(".claude.json"))?)
         } else {
@@ -515,6 +525,7 @@ fn packet_with(
             config,
             cache,
             answered,
+            auth_error_verified,
         });
     }
     Ok(Packet {
@@ -581,11 +592,16 @@ fn install_permitted(
         let path = store.profile(p.account.provider, &p.account.label)?;
         store::private_dir(&path)?;
         let auth = crate::refresh::access_only(p.account.provider, &p.auth);
-        if write_changed(&path.join(p.account.provider.auth_file()), &auth)? {
+        let auth_path = path.join(p.account.provider.auth_file());
+        let old_access = crate::usage::access_token_digest(p.account.provider, &auth_path);
+        let auth_changed = write_changed(&auth_path, &auth)?;
+        if auth_changed {
             // The owner's refresh already revoked the old token here too.
             crate::shared::hand_out(store, &p.account, &auth);
             changed = true;
         }
+        let new_access = crate::usage::access_token_digest(p.account.provider, &auth_path);
+        let token_rotated = old_access != new_access;
         if p.account.provider == Provider::Claude {
             write_changed(
                 &path.join(".claude.json"),
@@ -593,8 +609,15 @@ fn install_permitted(
             )?;
         }
         let cache_path = path.join("usage-cache.json");
+        if p.auth_error_verified && p.cache.is_auth_expired() && p.cache.auth_digest.is_none() {
+            p.cache.auth_digest =
+                crate::usage::credential_digest_from_value(p.account.provider, &auth);
+        }
         if let Ok(old) = store::json_read(&cache_path) {
             p.cache.preserve_limits(&old);
+            if !token_rotated {
+                p.cache.preserve_auth_expired(&old);
+            }
         }
         write_changed(&cache_path, &p.cache)?;
         if !state
@@ -1854,6 +1877,7 @@ mod tests {
                 config: json!({}),
                 cache: reading(used),
                 answered,
+                auth_error_verified: false,
             }],
         };
         // The owner read it for this request: taken.
@@ -2644,6 +2668,7 @@ mod packet_compat_tests {
             config: json!({}),
             cache: Cached::default(),
             answered: None,
+            auth_error_verified: false,
         };
         let mut value = serde_json::to_value(Packet {
             protocol: 1,
@@ -2660,5 +2685,107 @@ mod packet_compat_tests {
         // A known provider's broken profile still fails the packet.
         value["profiles"][1]["account"]["label"] = 7.into();
         assert!(serde_json::from_value::<Packet>(value).is_err());
+    }
+
+    #[test]
+    fn owner_verified_auth_error_stamps_follower_digest_while_legacy_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Store::open(dir.path().join("owner")).unwrap();
+        let follower = Store::open(dir.path().join("follower")).unwrap();
+        let account = Account {
+            provider: Provider::Claude,
+            label: "chatgpt1".into(),
+        };
+        let at = now();
+        let auth_full = json!({
+            "claudeAiOauth": {
+                "accessToken": "synthetic-owner-access-token",
+                "refreshToken": "synthetic-owner-refresh-token",
+                "expiresAt": (at + 3600) * 1000
+            }
+        });
+        {
+            let _lock = owner.lock().unwrap();
+            let mut state = owner.load().unwrap();
+            state.accounts.push(account.clone());
+            owner.save(&state).unwrap();
+            let profile = owner.profile(Provider::Claude, "chatgpt1").unwrap();
+            std::fs::create_dir_all(&profile).unwrap();
+            store::json_write(&profile.join(".credentials.json"), &auth_full).unwrap();
+            let verified_cache = Cached {
+                error: Some("http-401".into()),
+                http_status: Some(401),
+                auth_digest: crate::usage::credential_digest_from_value(
+                    Provider::Claude,
+                    &auth_full,
+                ),
+                last_attempt: at,
+                next_poll_at: at + 900,
+                ..Default::default()
+            };
+            store::json_write(&profile.join("usage-cache.json"), &verified_cache).unwrap();
+        }
+        // Mark `owner` as refresh owner, export -> wire roundtrip -> install on follower.
+        super::owner(&owner).unwrap();
+        let req = Request {
+            protocol: 1,
+            force: None,
+            nonce: None,
+        };
+        let export = |s: &Store| {
+            packet_with(
+                s,
+                &req,
+                |_| None,
+                |a, _| {
+                    let p = s.profile(a.provider, &a.label)?;
+                    store::json_read(&p.join("usage-cache.json"))
+                },
+            )
+            .unwrap()
+        };
+        let packet = export(&owner);
+        assert!(packet.profiles[0].auth_error_verified);
+        let wire = serde_json::to_string(&packet).unwrap();
+        let decoded: Packet = serde_json::from_str(&wire).unwrap();
+        let mut settings = Settings {
+            owner: false,
+            host: Some("synthetic-owner".into()),
+            ..Default::default()
+        };
+        install(&follower, decoded, &mut settings).unwrap();
+        let follower_profile = follower.profile(Provider::Claude, "chatgpt1").unwrap();
+        let launched = crate::usage::access_token_digest(
+            Provider::Claude,
+            &follower_profile.join(".credentials.json"),
+        )
+        .unwrap();
+        assert!(
+            crate::usage::cached_access_auth_expired(&follower, &account, Some(&launched), at),
+            "owner-verified 401 must corroborate on follower despite stripped refresh token"
+        );
+
+        // Legacy digestless owner 401 must NOT be marked verified or backfilled.
+        let owner_profile = owner.profile(Provider::Claude, "chatgpt1").unwrap();
+        let legacy_cache = Cached {
+            error: Some("http-401".into()),
+            http_status: Some(401),
+            auth_digest: None,
+            last_attempt: at + 1,
+            next_poll_at: at + 900,
+            ..Default::default()
+        };
+        store::json_write(&owner_profile.join("usage-cache.json"), &legacy_cache).unwrap();
+        let packet2 = export(&owner);
+        assert!(!packet2.profiles[0].auth_error_verified);
+        // Clear follower's verified digest to simulate a legacy digestless follower row too.
+        store::json_write(&follower_profile.join("usage-cache.json"), &legacy_cache).unwrap();
+        let decoded2: Packet =
+            serde_json::from_str(&serde_json::to_string(&packet2).unwrap()).unwrap();
+        install(&follower, decoded2, &mut settings).unwrap();
+        assert!(
+            !crate::usage::cached_access_auth_expired(&follower, &account, Some(&launched), at),
+            "digestless legacy 401 must never be backfilled or corroborated"
+        );
     }
 }

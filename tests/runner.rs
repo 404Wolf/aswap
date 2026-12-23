@@ -23,6 +23,64 @@ fn provider_processes_share_state_preserve_cwd_and_resume_exact_session() {
 fn expired_login_switches_and_resumes_exact_session() {
     runner_case("Login expired · Please run /login");
 }
+#[test]
+fn claude_proportion_glyph_and_wrapped_expired_login_switches_and_resumes_session() {
+    diagnostic_case(
+        "∷ Login expired ·\nPlease run /login",
+        "claude-login-expired",
+    );
+    diagnostic_case(
+        "∷ Login expired · Please run /lo\ngin",
+        "claude-login-expired",
+    );
+    diagnostic_case(
+        "∷ Please run /login · API Error:\n401 OAuth access token has expired.",
+        "claude-login-expired",
+    );
+    diagnostic_case(
+        "∷ Login expired · Sign in again to continue",
+        "claude-login-expired",
+    );
+}
+
+#[test]
+fn claude_initial_resume_redrawn_login_expired_does_not_switch_or_poison_healthy_account() {
+    diagnostic_case(
+        "∷ Login expired · Please run /login\n∷ Please run /login · API Error: 401 OAuth access token has expired.",
+        "claude-resume-auth-redraw",
+    );
+}
+
+#[test]
+fn claude_resumed_ink_viewport_redraw_after_new_turn_never_switches_or_poisons() {
+    // Exact t17f8 regression: resumed transcript has old authentication_failed
+    // records; Ink redraws them both at startup AND again after a new user turn
+    // ends the startup quiet window. Healthy account must neither switch nor be
+    // poisoned.
+    diagnostic_case(
+        "∷ Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+        "claude-resume-ink-redraw",
+    );
+    // Same redraw followed by a real post-launch authentication_failed record
+    // in the transcript MUST switch immediately and mark the expired account.
+    diagnostic_case(
+        "∷ Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+        "claude-resume-redraw-then-live-401",
+    );
+    // Same redraw followed by an unrelated non-zero exit (no new transcript
+    // authentication_failed) must NOT poison the healthy account or switch.
+    diagnostic_case(
+        "∷ Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+        "claude-resume-redraw-nonzero-exit",
+    );
+    // ID-less `--continue` with pre-existing transcript history: redraws old
+    // Login expired BEFORE registering `sessions/<pid>.json`, then continues
+    // cleanly without false-triggering or poisoning healthy account.
+    diagnostic_case(
+        "∷ Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+        "claude-continue-early-redraw",
+    );
+}
 fn runner_case(failure: &str) {
     diagnostic_case(failure, "");
 }
@@ -103,18 +161,23 @@ transcript.parent.mkdir(parents=True,exist_ok=True)
 if 'synthetic-second' in auth or 'synthetic-rotated' in auth:
     if scenario=='codex-rotated': assert 'synthetic-rotated' in auth
     if scenario=='codex-exhausted': assert 'synthetic-second' in auth
-    assert scenario not in ('claude-healthy-menu','claude-startup-redraw','codex-redraw')
+    assert scenario not in ('claude-healthy-menu','claude-startup-redraw','claude-resume-auth-redraw','claude-resume-ink-redraw','claude-resume-redraw-nonzero-exit','claude-continue-early-redraw','codex-redraw')
     expected=base+sticky
     assert args==expected or args==expected+['--','You were interrupted by a usage-limit account switch. Continue exactly where you left off.']
-    assert transcript.read_text().startswith('synthetic shared conversation')
+    if scenario!='claude-login-expired':
+        assert transcript.read_text().startswith('synthetic shared conversation')
     (p/'resume-args').write_text(json.dumps(args))
     for label in (['one'] if scenario=='codex-rotated' else ['one','two']):
         result=subprocess.run([os.environ['ASWAP_TEST_BINARY'],'rename',provider,label,'must-not-rename','--json'],capture_output=True)
         assert result.returncode!=0
     sys.exit(0)
-assert args==base+sticky
-transcript.write_text('synthetic shared conversation')
-if provider=='claude': (p/'sessions'/(str(os.getpid())+'.json')).write_text(json.dumps({'pid':os.getpid(),'sessionId':id}))
+assert args==((['--session-id',id]+sticky) if scenario=='claude-login-expired' else (['--continue']+sticky) if scenario=='claude-continue-early-redraw' else base+sticky)
+if scenario in ('claude-resume-auth-redraw','claude-resume-ink-redraw','claude-resume-redraw-then-live-401','claude-resume-redraw-nonzero-exit'):
+    with transcript.open('a') as f:
+        f.write('{"type":"session-owner"}\n{"type":"permission-mode"}\n')
+elif scenario not in ('claude-login-expired','claude-continue-early-redraw'):
+    transcript.write_text('synthetic shared conversation')
+if provider=='claude' and scenario!='claude-continue-early-redraw': (p/'sessions'/(str(os.getpid())+'.json')).write_text(json.dumps({'pid':os.getpid(),'sessionId':id}))
 profile=pathlib.Path(os.environ['XDG_DATA_HOME'])/'aswap'/'profiles'/provider/'one'
 def replace_json(path, data):
     replacement=path.with_suffix('.synthetic-replacement')
@@ -132,20 +195,56 @@ if (codex_limit or scenario in ('codex-exhausted','claude-menu','claude-startup-
     cache['fetched_at']=int(time.time())
     replace_json(profile/'usage-cache.json',cache)
 print(os.environ['ASWAP_TEST_FAILURE'],file=sys.stderr,flush=True)
-if provider=='claude' and not scenario and 'limit' in os.environ['ASWAP_TEST_FAILURE'] and 'synthetic-clean' not in auth:
-    # Claude records each usage-limit error in the transcript as it happens.
+if provider=='claude' and not scenario and 'synthetic-clean' not in auth:
+    # Claude records each live API limit/auth error in the transcript as it happens.
     import datetime
+    err='rate_limit' if 'limit' in os.environ['ASWAP_TEST_FAILURE'] else 'authentication_failed'
     with transcript.open('a') as t:
-        t.write('\n'+json.dumps({'type':'assistant','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'isApiErrorMessage':True,'error':'rate_limit'})+'\n')
-if 'synthetic-clean' in auth: sys.exit(0)
-if scenario in ('claude-healthy-menu','claude-startup-redraw','codex-redraw'):
-    # A resumed Codex redraws an old notice, then keeps working past the
-    # early window (15 s) and the quota check at its end.
-    time.sleep(18 if scenario=='codex-redraw' else .8)
+        t.write('\n'+json.dumps({'type':'assistant','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'isApiErrorMessage':True,'error':err})+'\n')
+if scenario=='claude-continue-early-redraw':
+    # Redraw printed BEFORE sessions/<pid>.json exists; then register session,
+    # append a new user turn, and emit another Ink redraw.
+    import datetime
+    time.sleep(.4)
+    (p/'sessions'/(str(os.getpid())+'.json')).write_text(json.dumps({'pid':os.getpid(),'sessionId':id}))
+    with transcript.open('a') as t:
+        t.write(json.dumps({'type':'user','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':'continue'}})+'\n')
+    time.sleep(.3)
+    print(os.environ['ASWAP_TEST_FAILURE'],file=sys.stderr,flush=True)
+    time.sleep(.4)
     (p/'completed').write_text('provider continued')
     sys.exit(0)
-with transcript.open('a') as held:
+if scenario in ('claude-resume-ink-redraw','claude-resume-redraw-then-live-401','claude-resume-redraw-nonzero-exit'):
+    # New user turn ends Quiet after 50ms, then Ink re-renders the visible
+    # viewport still containing the old Login expired line (exact t17f8 bug).
+    import datetime
+    with transcript.open('a') as t:
+        t.write(json.dumps({'type':'user','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':'continue'}})+'\n')
+    time.sleep(.3)
+    print(os.environ['ASWAP_TEST_FAILURE'],file=sys.stderr,flush=True)
+    time.sleep(.5)
+    if scenario=='claude-resume-redraw-then-live-401':
+        with transcript.open('a') as t:
+            t.write(json.dumps({'type':'assistant','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'isApiErrorMessage':True,'error':'authentication_failed','message':{'role':'assistant','content':[{'type':'text','text':os.environ['ASWAP_TEST_FAILURE']}]}})+'\n')
+        time.sleep(30)
+    elif scenario=='claude-resume-redraw-nonzero-exit':
+        (p/'completed').write_text('provider exited nonzero after redraw')
+        sys.exit(1)
+    else:
+        (p/'completed').write_text('provider continued')
+        sys.exit(0)
+if 'synthetic-clean' in auth: sys.exit(0)
+if scenario in ('claude-healthy-menu','claude-startup-redraw','claude-resume-auth-redraw','codex-redraw'):
+    # A resumed Codex redraws an old notice, then keeps working past the
+    # early window (15 s) and the quota check at its end.
+    time.sleep(18 if scenario=='codex-redraw' else 1.2 if scenario=='claude-resume-auth-redraw' else .8)
+    (p/'completed').write_text('provider continued')
+    sys.exit(0)
+if scenario=='claude-login-expired':
     time.sleep(30)
+else:
+    with transcript.open('a') as held:
+        time.sleep(30)
 "##;
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join("python3"))
@@ -273,7 +372,16 @@ fn runner_child() {
                 });
             }
         });
-        let initial = if provider == Provider::Claude {
+        let initial = if scenario == "claude-login-expired" {
+            vec![
+                "--session-id".into(),
+                ID.into(),
+                "--model".into(),
+                "synthetic-model".into(),
+            ]
+        } else if scenario == "claude-continue-early-redraw" {
+            vec!["--continue".into(), "--model".into(), "synthetic-model".into()]
+        } else if provider == Provider::Claude {
             vec![
                 "--resume".into(),
                 ID.into(),
@@ -308,9 +416,37 @@ fn runner_child() {
                 )
                 .unwrap();
             }
+            let claude_transcript = source
+                .join("projects/-synthetic")
+                .join(format!("{ID}.jsonl"));
+            let codex_rollout = source
+                .join("sessions/2026/01/01")
+                .join(format!("rollout-synthetic-{ID}.jsonl"));
+            if matches!(
+                scenario.as_str(),
+                "claude-resume-auth-redraw"
+                    | "claude-resume-ink-redraw"
+                    | "claude-resume-redraw-then-live-401"
+                    | "claude-resume-redraw-nonzero-exit"
+                    | "claude-continue-early-redraw"
+            ) {
+                fs::create_dir_all(claude_transcript.parent().unwrap()).unwrap();
+                fs::write(
+                    &claude_transcript,
+                    "synthetic shared conversation\n\
+                     {\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n\
+                     {\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"isApiErrorMessage\":true,\"error\":\"authentication_failed\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Please run /login · API Error: 401 OAuth access token has expired.\"}]}}\n",
+                )
+                .unwrap();
+            } else if provider == Provider::Claude && claude_transcript.exists() {
+                let _ = fs::remove_file(&claude_transcript);
+            } else if provider == Provider::Codex && codex_rollout.exists() {
+                let _ = fs::remove_file(&codex_rollout);
+            }
+            let expected_code = i32::from(scenario == "claude-resume-redraw-nonzero-exit");
             assert_eq!(
                 aswap::runner::run(&store, provider, Some("one"), &initial, true).unwrap(),
-                0
+                expected_code
             );
             let views = fs::read_dir(
                 store
@@ -326,7 +462,13 @@ fn runner_child() {
                 .unwrap();
             if matches!(
                 scenario.as_str(),
-                "claude-healthy-menu" | "claude-startup-redraw" | "codex-redraw"
+                "claude-healthy-menu"
+                    | "claude-startup-redraw"
+                    | "claude-resume-auth-redraw"
+                    | "claude-resume-ink-redraw"
+                    | "claude-resume-redraw-nonzero-exit"
+                    | "claude-continue-early-redraw"
+                    | "codex-redraw"
             ) {
                 assert!(
                     views
@@ -334,6 +476,18 @@ fn runner_child() {
                         .any(|path| path.join("completed").exists()
                             && !path.join("resume-args").exists())
                 );
+                if matches!(
+                    scenario.as_str(),
+                    "claude-resume-auth-redraw"
+                        | "claude-resume-ink-redraw"
+                        | "claude-resume-redraw-nonzero-exit"
+                        | "claude-continue-early-redraw"
+                ) {
+                    assert!(
+                        store::json_read::<Cached>(&cache).unwrap().error.is_none(),
+                        "{scenario}: redrawn scrollback on --resume must not poison healthy account cache"
+                    );
+                }
             } else {
                 assert!(
                     views
@@ -345,6 +499,15 @@ fn runner_child() {
                         .unwrap()
                             == expected)
                 );
+                if scenario == "claude-resume-redraw-then-live-401" {
+                    assert_eq!(
+                        store::json_read::<Cached>(&cache)
+                            .unwrap()
+                            .error
+                            .as_deref(),
+                        Some("http-401")
+                    );
+                }
                 if scenario == "codex-rotated" {
                     assert!(store::json_read::<Cached>(&cache).unwrap().error.is_none());
                 }
@@ -704,6 +867,12 @@ def limit_entry(view,at):
     transcript.parent.mkdir(parents=True,exist_ok=True)
     with transcript.open('a') as t:
         t.write(json.dumps({'type':'assistant','timestamp':at,'isApiErrorMessage':True,'error':'rate_limit','message':{'role':'assistant','content':[{'type':'text','text':NOTICE}]}})+'\n')
+def auth_entry(view,at):
+    # What Claude 2.1.3xx appends to the transcript when a request hits 401.
+    transcript=view/'projects'/'-synthetic'/'11111111-2222-4333-8444-555555555555.jsonl'
+    transcript.parent.mkdir(parents=True,exist_ok=True)
+    with transcript.open('a') as t:
+        t.write(json.dumps({'type':'assistant','timestamp':at,'isApiErrorMessage':True,'error':'authentication_failed','message':{'role':'assistant','content':[{'type':'text','text':'Login expired · Please run /login'}]}})+'\n')
 if case.startswith('limit'):
     view=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
     token=json.loads((view/'.credentials.json').read_text())['claudeAiOauth']['accessToken']
@@ -790,6 +959,8 @@ if case.startswith('rotation'):
         rotating.write_text(json.dumps(data))
         rotating.replace(profile)
     print('Login expired · Please run /login',flush=True)
+    if not (case=='rotationlate401' and first):
+        auth_entry(view,now())
     if case=='rotationlate401' and first:
         # Only now does the provider register its conversation.
         # Let the supervisor first observe the missing identity, regardless
@@ -823,7 +994,8 @@ if case.startswith('bounded'):
     auth=json.loads((pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'.credentials.json').read_text())
     with (root/'identities').open('a') as f: f.write(auth['claudeAiOauth']['accessToken']+'\n')
     print('⎿ OAuth token revoked · Please run /login' if case.endswith('401') else 'API Error: 429 synthetic quota failure',flush=True)
-    if not case.endswith('401'): limit_entry(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']),now())
+    if case.endswith('401'): auth_entry(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']),now())
+    else: limit_entry(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']),now())
     if case=='boundedcap' and len((root/'calls').read_text().splitlines())==9:
         # At the cap the last provider must finish its active work, even though
         # another fresh, distinct account is still eligible for the fallback.

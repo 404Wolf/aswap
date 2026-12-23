@@ -56,6 +56,7 @@ pub struct Terminal {
     pub agy: bool,
     last_input: Option<std::time::Instant>,
     pub auth_expired: bool,
+    screen_auth: bool,
     pub model_unsupported: bool,
     /// While set, login errors in the output are held in `held_auth` (with
     /// the time each was read) rather than counted: the provider may be
@@ -201,6 +202,7 @@ impl Terminal {
             agy: false,
             last_input: None,
             auth_expired: false,
+            screen_auth: false,
             model_unsupported: false,
             quiet_auth: false,
             held_auth: Vec::new(),
@@ -238,6 +240,7 @@ impl Terminal {
             agy: false,
             last_input: None,
             auth_expired: false,
+            screen_auth: false,
             model_unsupported: false,
             quiet_auth: false,
             held_auth: Vec::new(),
@@ -296,6 +299,7 @@ impl Terminal {
         self.diagnostics = fresh(&mut self.diagnostics, self.codex, self.agy);
         self.last_input = None;
         self.auth_expired = false;
+        self.screen_auth = false;
         self.model_unsupported = false;
         self.quiet_auth = false;
         self.held_auth.clear();
@@ -475,6 +479,7 @@ impl Terminal {
         };
         self.last_input = None;
         self.auth_expired = false;
+        self.screen_auth = false;
         self.model_unsupported = false;
         self.quiet_auth = false;
         self.held_auth.clear();
@@ -692,11 +697,20 @@ impl Terminal {
         Ok((limited, more_output))
     }
 
+    pub fn take_screen_auth(&mut self) -> bool {
+        std::mem::take(&mut self.screen_auth)
+    }
+
+    pub(crate) fn mark_screen_auth(&mut self) {
+        self.auth_expired = true;
+        self.screen_auth = true;
+    }
+
     fn apply_signals(&mut self, (limits, auth, model): (ScreenLimits, bool, bool)) -> ScreenLimits {
         if auth && self.quiet_auth {
             self.held_auth.push(std::time::Instant::now());
-        } else {
-            self.auth_expired |= auth;
+        } else if auth {
+            self.mark_screen_auth();
         }
         self.model_unsupported |= model;
         limits
@@ -784,6 +798,14 @@ struct Diagnostics {
     /// Codex: the rows of a marked diagnostic so far, whitespace removed,
     /// and how many rows that is (see `codex_notice`).
     codex_rows: Option<(String, u8)>,
+    /// Claude: accumulated lines of a `∷` / `⎿`-marked notice (or a wrapped
+    /// interactive login-expired prompt) across narrow-terminal wraps.
+    claude_notice: Option<(String, u8)>,
+    /// CSI parameter bytes accumulated while inside a `CSI ...` sequence, plus
+    /// the last absolute cursor `(row, col)` (`H`/`f`) seen for consecutive-row
+    /// wrap tracking.
+    csi_params: Vec<u8>,
+    last_csi_pos: Option<(u16, u16)>,
     /// The last limit notice's text (whitespace removed), if any.
     notice_text: Option<String>,
     /// agy: rows read since a quota notice whose "Error ID" row is still
@@ -803,7 +825,10 @@ impl Diagnostics {
             match self.escape {
                 1 => {
                     self.escape = match byte {
-                        b'[' => 2,
+                        b'[' => {
+                            self.csi_params.clear();
+                            2
+                        }
                         b']' => 3,
                         _ => 0,
                     };
@@ -812,14 +837,39 @@ impl Diagnostics {
                 2 => {
                     if (0x40..=0x7e).contains(&byte) {
                         self.escape = 0;
-                        // Codex draws its notice cell and then moves the
-                        // cursor (or clears): that ends the row too.
-                        if (self.codex || self.agy)
-                            && matches!(byte, b'H' | b'f' | b'J')
-                            && !self.line.is_empty()
-                        {
-                            self.finish_row(&mut signals);
+                        // Cursor positioning or display clear ends the buffered
+                        // row so adjacent TUI widgets do not concatenate. On a
+                        // display clear (`J`) or non-consecutive cursor jump
+                        // (`H`/`f`), also clear any pending multi-row Claude
+                        // notice so unrelated widgets are never spliced, while
+                        // preserving consecutive `row -> row + 1` wraps.
+                        if matches!(byte, b'H' | b'f' | b'J') {
+                            if !self.line.is_empty() {
+                                self.finish_row(&mut signals);
+                            }
+                            if byte == b'J' {
+                                self.claude_notice = None;
+                                self.last_csi_pos = None;
+                            } else {
+                                let pos = parse_csi_pos(&self.csi_params);
+                                // Only preserve a pending Claude wrap across
+                                // consecutive rows whose continuation starts
+                                // near the same column (not an unrelated widget
+                                // placed far to the right).
+                                let consecutive = matches!(
+                                    (self.last_csi_pos, pos),
+                                    (Some((pr, pc)), Some((nr, nc)))
+                                        if nr == pr.saturating_add(1) && nc.abs_diff(pc) <= 4
+                                );
+                                if !consecutive {
+                                    self.claude_notice = None;
+                                }
+                                self.last_csi_pos = pos;
+                            }
                         }
+                        self.csi_params.clear();
+                    } else if self.csi_params.len() < 32 {
+                        self.csi_params.push(byte);
                     }
                     continue;
                 }
@@ -917,12 +967,15 @@ impl Diagnostics {
     fn finish_row_inner(&mut self, signals: &mut (ScreenLimits, bool, bool)) {
         if self.truncated {
             self.menu_header = false;
+            self.claude_notice = None;
             self.truncated = false;
             if !self.codex {
                 self.line.clear();
                 return;
             }
         }
+        let marked_claude = !self.codex && !self.agy && starts_with_claude_notice_glyph(&self.line);
+        let divider_row = !self.codex && !self.agy && is_divider_row(&self.line);
         let decoded = normalize(&self.line);
         self.line.clear();
         let line = decoded.as_str();
@@ -939,6 +992,15 @@ impl Diagnostics {
         if self.codex {
             signals.0.notice |= self.codex_notice(line);
             return;
+        }
+        if limit || auth || model || divider_row {
+            self.claude_notice = None;
+        } else {
+            let (wrapped_limit, wrapped_auth, wrapped_model) =
+                self.claude_wrapped_notice(line, marked_claude);
+            signals.0.notice |= wrapped_limit;
+            signals.1 |= wrapped_auth;
+            signals.2 |= wrapped_model;
         }
         signals.0.claude_compaction |= claude_compaction_limit(line);
         const HEADER: &str = "what do you want to do?";
@@ -1034,6 +1096,50 @@ impl Diagnostics {
         }
         hit
     }
+    /// Claude: join wrapped rows of a `∷`/`⎿`-marked notice (or Claude's
+    /// wrapped interactive login-expired prompt) across narrow-pane wraps so
+    /// e.g. `∷ Login expired ·\nPlease run /login`,
+    /// `∷ Login expired · Please run /lo\ngin`, or
+    /// `∷ Please run /login · API Error:\n401 OAuth access token...` is
+    /// recognized.
+    fn claude_wrapped_notice(&mut self, line: &str, marked: bool) -> (bool, bool, bool) {
+        const ROWS: u8 = 4;
+        if line.is_empty() {
+            return (false, false, false);
+        }
+        if marked || line == "your login" || line.starts_with("your login expired") {
+            self.claude_notice = Some((line.to_owned(), 1));
+            return (false, false, false);
+        }
+        // Stop accumulating at prompt, bullet, or divider boundaries.
+        if line.starts_with(['\u{276f}', '\u{25cf}', '\u{273b}', '\u{2594}']) {
+            self.claude_notice = None;
+            return (false, false, false);
+        }
+        let Some((rows, count)) = &mut self.claude_notice else {
+            return (false, false, false);
+        };
+        if *count >= ROWS {
+            self.claude_notice = None;
+            return (false, false, false);
+        }
+        *count += 1;
+        // Check both direct concatenation (hard mid-token wrap like `/lo\ngin`)
+        // and space-separated join (normal word wrap like `expired ·\nPlease`).
+        let glued = format!("{rows}{line}");
+        let hit_glued = diagnostic_line(&glued, false);
+        if hit_glued.0 || hit_glued.1 || hit_glued.2 {
+            self.claude_notice = None;
+            return hit_glued;
+        }
+        rows.push(' ');
+        rows.push_str(line);
+        let hit = diagnostic_line(rows, false);
+        if hit.0 || hit.1 || hit.2 {
+            self.claude_notice = None;
+        }
+        hit
+    }
 }
 /// How many output rows after a notice still count as the final screen (a
 /// provider draws its prompt and footer below it).
@@ -1049,17 +1155,71 @@ fn squash(text: &str) -> String {
 /// "you've hit your usage limit" with whitespace removed (rows may split it).
 const CODEX_LIMIT_SQUASHED: &str = "you'vehityourusagelimit";
 
+/// Parse the 1-based `(row, col)` parameters from a CSI `H`/`f` parameter slice (default 1, 1).
+fn parse_csi_pos(params: &[u8]) -> Option<(u16, u16)> {
+    let text = std::str::from_utf8(params).ok()?;
+    let mut parts = text.split(';');
+    let parse_one = |s: &str| {
+        if s.is_empty() {
+            Some(1)
+        } else {
+            s.parse::<u16>().ok().filter(|&n| n > 0)
+        }
+    };
+    let row = parse_one(parts.next().unwrap_or(""))?;
+    let col = parse_one(parts.next().unwrap_or(""))?;
+    Some((row, col))
+}
+
+/// Whether the raw row starts with Claude's notice gutter (`∷` or `⎿`), after
+/// optional whitespace or box-drawing frame characters.
+fn starts_with_claude_notice_glyph(line: &[u8]) -> bool {
+    let decoded = String::from_utf8_lossy(line);
+    let trimmed = decoded
+        .trim_start_matches(|c: char| c.is_whitespace() || ('\u{2500}'..='\u{257f}').contains(&c));
+    trimmed.starts_with(['\u{2237}', '\u{23bf}'])
+}
+
+/// Whether the raw row is purely a visual horizontal divider (box-drawing or
+/// block rule characters such as `───` or `▔▔▔`), which normalizes to empty
+/// text but marks a widget boundary rather than a blank CRLF line.
+fn is_divider_row(line: &[u8]) -> bool {
+    let decoded = String::from_utf8_lossy(line);
+    let mut saw_rule = false;
+    for c in decoded.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if ('\u{2500}'..='\u{257f}').contains(&c) || c == '\u{2594}' {
+            saw_rule = true;
+        } else {
+            return false;
+        }
+    }
+    saw_rule
+}
+
 /// Box-drawing and quote characters Claude's dialogs and notices may wrap a
 /// diagnostic in; they carry no meaning for the match.
 fn normalize(line: &[u8]) -> String {
     let decoded = String::from_utf8_lossy(line)
         .to_lowercase()
         .replace(['\u{2019}', '\u{2018}'], "'");
-    let frame =
-        |c: char| c.is_whitespace() || c == '\u{23bf}' || ('\u{2500}'..='\u{257f}').contains(&c);
+    let frame = |c: char| {
+        c.is_whitespace()
+            || c == '\u{23bf}'
+            || c == '\u{2237}'
+            || ('\u{2500}'..='\u{257f}').contains(&c)
+    };
     decoded.trim_matches(frame).to_owned()
 }
 const CODEX_LIMIT: &str = "you've hit your usage limit";
+
+fn starts_with_code(text: &str, code: &str) -> bool {
+    text.trim_start().strip_prefix(code).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric())
+    })
+}
 
 /// One normalized row: (usage limit, login failure, unsupported model).
 /// On a Codex terminal (`on_codex`) only Codex's own notices count as a limit:
@@ -1068,14 +1228,23 @@ const CODEX_LIMIT: &str = "you've hit your usage limit";
 /// match tool output Codex draws, such as `└ Error: 429 Too Many Requests`
 /// from curl, and switch a healthy account away.
 fn diagnostic_line(line: &str, on_codex: bool) -> (bool, bool, bool) {
-    let api = line
+    let effective = line
+        .strip_prefix("please run /login \u{b7} ")
+        .or_else(|| line.strip_prefix("failed to authenticate. "))
+        .or_else(|| line.strip_prefix("failed to authenticate: "))
+        .unwrap_or(line);
+    let api = effective
         .strip_prefix("api error:")
-        .or_else(|| line.strip_prefix("error:"));
+        .or_else(|| effective.strip_prefix("error:"));
     let notice = !line.starts_with(CODEX_LIMIT) && hit_limit_notice(line);
     let standalone = matches!(line, "usage_limit_reached" | "rate_limit_exceeded")
         || (line.starts_with("the ") && unsupported_model_message(line))
         || line.starts_with("oauth token revoked \u{b7} please run /login")
         || line.starts_with("login expired \u{b7} please run /login")
+        || line.starts_with("login expired \u{b7} sign in again")
+        || line.starts_with("not logged in \u{b7} please run /login")
+        || line.starts_with("your login expired. sign in again")
+        || line.starts_with("failed to authenticate: ")
         || notice
         || line.starts_with("you're out of extra usage");
     let Some(text) = api.or(standalone.then_some(line)) else {
@@ -1085,15 +1254,27 @@ fn diagnostic_line(line: &str, on_codex: bool) -> (bool, bool, bool) {
         matches!(line, "usage_limit_reached" | "rate_limit_exceeded")
     } else {
         limit_message(text)
-            || text.trim_start().starts_with("429 ")
+            || starts_with_code(text, "429")
             || notice
             || line.contains("out of extra usage")
     };
+    let is_403 = api.is_some_and(|t| starts_with_code(t, "403"));
     (
         limit,
-        auth_message(text) || text.trim_start().starts_with("401 "),
+        !is_403 && !is_cloudflare_waf_403(line) && (auth_message(text) || starts_with_code(text, "401")),
         unsupported_model_message(text),
     )
+}
+
+/// Whether `text` is a transient Cloudflare HTTP 403 WAF challenge page rather
+/// than an expired OAuth login (requires both a 403 status and a Cloudflare/WAF
+/// marker so explicit 401 OAuth errors mentioning Cloudflare are never ignored).
+pub(crate) fn is_cloudflare_waf_403(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("api error: 403")
+        || lower.contains("http 403")
+        || lower.contains("status 403"))
+        && (lower.contains("cloudflare") || lower.contains("attention required!"))
 }
 
 pub(crate) fn claude_compaction_limit(line: &str) -> bool {
@@ -1219,14 +1400,20 @@ mod tests {
     /// wording, which no longer counts on a Claude terminal at all.
     fn before(line: &str) -> (bool, bool, bool) {
         use super::*;
-        let api = line
+        let effective = line
+            .strip_prefix("please run /login \u{b7} ")
+            .unwrap_or(line);
+        let api = effective
             .strip_prefix("api error:")
-            .or_else(|| line.strip_prefix("error:"));
+            .or_else(|| effective.strip_prefix("error:"));
         let notice = !line.starts_with(CODEX_LIMIT) && hit_limit_notice(line);
         let standalone = matches!(line, "usage_limit_reached" | "rate_limit_exceeded")
             || (line.starts_with("the ") && unsupported_model_message(line))
             || line.starts_with("oauth token revoked \u{b7} please run /login")
             || line.starts_with("login expired \u{b7} please run /login")
+            || line.starts_with("login expired \u{b7} sign in again")
+            || line.starts_with("not logged in \u{b7} please run /login")
+            || line.starts_with("your login expired. sign in again")
             || notice
             || line.starts_with("you're out of extra usage");
         let Some(text) = api.or(standalone.then_some(line)) else {
@@ -1234,10 +1421,10 @@ mod tests {
         };
         (
             limit_message(text)
-                || text.trim_start().starts_with("429 ")
+                || starts_with_code(text, "429")
                 || notice
                 || line.contains("out of extra usage"),
-            auth_message(text) || text.trim_start().starts_with("401 "),
+            auth_message(text) || starts_with_code(text, "401"),
             unsupported_model_message(text),
         )
     }
@@ -1324,7 +1511,9 @@ mod tests {
 pub fn auth_message(text: &str) -> bool {
     [
         "login expired",
+        "not logged in \u{b7} please run /login",
         "oauth token revoked",
+        "oauth session expired",
         "token has expired",
         "token is expired",
         "authentication token expired",
@@ -1388,6 +1577,16 @@ mod diagnostic_tests {
             "❯ What do you want to do? 1. Stop and wait for limit to reset\n",
             "What do you want to do? Here are some ideas.\n1. Stop and wait for limit to reset\n",
             "\"You've hit your usage limit. Try again at Nov 21st, 2026 4:31 PM.\"\n",
+            "● Agent \"review\" failed: Agent terminated early due to an API error: Login expired · Please run /login (error type authentication_failed)\n",
+            "❯ <hc from=\"t7\">∷ Login expired · Please run /login</hc>\r\n",
+            "∷ Background task finished\r\n❯ Please run /login\r\n",
+            "Please run /login · some unrelated note\r\n",
+            "∷ Login expired ·\x1b[2JPlease run /login\r\n",
+            "∷ Login expired ·\x1b[12;1H\x1b[5;1HPlease run /login\r\n",
+            "\x1b[12;1H∷ Login expired ·\x1b[5;1HPlease run /login\r\n",
+            "\x1b[12;1H∷ Login expired ·\x1b[13;50HPlease run /login\r\n",
+            "\x1b[12;50H∷ Login expired ·\x1b[13;1HPlease run /login\r\n",
+            "∷ Login expired ·\r\n────────────────────\r\nPlease run /login\r\n",
         ] {
             for chunk in report.as_bytes().chunks(7) {
                 assert_eq!(detector.feed(chunk), Default::default(), "{report}");
@@ -1461,6 +1660,62 @@ mod diagnostic_tests {
             ),
             (
                 "\x1b]7501;state=blocked;kind=auth\x1b\\  ⎿ OAuth token revoked · Please run /login\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Login expired · Please run /login\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Login expired ·\r\nPlease run /login\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Login expired · Please run\r\n/login\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Login expired · Please run /lo\r\ngin\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Login expired · Sign in again to continue\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.\r\n",
+                (false, true, false),
+            ),
+            (
+                "∷ Please run /login · API Error:\r\n401 OAuth access token has expired.\r\n",
+                (false, true, false),
+            ),
+            (
+                "  Your login expired. Sign in again to continue.\r\n",
+                (false, true, false),
+            ),
+            (
+                "  Your login expired. Sign\r\n  in again to continue.\r\n",
+                (false, true, false),
+            ),
+            (
+                "  Your login\r\n  expired. Sign in again to continue.\r\n",
+                (false, true, false),
+            ),
+            (
+                "Not logged in · Please run /login\r\n",
+                (false, true, false),
+            ),
+            (
+                "API error: Login expired ·\r\nPlease run /login (error\r\ntype authentication_failed)\r\n",
+                (false, true, false),
+            ),
+            (
+                "\x1b[12;1H∷ Login expired · Please run /login\x1b[14;1H❯ Once fixed, send a message",
+                (false, true, false),
+            ),
+            (
+                "\x1b[12;1H∷ Login expired ·\x1b[13;1HPlease run /login\x1b[14;1H❯ Once fixed, send a message",
                 (false, true, false),
             ),
         ] {
@@ -1727,5 +1982,32 @@ mod review_fixture_tests {
             // room for prose, a redraw or a model bucket.
         }
         assert!(genuine >= 60, "{genuine}");
+    }
+
+    #[test]
+    fn failed_to_authenticate_is_detected_and_cloudflare_403_is_ignored() {
+        for line in [
+            "Failed to authenticate. API Error: 401 OAuth access token is invalid.\n",
+            "Failed to authenticate: OAuth session expired and could not be refreshed\n",
+            "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.\n",
+            "Failed to authenticate. API Error: 401 OAuth access token has expired (via Cloudflare)\n",
+        ] {
+            let mut d = Diagnostics::default();
+            let (_, auth, _) = d.feed(line.as_bytes());
+            assert!(auth, "must detect: {line:?}");
+        }
+        for waf in [
+            "∷ Please run /login · API Error: 403 Attention Required! | Cloudflare\n",
+            "∷ Please run /login · API Error: 403 Login expired | Cloudflare\n",
+            "∷ Please run /login · API Error: 403 Login expired\r\n| Cloudflare\r\n",
+        ] {
+            let mut d = Diagnostics::default();
+            let (_, auth, _) = d.feed(waf.as_bytes());
+            let (_, tail_auth, _) = d.finish();
+            assert!(
+                !auth && !tail_auth,
+                "Cloudflare 403 WAF page must not trigger auth_expired: {waf:?}"
+            );
+        }
     }
 }
