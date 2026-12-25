@@ -1,7 +1,10 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    },
 };
 
 struct Fixture {
@@ -1576,6 +1579,7 @@ fn tombstone_identity_mismatch_leaves_inventoried_and_replacement_directories_in
         &parent,
         &view,
         &inventoried,
+        false,
         |_, _| panic!("replacement must never be verified or deleted"),
         &mut pressure,
         &mut reclaimed,
@@ -1634,5 +1638,395 @@ fn the_gc_lock_waits_out_a_brief_holder_but_not_another_gc() {
     assert_eq!(
         failure.0,
         "cannot lock runtimes directory (another GC may be active)"
+    );
+}
+
+fn setup_agy_view(t: &Fixture, run: &str) -> PathBuf {
+    let view = t.view("agy", run);
+    let app = view.join(crate::agy::APP);
+    let home_app = t.home.join(crate::agy::APP);
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(home_app.join("brain")).unwrap();
+    fs::create_dir_all(home_app.join("conversations")).unwrap();
+    fs::create_dir_all(home_app.join("cache")).unwrap();
+    fs::create_dir_all(home_app.join("presence")).unwrap();
+    write(&home_app.join("history.jsonl"), b"{}\n");
+    write(
+        &home_app.join("settings.json"),
+        b"{\"editorMode\":\"vim\"}\n",
+    );
+    symlink(home_app.join("brain"), app.join("brain")).unwrap();
+    symlink(home_app.join("conversations"), app.join("conversations")).unwrap();
+    symlink(home_app.join("cache"), app.join("cache")).unwrap();
+    symlink(home_app.join("presence"), app.join("presence")).unwrap();
+    symlink(home_app.join("history.jsonl"), app.join("history.jsonl")).unwrap();
+    write(&app.join("settings.json"), b"{\"editorMode\":\"vim\"}\n");
+    for f in crate::agy::DISPOSABLE_INDEX_FILES {
+        write(&app.join(f), b"disposable-index-bytes");
+    }
+    write(&app.join("log/cli.log"), b"log line\n");
+    write(&view.join(".auth-written"), b"");
+    write(
+        &view.join(shared::VIEW_LIFETIME_LOCK),
+        t.home.as_os_str().as_bytes(),
+    );
+    view
+}
+
+#[test]
+fn agy_view_with_non_empty_worktrees_is_kept_whole() {
+    let t = Fixture::new();
+    let view = setup_agy_view(&t, "run-has-worktrees");
+    let wt_file = view.join("antigravity-cli/worktrees/conv-uuid/repo/dirty.rs");
+    write(&wt_file, b"uncommitted work");
+
+    for mode in [Mode::Preview, Mode::Apply] {
+        let report = t.run(mode);
+        assert!(
+            !report.incomplete(),
+            "expected clean keep: {}",
+            report.text()
+        );
+        assert_eq!(report.totals.kept, 1, "{}", report.text());
+        assert_eq!(report.totals.removed, 0, "{}", report.text());
+        assert_eq!(report.totals.finished, 0, "{}", report.text());
+        assert!(
+            report.text().contains("agy view has non-empty worktrees"),
+            "{}",
+            report.text()
+        );
+        // Entire run directory must remain intact, including worktrees and index files.
+        assert_eq!(fs::read(&wt_file).unwrap(), b"uncommitted work");
+        for f in crate::agy::DISPOSABLE_INDEX_FILES {
+            assert!(
+                view.join(crate::agy::APP).join(f).exists(),
+                "kept view must remain whole ({f})"
+            );
+        }
+        assert!(
+            !t.root
+                .join("archive/agy/synthetic/run-has-worktrees")
+                .exists(),
+            "kept view must not be archived"
+        );
+    }
+}
+
+#[test]
+fn agy_view_with_symlinked_worktrees_is_kept_whole() {
+    let t = Fixture::new();
+    let view = setup_agy_view(&t, "run-symlink-worktrees");
+    let outside = t._temp.path().join("outside-wt");
+    write(&outside.join("precious.txt"), b"keep");
+    symlink(&outside, view.join("antigravity-cli/worktrees")).unwrap();
+
+    let report = t.run(Mode::Apply);
+    assert!(!report.incomplete(), "{}", report.text());
+    assert_eq!(report.totals.kept, 1, "{}", report.text());
+    assert_eq!(report.totals.removed, 0, "{}", report.text());
+    assert!(view.exists());
+    assert_eq!(fs::read(outside.join("precious.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn agy_finished_view_without_worktrees_removes_cleanly_without_archiving_index() {
+    let t = Fixture::new();
+    let view = setup_agy_view(&t, "run-clean-agy");
+    // Empty worktrees/ directory does not block removal.
+    fs::create_dir_all(view.join("antigravity-cli/worktrees")).unwrap();
+    // Shared conversation in ~/.gemini must never be touched through the symlink.
+    let shared_conv = t.home.join("antigravity-cli/conversations/real-conv.db");
+    write(&shared_conv, b"shared-conversation-bytes");
+
+    let preview = t.run(Mode::Preview);
+    assert_eq!(preview.totals.finished, 1, "{}", preview.text());
+    assert_eq!(preview.totals.bytes_archived, 0, "{}", preview.text());
+    assert!(preview.totals.bytes_reclaimed > 0, "{}", preview.text());
+
+    let applied = t.run(Mode::Apply);
+    assert!(!applied.incomplete(), "{}", applied.text());
+    assert_eq!(applied.totals.removed, 1, "{}", applied.text());
+    assert_eq!(applied.totals.bytes_archived, 0, "{}", applied.text());
+    assert!(!view.exists());
+    assert_eq!(
+        fs::read(&shared_conv).unwrap(),
+        b"shared-conversation-bytes"
+    );
+}
+
+#[test]
+fn agy_view_with_private_transcript_and_db_preserves_both_before_removal() {
+    let t = Fixture::new();
+    let view = t.view("agy", "run-private-conv");
+    let app = view.join(crate::agy::APP);
+    let home_app = t.home.join(crate::agy::APP);
+    fs::create_dir_all(home_app.join("brain")).unwrap();
+    fs::create_dir_all(home_app.join("conversations")).unwrap();
+    // Private non-SQLite brain transcript publishes directly to shared home.
+    write(
+        &app.join("brain/conv-1/transcript.jsonl"),
+        b"{\"step\":1}\n",
+    );
+    // Private SQLite conversation DB is snapshotted to archive (WAL-safe).
+    let private_db = app.join("conversations/only-in-view.db");
+    fs::create_dir_all(private_db.parent().unwrap()).unwrap();
+    let con = rusqlite::Connection::open(&private_db).unwrap();
+    con.execute_batch("CREATE TABLE steps(id INTEGER); INSERT INTO steps VALUES (7);")
+        .unwrap();
+    drop(con);
+    write(
+        &view.join(shared::VIEW_LIFETIME_LOCK),
+        t.home.as_os_str().as_bytes(),
+    );
+
+    let applied = t.run(Mode::Apply);
+    assert!(!applied.incomplete(), "{}", applied.text());
+    assert_eq!(applied.totals.removed, 1, "{}", applied.text());
+    assert!(!view.exists());
+    assert_eq!(
+        fs::read(home_app.join("brain/conv-1/transcript.jsonl")).unwrap(),
+        b"{\"step\":1}\n"
+    );
+    assert!(
+        t.root
+            .join("archive/agy/synthetic/run-private-conv/antigravity-cli/conversations/only-in-view.db.zst")
+            .is_file(),
+        "private SQLite conversation must be archived"
+    );
+}
+
+#[test]
+fn process_scan_detects_agy_gemini_dir_argument() {
+    let t = Fixture::new();
+    let v = t.view("agy", "run-live-agy");
+    let proc = t._temp.path().join("proc");
+    let pid = proc.join("456");
+    let mut ignored = Default::default();
+    write(
+        &pid.join("status"),
+        b"Name:\tagy\nState:\tS\nUid:\t1234\t1234\t1234\t1234\n",
+    );
+    symlink(&t.home, pid.join("cwd")).unwrap();
+    write(&pid.join("environ"), b"HOME=/home/wolf\0");
+
+    write(
+        &pid.join("cmdline"),
+        format!(
+            "/nix/store/x/bin/.agy-wrapped\0--gemini_dir={}\0",
+            v.display()
+        )
+        .as_bytes(),
+    );
+    assert!(process::scan(&proc, 1234, &v, &mut ignored).unwrap());
+
+    write(
+        &pid.join("cmdline"),
+        format!(
+            "/nix/store/x/bin/.agy-wrapped\0--gemini-dir\0{}\0",
+            v.display()
+        )
+        .as_bytes(),
+    );
+    assert!(process::scan(&proc, 1234, &v, &mut ignored).unwrap());
+
+    write(
+        &pid.join("cmdline"),
+        format!(
+            "/nix/store/x/bin/.agy-wrapped\0--app_data_dir={}\0",
+            v.display()
+        )
+        .as_bytes(),
+    );
+    assert!(process::scan(&proc, 1234, &v, &mut ignored).unwrap());
+
+    write(
+        &pid.join("cmdline"),
+        format!(
+            "/nix/store/x/bin/.agy-wrapped\0--app-data-dir\0{}\0",
+            v.display()
+        )
+        .as_bytes(),
+    );
+    assert!(process::scan(&proc, 1234, &v, &mut ignored).unwrap());
+
+    write(
+        &pid.join("cmdline"),
+        b"/nix/store/x/bin/.agy-wrapped\0--gemini_dir=/other/view\0",
+    );
+    assert!(!process::scan(&proc, 1234, &v, &mut ignored).unwrap());
+}
+
+#[test]
+fn agy_retention_never_archives_oauth_token_and_preserves_private_mcp() {
+    let t = Fixture::new();
+    let view = setup_agy_view(&t, "run-killed-oauth-and-mcp");
+    write(
+        &view.join(crate::agy::AUTH_FILE),
+        b"{\"token\":{\"refresh_token\":\"secret\"}}",
+    );
+    write(
+        &view.join("antigravity-cli/mcp/custom-state.json"),
+        b"{\"server\":\"private\"}",
+    );
+
+    let applied = t.run(Mode::Apply);
+    assert!(!applied.incomplete(), "{}", applied.text());
+    assert_eq!(applied.totals.removed, 1, "{}", applied.text());
+    assert!(!view.exists());
+    let archive_app = t
+        .root
+        .join("archive/agy/synthetic/run-killed-oauth-and-mcp/antigravity-cli");
+    assert!(
+        !archive_app.join("antigravity-oauth-token.zst").exists(),
+        "refreshable agy oauth token must never be archived"
+    );
+    assert!(
+        archive_app.join("mcp/custom-state.json.zst").is_file(),
+        "private mcp state must be archived rather than silently discarded"
+    );
+}
+
+#[test]
+fn agy_retention_keeps_view_if_worktree_entry_appears_before_retirement() {
+    let t = Fixture::new();
+    let view = setup_agy_view(&t, "run-late-worktree");
+    fs::create_dir_all(view.join("antigravity-cli/worktrees")).unwrap();
+    let late_file = view.join("antigravity-cli/worktrees/late-conv/dirty.rs");
+
+    let mut calls = 0usize;
+    let mut in_use = |_p: &Path| {
+        calls += 1;
+        // Second call happens after Inventory::scan and right before retire::remove.
+        if calls == 2 {
+            write(&late_file, b"created mid-gc");
+        }
+        Ok(false)
+    };
+    let applied = t.run_with(
+        Mode::Apply,
+        Duration::from_secs(3 * 86400),
+        &mut in_use,
+        &mut || Ok(0.0),
+    );
+    assert_eq!(applied.totals.removed, 0, "{}", applied.text());
+    assert_eq!(applied.totals.kept, 1, "{}", applied.text());
+    assert!(
+        view.exists(),
+        "view must be kept when worktree changes mid-gc"
+    );
+    assert_eq!(fs::read(&late_file).unwrap(), b"created mid-gc");
+}
+
+#[test]
+fn retire_boundary_restores_whole_view_if_worktree_populated_after_verify() {
+    let t = Fixture::new();
+    let view = setup_agy_view(&t, "run-retire-boundary-wt");
+    fs::create_dir_all(view.join("antigravity-cli/worktrees")).unwrap();
+    let parent = Dir::open(view.parent().unwrap()).unwrap();
+    let inventoried = parent.contained_child(view.file_name().unwrap()).unwrap();
+    let mut read_pressure = || Ok(0.0);
+    let mut pressure = Pressure {
+        read: &mut read_pressure,
+        limit: 30.0,
+        next: Instant::now(),
+        stopped: None,
+    };
+    let mut reclaimed = 0;
+
+    let err = retire::remove(
+        &parent,
+        &view,
+        &inventoried,
+        true,
+        |tombstone, _| {
+            // Simulate a worktree appearing right at the deletion boundary,
+            // after `verify` would have succeeded.
+            write(
+                &tombstone.join("antigravity-cli/worktrees/boundary/dirty.rs"),
+                b"created at deletion boundary",
+            );
+            Ok(())
+        },
+        &mut pressure,
+        &mut reclaimed,
+    )
+    .unwrap_err();
+
+    assert_eq!(err.0, "agy view has non-empty worktrees");
+    assert_eq!(
+        reclaimed, 0,
+        "no files may be unlinked before worktrees check"
+    );
+    assert!(view.exists(), "retiring view must be restored intact");
+    assert_eq!(
+        fs::read(view.join("antigravity-cli/worktrees/boundary/dirty.rs")).unwrap(),
+        b"created at deletion boundary"
+    );
+    for f in crate::agy::DISPOSABLE_INDEX_FILES {
+        assert!(
+            view.join(crate::agy::APP).join(f).exists(),
+            "whole view must remain intact on boundary abort ({f})"
+        );
+    }
+}
+
+#[test]
+fn active_agy_view_dirs_detects_live_orphan_and_fails_closed_on_unreadable_cmdline() {
+    let t = Fixture::new();
+    let v = t.view("agy", "run-orphan");
+    let proc = t._temp.path().join("proc");
+    let pid = proc.join("789");
+    write(
+        &pid.join("status"),
+        b"Name:\tagy\nState:\tS\nUid:\t1234\t1234\t1234\t1234\n",
+    );
+    write(
+        &pid.join("cmdline"),
+        format!(
+            "/nix/store/x/bin/.agy-wrapped\0--gemini_dir={}\0",
+            v.display()
+        )
+        .as_bytes(),
+    );
+    let dirs = process::active_agy_view_dirs_in(&proc, 1234).unwrap();
+    assert!(dirs.iter().any(|d| d.starts_with(&v)));
+
+    // Unreadable cmdline on a live same-UID process must fail closed (Err).
+    fs::set_permissions(pid.join("cmdline"), fs::Permissions::from_mode(0o000)).unwrap();
+    let res = process::active_agy_view_dirs_in(&proc, 1234);
+    fs::set_permissions(pid.join("cmdline"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        res.is_err(),
+        "unreadable cmdline on a live process must fail closed"
+    );
+}
+
+#[test]
+fn agy_retention_preserves_logs_prefixed_sqlite_in_conversations() {
+    let t = Fixture::new();
+    let view = t.view("agy", "run-logs-sqlite-conv");
+    let app = view.join(crate::agy::APP);
+    let home_app = t.home.join(crate::agy::APP);
+    fs::create_dir_all(home_app.join("conversations")).unwrap();
+    let db = app.join("conversations/logs_session.sqlite");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch("CREATE TABLE steps(id INTEGER); INSERT INTO steps VALUES (99);")
+        .unwrap();
+    drop(con);
+    write(
+        &view.join(shared::VIEW_LIFETIME_LOCK),
+        t.home.as_os_str().as_bytes(),
+    );
+
+    let applied = t.run(Mode::Apply);
+    assert!(!applied.incomplete(), "{}", applied.text());
+    assert_eq!(applied.totals.removed, 1, "{}", applied.text());
+    assert!(!view.exists());
+    assert!(
+        t.root
+            .join("archive/agy/synthetic/run-logs-sqlite-conv/antigravity-cli/conversations/logs_session.sqlite.zst")
+            .is_file(),
+        "agy conversations/logs_*.sqlite must be archived, never treated as regenerable"
     );
 }

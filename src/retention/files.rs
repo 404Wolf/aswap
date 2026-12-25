@@ -174,9 +174,51 @@ impl SavedFile {
 pub(super) struct Inventory {
     pub(super) files: Vec<SavedFile>,
     pub(super) bytes: u64,
-    pub(super) shared_links: Vec<(OsString, PathBuf)>,
+    pub(super) shared_links: Vec<(PathBuf, PathBuf)>,
     nonregular: Vec<(PathBuf, fs::FileType)>,
     directories: Vec<(PathBuf, Version)>,
+}
+
+pub(super) fn implied_home<'a>(relative: &Path, target: &'a Path) -> Option<&'a Path> {
+    let mut base = target;
+    for part in relative.components().rev() {
+        let Component::Normal(expected) = part else {
+            return None;
+        };
+        if base.file_name() != Some(expected) {
+            return None;
+        }
+        base = base.parent()?;
+    }
+    Some(base)
+}
+
+fn is_transcript_root(provider: Provider, entry: &Path) -> bool {
+    match provider {
+        Provider::Agy => {
+            entry == Path::new(crate::agy::APP).join("brain")
+                || entry == Path::new(crate::agy::APP).join("conversations")
+        }
+        Provider::Claude | Provider::Codex => {
+            entry.parent() == Some(Path::new(""))
+                && entry
+                    .file_name()
+                    .is_some_and(|name| TRANSCRIPTS.iter().any(|root| name == *root))
+        }
+    }
+}
+
+fn in_transcript_tree(provider: Provider, relative: &Path) -> bool {
+    match provider {
+        Provider::Agy => {
+            relative.starts_with(Path::new(crate::agy::APP).join("brain"))
+                || relative.starts_with(Path::new(crate::agy::APP).join("conversations"))
+        }
+        Provider::Claude | Provider::Codex => relative
+            .components()
+            .next()
+            .is_some_and(|part| TRANSCRIPTS.iter().any(|name| part.as_os_str() == *name)),
+    }
 }
 
 impl Inventory {
@@ -210,21 +252,29 @@ impl Inventory {
         }
         let device = version.device;
         self.directories.push((relative.to_owned(), version));
-        let top = relative.as_os_str().is_empty();
-        let transcript_dir = relative
-            .components()
-            .next()
-            .is_some_and(|part| TRANSCRIPTS.iter().any(|name| part.as_os_str() == *name));
+        let transcript_dir = in_transcript_tree(provider, relative);
         for name in dir.names().safe("cannot list view directory")? {
             pressure.check(false)?;
             let path = dir.path().join(&name);
             let entry = relative.join(&name);
             let metadata = fs::symlink_metadata(&path).safe("cannot inspect view entry")?;
-            let protected = transcript_dir || (top && TRANSCRIPTS.iter().any(|root| name == *root));
+            if provider == Provider::Agy && entry == Path::new(crate::agy::APP).join("worktrees") {
+                if !metadata.is_dir() {
+                    return Err(Error("agy view has non-empty worktrees"));
+                }
+                let child = dir
+                    .contained_child(&name)
+                    .safe("cannot enter view directory without crossing a mount")?;
+                if !child.names().safe("cannot list agy worktrees")?.is_empty() {
+                    return Err(Error("agy view has non-empty worktrees"));
+                }
+            }
+            let transcript_root = is_transcript_root(provider, &entry);
+            let protected = transcript_dir || transcript_root;
             if metadata.dev() != device {
                 return Err(Error("view contains a mounted filesystem"));
             }
-            if !metadata.is_file() && !regenerable(&entry, &name) {
+            if !metadata.is_file() && !regenerable(provider, &entry, &name, false) {
                 self.nonregular.push((entry.clone(), metadata.file_type()));
             }
             if metadata.is_dir() {
@@ -239,7 +289,7 @@ impl Inventory {
                 self.visit(&child, &entry, Version::from(&metadata), provider, pressure)?;
             } else if metadata.is_file() {
                 self.bytes = self.bytes.saturating_add(metadata.len());
-                if !regenerable(&entry, &name) {
+                if !regenerable(provider, &entry, &name, true) {
                     self.files.push(SavedFile {
                         path: entry,
                         source: Version::from(&metadata),
@@ -247,19 +297,19 @@ impl Inventory {
                     });
                 }
             } else if protected {
-                if !top || !metadata.is_symlink() {
+                if !transcript_root || !metadata.is_symlink() {
                     return Err(Error("unmanaged link or special file in transcript tree"));
                 }
                 // Recognize ordinary links created by View::prepare without
                 // opening the link's target. Other links need manual review.
                 let target = fs::read_link(path).safe("cannot inspect shared transcript link")?;
                 if !target.is_absolute()
-                    || target.file_name() != Some(&name)
                     || target.components().any(|c| c == Component::ParentDir)
+                    || implied_home(&entry, &target).is_none()
                 {
                     return Err(Error("unrecognized shared transcript link"));
                 }
-                self.shared_links.push((name, target));
+                self.shared_links.push((entry, target));
             }
         }
         Ok(())
@@ -327,7 +377,7 @@ impl Inventory {
             if !self
                 .shared_links
                 .iter()
-                .any(|(name, target)| name == top && *target == home.path.join(name))
+                .any(|(name, target)| name == Path::new(top) && *target == home.path.join(top))
             {
                 return Err(UNSAFE);
             }
@@ -340,13 +390,13 @@ impl Inventory {
     }
 }
 
-fn regenerable(path: &Path, name: &OsStr) -> bool {
-    let name = name.as_bytes();
-    let top = path
-        .components()
-        .next()
-        .map(|part| part.as_os_str().as_bytes());
-    top.is_some_and(|top| {
+fn regenerable(provider: Provider, path: &Path, name: &OsStr, is_file: bool) -> bool {
+    let name_bytes = name.as_bytes();
+    let mut parts = path.components().map(|part| part.as_os_str().as_bytes());
+    let top = parts.next();
+    let second = parts.next();
+    let third = parts.next();
+    if top.is_some_and(|top| {
         matches!(
             top,
             b"tmp"
@@ -357,11 +407,42 @@ fn regenerable(path: &Path, name: &OsStr) -> bool {
                 | b"models_cache.json"
                 | b".aswap-active"
         )
-    }) || (name.starts_with(b"logs_")
-        && (name.ends_with(b".sqlite")
-            || name
+    }) || (provider != Provider::Agy
+        && name_bytes.starts_with(b"logs_")
+        && (name_bytes.ends_with(b".sqlite")
+            || name_bytes
                 .windows(b".sqlite-".len())
                 .any(|part| part == b".sqlite-")))
+    {
+        return true;
+    }
+    if provider == Provider::Agy {
+        if is_file && top == Some(b".auth-written") && second.is_none() {
+            return true;
+        }
+        if top == Some(crate::agy::APP.as_bytes()) {
+            if is_file
+                && third.is_none()
+                && second.is_some_and(|entry| {
+                    entry == b"antigravity-oauth-token"
+                        || crate::agy::DISPOSABLE_INDEX_FILES
+                            .iter()
+                            .any(|exact| entry == exact.as_bytes())
+                })
+            {
+                return true;
+            }
+            if second.is_some_and(|sub| {
+                matches!(
+                    sub,
+                    b"log" | b"cli.log" | b"crashes" | b"cache" | b"builtin" | b"installation_id"
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn sqlite_name(name: &[u8]) -> bool {

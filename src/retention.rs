@@ -78,7 +78,7 @@ impl Settings {
             let (provider, label) = key
                 .split_once(':')
                 .ok_or(Error("expected a provider:label legacy home key"))?;
-            if !matches!(provider, "claude" | "codex") || store::label(label).is_err() {
+            if !matches!(provider, "claude" | "codex" | "agy") || store::label(label).is_err() {
                 return Err(Error("invalid provider:label legacy home key"));
             }
             if !path.is_absolute()
@@ -327,6 +327,37 @@ impl Report {
     }
 }
 
+/// Lazy `/proc` cmdline probe used by agy's launch-time sweep to avoid
+/// cleaning an orphaned live agy child whose supervisor died (so its
+/// `.aswap-active` lock is no longer held, yet `--gemini_dir=<view>` or
+/// `--app_data_dir=<view>` is still running). Fails closed if `/proc` cannot
+/// be scanned.
+pub(crate) struct LiveViewProbe {
+    active_dirs: Option<Result<Vec<PathBuf>>>,
+}
+
+impl LiveViewProbe {
+    pub(crate) fn new(_root: &Path) -> Self {
+        Self { active_dirs: None }
+    }
+
+    pub(crate) fn view_in_use(&mut self, view: &Path) -> bool {
+        let active = self
+            .active_dirs
+            .get_or_insert_with(process::active_agy_view_dirs);
+        let Ok(dirs) = active.as_ref() else {
+            return true;
+        };
+        let canonical = view.canonicalize().ok();
+        dirs.iter().any(|dir| {
+            dir.starts_with(view)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|canon| dir.starts_with(canon))
+        })
+    }
+}
+
 pub fn run(mode: Mode, legacy_homes: &[String]) -> Result<Report> {
     let mut settings = Settings::load(&Store::config_dir()?.join("config.toml"))?;
     settings.set_legacy_homes(legacy_homes)?;
@@ -449,7 +480,7 @@ impl Retention<'_> {
         let _gc = lock_runtimes(&root.0, Duration::from_secs(2))?;
         let mounts = (self.mounts)()?;
         let mut backups = codex_index::Backups::default();
-        'providers: for provider in [Provider::Claude, Provider::Codex] {
+        'providers: for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
             let provider_name = OsStr::new(provider.as_str());
             let labels = match root
                 .child(provider_name)
@@ -750,6 +781,7 @@ impl Retention<'_> {
             label_dir,
             path,
             &view,
+            provider == Provider::Agy,
             |tombstone, pressure| {
                 if in_use(tombstone)? || in_use(path)? {
                     return Err(Error("used by a live process or supervisor"));
@@ -811,7 +843,7 @@ impl Retention<'_> {
         let mut hints = inventory
             .shared_links
             .iter()
-            .filter_map(|(_, target)| target.parent());
+            .filter_map(|(relative, target)| files::implied_home(relative, target));
         let hinted = hints.next();
         if let Some(home) = recorded.as_deref().or(hinted)
             && (!home.is_absolute()
@@ -855,6 +887,7 @@ fn expected_keep(error: &Error) -> bool {
             | "used by a live process or supervisor"
             | "view contains a mount point"
             | "legacy view without a verified home"
+            | "agy view has non-empty worktrees"
     )
 }
 

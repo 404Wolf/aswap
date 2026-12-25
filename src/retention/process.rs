@@ -41,6 +41,88 @@ pub(super) fn parse_pressure(text: &str) -> Result<f64> {
         .ok_or(Error("cannot read I/O pressure avg10"))
 }
 
+pub(super) fn active_agy_view_dirs() -> Result<Vec<PathBuf>> {
+    active_agy_view_dirs_in(Path::new("/proc"), own_uid())
+}
+
+pub(super) fn active_agy_view_dirs_in(proc_root: &Path, uid: u32) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(proc_root).safe("cannot scan /proc for live agy views")? {
+        let entry = entry.safe("cannot read /proc entry for live agy views")?;
+        let pid = entry.file_name();
+        if !pid.as_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let process = entry.path();
+        match may_use_store(&process, uid) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) if gone(&process) => continue,
+            Err(_) => return Err(Error("cannot inspect process for live agy views")),
+        }
+        let cmdline = match fs::read(process.join("cmdline")) {
+            Ok(cmdline) => cmdline,
+            Err(_) if gone(&process) => continue,
+            Err(_) => return Err(Error("cannot read process cmdline for live agy views")),
+        };
+        let mut cwd: Option<PathBuf> = None;
+        for value in agy_view_dir_args(&cmdline) {
+            let raw = Path::new(OsStr::from_bytes(value));
+            let resolved = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                let base = match &cwd {
+                    Some(c) => c.clone(),
+                    None => match fs::read_link(process.join("cwd")) {
+                        Ok(c) => {
+                            cwd = Some(c.clone());
+                            c
+                        }
+                        Err(_) if gone(&process) => break,
+                        Err(_) => {
+                            return Err(Error("cannot read process cwd for live agy views"));
+                        }
+                    },
+                };
+                base.join(raw)
+            };
+            if let Ok(canon) = resolved.canonicalize() {
+                dirs.push(canon);
+            }
+            dirs.push(resolved);
+        }
+    }
+    Ok(dirs)
+}
+
+fn agy_view_dir_args(cmdline: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut args = cmdline.split(|&b| b == 0).peekable();
+    while let Some(arg) = args.next() {
+        if arg == b"--" {
+            break;
+        }
+        let value = arg
+            .strip_prefix(b"--gemini_dir=")
+            .or_else(|| arg.strip_prefix(b"--gemini-dir="))
+            .or_else(|| arg.strip_prefix(b"--app_data_dir="))
+            .or_else(|| arg.strip_prefix(b"--app-data-dir="))
+            .or_else(|| {
+                matches!(
+                    arg,
+                    b"--gemini_dir" | b"--gemini-dir" | b"--app_data_dir" | b"--app-data-dir"
+                )
+                .then(|| args.next())
+                .flatten()
+            })
+            .filter(|path| !path.is_empty());
+        if let Some(value) = value {
+            out.push(value);
+        }
+    }
+    out
+}
+
 pub(super) fn uses_view(
     view: &Path,
     ignored: &mut HashSet<OsString>,
@@ -194,6 +276,7 @@ fn process_uses_view(
     for value in env.split(|b| *b == 0).filter_map(|var| {
         var.strip_prefix(b"CODEX_HOME=")
             .or_else(|| var.strip_prefix(b"CLAUDE_CONFIG_DIR="))
+            .or_else(|| var.strip_prefix(b"XDG_CONFIG_HOME="))
             .filter(|path| !path.is_empty())
     }) {
         let path = cwd.join(OsStr::from_bytes(value));
@@ -208,6 +291,26 @@ fn process_uses_view(
             Err(error) => return Err(AccessError::new("provider home resolution", error)),
         }
     }
+    match fs::read(process.join("cmdline")) {
+        Ok(cmdline) => {
+            for value in agy_view_dir_args(&cmdline) {
+                let path = cwd.join(OsStr::from_bytes(value));
+                if path.starts_with(view) {
+                    return Ok(ViewUse::Active);
+                }
+                match path.canonicalize() {
+                    Ok(path) if path.starts_with(view) => return Ok(ViewUse::Active),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(AccessError::new("provider home resolution", error));
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(AccessError::new("cmdline", error)),
+    }
     Ok(ViewUse::Inactive)
 }
 
@@ -219,7 +322,7 @@ fn unrelated(cmdline: &[u8], view: &Path) -> bool {
 }
 
 fn provider_marker(cmdline: &[u8]) -> Option<&'static str> {
-    ["claude", "codex", "aswap", "node"]
+    ["claude", "codex", "agy", "antigravity", "aswap", "node"]
         .into_iter()
         .find(|name| {
             cmdline
@@ -306,6 +409,9 @@ fn cmdline_excerpt(cmdline: &io::Result<Vec<u8>>) -> String {
         "(sd-pam)",
         "claude",
         "codex",
+        "agy",
+        ".agy-wrapped",
+        "antigravity",
         "aswap",
         "node",
     ]

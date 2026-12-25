@@ -1007,7 +1007,7 @@ impl Drop for View {
     /// Claude account login.
     fn drop(&mut self) {
         if self.provider == Provider::Agy {
-            let _ = fs::remove_file(self.path.join(crate::agy::AUTH_FILE));
+            crate::agy::remove_view_ephemera(&self.path, &self._lifetime);
         } else if self.provider == Provider::Claude && !self.unsaved_login {
             let auth_path = self.path.join(Provider::Claude.auth_file());
             if let Ok(seen) = store::json_read::<Value>(&auth_path)
@@ -2000,5 +2000,59 @@ mod sqlite_tests {
         assert!(new_file(&source, &dest).is_err());
         assert!(!dest.exists());
         assert!(source.exists());
+    }
+
+    #[test]
+    fn agy_view_drop_removes_auth_and_four_exact_index_files_only() {
+        let t = tempfile::tempdir().unwrap();
+        let view_path = t.path().join("run-drop-agy");
+        let app = view_path.join(crate::agy::APP);
+        fs::create_dir_all(&app).unwrap();
+        let lock_path = view_path.join(VIEW_LIFETIME_LOCK);
+        let lifetime = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lifetime).unwrap();
+        fs::write(view_path.join(crate::agy::AUTH_FILE), b"{}").unwrap();
+        for f in crate::agy::DISPOSABLE_INDEX_FILES {
+            fs::write(app.join(f), b"index").unwrap();
+        }
+        fs::write(app.join("conversation_summaries.db.bak"), b"keep").unwrap();
+        fs::write(app.join("settings.json"), b"{}").unwrap();
+
+        let view = View {
+            path: view_path.clone(),
+            home: t.path().join("home"),
+            provider: Provider::Agy,
+            config_path: t.path().join("cfg"),
+            baseline: json!({}),
+            account_baseline: json!({}),
+            mcp_baseline: json!({}),
+            managed: BTreeSet::new(),
+            stamps: BTreeMap::new(),
+            auth_stamp: None,
+            view_auth_stamp: None,
+            mcp_stamp: None,
+            home_auth_stamp: None,
+            unsaved_login: false,
+            kept_logins: BTreeMap::new(),
+            reported_logins: BTreeSet::new(),
+            unsettled_login: None,
+            login_settle: LOGIN_SETTLE,
+            _lifetime: lifetime,
+        };
+        drop(view);
+
+        assert!(!view_path.join(crate::agy::AUTH_FILE).exists());
+        for f in crate::agy::DISPOSABLE_INDEX_FILES {
+            assert!(!app.join(f).exists(), "{f} should be removed on View::drop");
+        }
+        assert_eq!(
+            fs::read(app.join("conversation_summaries.db.bak")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(app.join("settings.json")).unwrap(), b"{}");
     }
 }

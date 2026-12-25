@@ -50,6 +50,7 @@ pub(super) fn remove(
     parent: &Dir,
     view: &Path,
     inventoried: &Dir,
+    protect_agy_worktrees: bool,
     verify: impl FnOnce(&Path, &mut Pressure<'_>) -> Result<()>,
     pressure: &mut Pressure<'_>,
     reclaimed: &mut i128,
@@ -68,7 +69,23 @@ pub(super) fn remove(
         parent.0.sync_all().safe("cannot sync retiring view name")?;
         verify(&view.with_file_name(&retiring), pressure)?;
         pressure.check(false)?;
-        remove_tree(parent, &retiring, &dir, pressure, reclaimed, &mut 0)
+        if protect_agy_worktrees {
+            // Atomically remove an empty `antigravity-cli/worktrees` directory
+            // via REMOVEDIR before unlinking any other file in the view. If a
+            // checkout appeared at the deletion boundary, the kernel rejects
+            // REMOVEDIR with ENOTEMPTY/EEXIST and the whole view is restored.
+            remove_empty_agy_worktrees(&dir)?;
+        }
+        remove_tree(
+            parent,
+            &retiring,
+            &dir,
+            Path::new(""),
+            protect_agy_worktrees,
+            pressure,
+            reclaimed,
+            &mut 0,
+        )
     })();
     if let Err(error) = attempt {
         restore(parent, &retiring, run, &dir)?;
@@ -77,10 +94,32 @@ pub(super) fn remove(
     parent.0.sync_all().safe("cannot sync retired view removal")
 }
 
+fn remove_empty_agy_worktrees(view_dir: &Dir) -> Result<()> {
+    let app = match view_dir.contained_child(OsStr::new(crate::agy::APP)) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => return Ok(()),
+        Err(_) => return Err(Error("cannot inspect retiring agy app directory")),
+    };
+    let wt = OsStr::new("worktrees");
+    let meta = match fs::symlink_metadata(app.path().join(wt)) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Error("cannot inspect retiring agy worktrees")),
+    };
+    if !meta.is_dir() {
+        return Err(Error("agy view has non-empty worktrees"));
+    }
+    unlinkat(&app.0, wt, AtFlags::REMOVEDIR).map_err(|_| Error("agy view has non-empty worktrees"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn remove_tree(
     parent: &Dir,
     name: &OsStr,
     dir: &Dir,
+    relative: &Path,
+    protect_agy_worktrees: bool,
     pressure: &mut Pressure<'_>,
     reclaimed: &mut i128,
     entries: &mut usize,
@@ -102,11 +141,34 @@ fn remove_tree(
         pressure.check((*entries).is_multiple_of(64))?;
         let metadata =
             fs::symlink_metadata(dir.path().join(&entry)).safe("cannot inspect retired entry")?;
+        if protect_agy_worktrees
+            && relative == Path::new(crate::agy::APP)
+            && entry == OsStr::new("worktrees")
+        {
+            // Never recurse into `antigravity-cli/worktrees`; only allow
+            // atomic empty-directory removal.
+            if !metadata.is_dir() {
+                return Err(Error("agy view has non-empty worktrees"));
+            }
+            unlinkat(&dir.0, &entry, AtFlags::REMOVEDIR)
+                .map_err(|_| Error("agy view has non-empty worktrees"))?;
+            continue;
+        }
         if metadata.is_dir() {
             let child = dir
                 .contained_child(&entry)
                 .safe("cannot enter retiring view without crossing a mount")?;
-            remove_tree(dir, &entry, &child, pressure, reclaimed, entries)?;
+            let child_rel = relative.join(&entry);
+            remove_tree(
+                dir,
+                &entry,
+                &child,
+                &child_rel,
+                protect_agy_worktrees,
+                pressure,
+                reclaimed,
+                entries,
+            )?;
         } else {
             unlinkat(&dir.0, &entry, AtFlags::empty()).safe("cannot remove retired entry")?;
             if metadata.is_file() {

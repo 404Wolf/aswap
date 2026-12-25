@@ -26,8 +26,19 @@ use std::{
 
 /// agy's own directory inside a root.
 pub const APP: &str = "antigravity-cli";
+/// The login filename inside `APP`.
+const AUTH_NAME: &str = "antigravity-oauth-token";
 /// The login, relative to a root (and to a profile).
 pub const AUTH_FILE: &str = "antigravity-cli/antigravity-oauth-token";
+/// Disposable picker/summary index files inside `<view>/antigravity-cli`.
+/// Only these four exact names are removed on exit or sweep; symlinks are
+/// never followed or removed.
+pub const DISPOSABLE_INDEX_FILES: [&str; 4] = [
+    "conversation_summaries.db",
+    "conversation_summaries.db-wal",
+    "conversation_summaries.db-shm",
+    "jetbox_summaries_proto.pb",
+];
 /// The only sign-in aswap pools: a personal Google account. API keys,
 /// application-default credentials and Cloud projects are billed.
 const PERSONAL: &str = "consumer";
@@ -64,9 +75,8 @@ pub const SHARED_APP: [&str; 5] = [
     "cache",
     "history.jsonl",
 ];
-/// One SQLite file beside the login, so it can't be linked; each view gets
-/// a snapshot (the /resume picker's index).
-const SUMMARIES: &str = "conversation_summaries.db";
+/// Per-view snapshot of the /resume picker's SQLite index.
+const SUMMARIES: &str = DISPOSABLE_INDEX_FILES[0];
 
 /// agy reports quota per model family; a session is judged by its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1006,32 +1016,175 @@ pub fn prepare_view(view: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove the login from finished agy views of every account: a run that
-/// was killed (SIGKILL) never removed its own. A view still in use holds
-/// its lifetime lock and is left alone.
+fn open_nofollow_dir<Fd: std::os::fd::AsFd>(
+    parent: Fd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let fd = openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(fd.into())
+}
+
+/// Open an absolute directory path without traversing symlinks in any ancestor
+/// component.
+fn open_nofollow_path(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(std::io::Error::other("expected an absolute directory"));
+    }
+    let mut dir = open_nofollow_dir(rustix::fs::CWD, std::ffi::OsStr::new("/"))?;
+    for component in path.components().skip(1) {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::other("invalid directory component"));
+        };
+        dir = open_nofollow_dir(&dir, name)?;
+    }
+    Ok(dir)
+}
+
+fn is_regular_at(dir: &std::fs::File, name: &str) -> bool {
+    use rustix::fs::{AtFlags, FileType, statat};
+    statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+}
+
+fn same_lock_inode(view_dir: &std::fs::File, lock: &std::fs::File) -> bool {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = lock.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    statat(
+        view_dir,
+        crate::shared::VIEW_LIFETIME_LOCK,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .is_ok_and(|st| {
+        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+            && st.st_dev == meta.dev()
+            && st.st_ino == meta.ino()
+    })
+}
+
+fn remove_regular_at(dir: &std::fs::File, name: &str) -> bool {
+    use rustix::fs::{AtFlags, unlinkat};
+    if !is_regular_at(dir, name) {
+        return false;
+    }
+    unlinkat(dir, name, AtFlags::empty()).is_ok()
+}
+
+/// Remove an agy view's ephemeral credential and disposable index files while
+/// the caller already holds `lifetime_lock`. Descends `view` without following
+/// any symlink, verifies `.aswap-active` in `view` is still the exact inode of
+/// `lifetime_lock`, and unlinks only exact regular filenames.
+pub(crate) fn remove_view_ephemera(view: &Path, lifetime_lock: &std::fs::File) {
+    let Ok(view_dir) = open_nofollow_path(view) else {
+        return;
+    };
+    if !same_lock_inode(&view_dir, lifetime_lock) {
+        return;
+    }
+    let Ok(app_dir) = open_nofollow_dir(&view_dir, std::ffi::OsStr::new(APP)) else {
+        return;
+    };
+    remove_regular_at(&app_dir, AUTH_NAME);
+    for name in DISPOSABLE_INDEX_FILES {
+        remove_regular_at(&app_dir, name);
+    }
+}
+
+/// Remove the login and disposable picker index files from finished agy views
+/// of every account: a run that was killed (SIGKILL) never ran `View::drop`.
+/// A view still in use holds its `.aswap-active` lifetime lock (or still has a
+/// live orphaned provider process) and is left alone, even if its oauth token
+/// is already absent.
 pub fn sweep_finished_views(runtimes: &Path) {
+    let mut live_probe = crate::retention::LiveViewProbe::new(runtimes);
+    sweep_finished_views_with(runtimes, |view| live_probe.view_in_use(view), |_, _| {});
+}
+
+fn sweep_finished_views_with(
+    runtimes: &Path,
+    mut view_in_use: impl FnMut(&Path) -> bool,
+    mut on_before_unlink: impl FnMut(&Path, &str),
+) {
+    use rustix::fs::{Mode, OFlags, openat};
+    let Ok(runtimes_dir) = open_nofollow_path(runtimes) else {
+        return;
+    };
     let Ok(labels) = std::fs::read_dir(runtimes) else {
         return;
     };
     for label in labels.flatten() {
-        let Ok(views) = std::fs::read_dir(label.path()) else {
+        let label_name = label.file_name();
+        let Ok(label_dir) = open_nofollow_dir(&runtimes_dir, &label_name) else {
+            continue;
+        };
+        let label_path = label.path();
+        let Ok(views) = std::fs::read_dir(&label_path) else {
             continue;
         };
         for view in views.flatten() {
-            let path = view.path();
-            let login = path.join(AUTH_FILE);
-            if !login.exists() {
-                continue;
-            }
-            let Ok(lock) = std::fs::OpenOptions::new()
-                .read(true)
-                .open(path.join(crate::shared::VIEW_LIFETIME_LOCK))
-            else {
+            let view_name = view.file_name();
+            let Some(name_str) = view_name.to_str() else {
                 continue;
             };
-            if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
-                let _ = std::fs::remove_file(&login);
+            if !name_str.starts_with("run-") || name_str.ends_with(".lock") {
+                continue;
             }
+            let Ok(view_dir) = open_nofollow_dir(&label_dir, &view_name) else {
+                continue;
+            };
+            let Ok(app_dir) = open_nofollow_dir(&view_dir, std::ffi::OsStr::new(APP)) else {
+                continue;
+            };
+            let has_work = is_regular_at(&app_dir, AUTH_NAME)
+                || DISPOSABLE_INDEX_FILES
+                    .iter()
+                    .any(|name| is_regular_at(&app_dir, name));
+            if !has_work {
+                continue;
+            }
+            let Ok(lock_fd) = openat(
+                &view_dir,
+                crate::shared::VIEW_LIFETIME_LOCK,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) else {
+                continue;
+            };
+            let lock = std::fs::File::from(lock_fd);
+            if !lock.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+                continue;
+            }
+            let view_path = view.path();
+            if same_lock_inode(&view_dir, &lock) && !view_in_use(&view_path) {
+                // Re-open `antigravity-cli` after acquiring the exclusive lifetime
+                // lock and hold `lock` for the entire duration of the unlinks.
+                if let Ok(locked_app) = open_nofollow_dir(&view_dir, std::ffi::OsStr::new(APP)) {
+                    remove_regular_at(&locked_app, AUTH_NAME);
+                    for name in DISPOSABLE_INDEX_FILES {
+                        if is_regular_at(&locked_app, name) {
+                            on_before_unlink(&view_path, name);
+                            remove_regular_at(&locked_app, name);
+                        }
+                    }
+                }
+            }
+            let _ = fs2::FileExt::unlock(&lock);
+            drop(lock);
         }
     }
 }
@@ -2498,6 +2651,278 @@ esac
         sweep_finished_views(&runtimes);
         assert!(!killed.join(AUTH_FILE).exists());
         assert!(live.join(AUTH_FILE).exists());
+    }
+
+    #[test]
+    fn locked_run_is_never_touched_even_when_oauth_token_is_absent() {
+        let t = tempfile::tempdir().unwrap();
+        let runtimes = t.path().join("runtimes/agy");
+        let make = |name: &str| {
+            let path = runtimes.join("one").join(name);
+            let app = path.join(APP);
+            std::fs::create_dir_all(&app).unwrap();
+            for f in DISPOSABLE_INDEX_FILES {
+                std::fs::write(app.join(f), b"index-data").unwrap();
+            }
+            std::fs::write(path.join(crate::shared::VIEW_LIFETIME_LOCK), "").unwrap();
+            path
+        };
+        let live_no_token = make("run-live-no-token");
+        let ended_no_token = make("run-ended-no-token");
+        // Verify neither has an oauth token.
+        assert!(!live_no_token.join(AUTH_FILE).exists());
+        assert!(!ended_no_token.join(AUTH_FILE).exists());
+
+        let held =
+            std::fs::File::open(live_no_token.join(crate::shared::VIEW_LIFETIME_LOCK)).unwrap();
+        fs2::FileExt::lock_exclusive(&held).unwrap();
+
+        sweep_finished_views(&runtimes);
+
+        for f in DISPOSABLE_INDEX_FILES {
+            assert!(
+                live_no_token.join(APP).join(f).exists(),
+                "locked run must keep {f} even without oauth token"
+            );
+            assert!(
+                !ended_no_token.join(APP).join(f).exists(),
+                "ended run without oauth token must sweep {f}"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_holds_lifetime_lock_while_unlinking_all_four_files() {
+        let t = tempfile::tempdir().unwrap();
+        let runtimes = t.path().join("runtimes/agy");
+        let path = runtimes.join("one").join("run-ended");
+        let app = path.join(APP);
+        std::fs::create_dir_all(&app).unwrap();
+        for f in DISPOSABLE_INDEX_FILES {
+            std::fs::write(app.join(f), b"data").unwrap();
+        }
+        let lock_path = path.join(crate::shared::VIEW_LIFETIME_LOCK);
+        std::fs::write(&lock_path, "").unwrap();
+
+        let mut observed = Vec::new();
+        sweep_finished_views_with(
+            &runtimes,
+            |_| false,
+            |view, name| {
+                assert_eq!(view, path.as_path());
+                let probe = std::fs::File::open(&lock_path).unwrap();
+                let err = fs2::FileExt::try_lock_exclusive(&probe).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "lifetime lock must be held while unlinking {name}"
+                );
+                observed.push(name.to_string());
+            },
+        );
+
+        assert_eq!(observed.len(), DISPOSABLE_INDEX_FILES.len());
+        for f in DISPOSABLE_INDEX_FILES {
+            assert!(observed.iter().any(|n| n == f), "missing callback for {f}");
+            assert!(!app.join(f).exists(), "{f} should have been removed");
+        }
+        // Lock must be released once sweep finishes.
+        let after = std::fs::File::open(&lock_path).unwrap();
+        fs2::FileExt::try_lock_exclusive(&after).unwrap();
+    }
+
+    #[test]
+    fn sweep_only_removes_four_exact_regular_names_never_wildcards_or_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let runtimes = t.path().join("runtimes/agy");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Unlocked run with exact 4 files + wildcard lookalikes.
+        let exact_run = runtimes.join("one").join("run-exact");
+        let exact_app = exact_run.join(APP);
+        std::fs::create_dir_all(&exact_app).unwrap();
+        std::fs::write(exact_run.join(crate::shared::VIEW_LIFETIME_LOCK), "").unwrap();
+        for f in DISPOSABLE_INDEX_FILES {
+            std::fs::write(exact_app.join(f), b"disposable").unwrap();
+        }
+        let lookalikes = [
+            "conversation_summaries.db.bak",
+            "conversation_summaries.db-journal",
+            "conversation_summaries.db2",
+            "jetbox_summaries_proto.pb.tmp",
+            "settings.json",
+            "other.db",
+        ];
+        for f in lookalikes {
+            std::fs::write(exact_app.join(f), b"keep-me").unwrap();
+        }
+
+        // 2. Unlocked run where index entries are symlinks to external files.
+        let symlink_file_run = runtimes.join("one").join("run-symlink-file");
+        let symlink_file_app = symlink_file_run.join(APP);
+        std::fs::create_dir_all(&symlink_file_app).unwrap();
+        std::fs::write(symlink_file_run.join(crate::shared::VIEW_LIFETIME_LOCK), "").unwrap();
+        let external_db = outside.join("real-summaries.db");
+        std::fs::write(&external_db, b"precious-external").unwrap();
+        symlink(
+            &external_db,
+            symlink_file_app.join("conversation_summaries.db"),
+        )
+        .unwrap();
+
+        // 3. Unlocked run where antigravity-cli itself is a symlink to external dir.
+        let external_app = outside.join("external-app");
+        std::fs::create_dir_all(&external_app).unwrap();
+        for f in DISPOSABLE_INDEX_FILES {
+            std::fs::write(external_app.join(f), b"external-data").unwrap();
+        }
+        std::fs::write(external_app.join(AUTH_NAME), b"{}").unwrap();
+        let symlink_app_run = runtimes.join("one").join("run-symlink-app");
+        std::fs::create_dir_all(&symlink_app_run).unwrap();
+        std::fs::write(symlink_app_run.join(crate::shared::VIEW_LIFETIME_LOCK), "").unwrap();
+        symlink(&external_app, symlink_app_run.join(APP)).unwrap();
+
+        // 4. Run where .aswap-active is a symlink (fail closed) or missing.
+        let external_lock = outside.join("fake-lock");
+        std::fs::write(&external_lock, "").unwrap();
+        let symlink_lock_run = runtimes.join("one").join("run-symlink-lock");
+        std::fs::create_dir_all(symlink_lock_run.join(APP)).unwrap();
+        std::fs::write(
+            symlink_lock_run.join(APP).join("conversation_summaries.db"),
+            b"keep",
+        )
+        .unwrap();
+        symlink(
+            &external_lock,
+            symlink_lock_run.join(crate::shared::VIEW_LIFETIME_LOCK),
+        )
+        .unwrap();
+
+        let no_lock_run = runtimes.join("one").join("run-no-lock");
+        std::fs::create_dir_all(no_lock_run.join(APP)).unwrap();
+        std::fs::write(
+            no_lock_run.join(APP).join("conversation_summaries.db"),
+            b"keep",
+        )
+        .unwrap();
+
+        sweep_finished_views(&runtimes);
+
+        for f in DISPOSABLE_INDEX_FILES {
+            assert!(!exact_app.join(f).exists(), "exact {f} must be removed");
+        }
+        for f in lookalikes {
+            assert_eq!(
+                std::fs::read(exact_app.join(f)).unwrap(),
+                b"keep-me",
+                "lookalike {f} must not be removed"
+            );
+        }
+        assert!(
+            symlink_file_app
+                .join("conversation_summaries.db")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked index entry must not be removed"
+        );
+        assert_eq!(std::fs::read(&external_db).unwrap(), b"precious-external");
+        for f in DISPOSABLE_INDEX_FILES {
+            assert_eq!(
+                std::fs::read(external_app.join(f)).unwrap(),
+                b"external-data",
+                "must never follow symlinked antigravity-cli for {f}"
+            );
+        }
+        assert_eq!(std::fs::read(external_app.join(AUTH_NAME)).unwrap(), b"{}");
+        assert!(
+            symlink_lock_run
+                .join(APP)
+                .join("conversation_summaries.db")
+                .exists(),
+            "symlinked .aswap-active must fail closed"
+        );
+        assert!(
+            no_lock_run
+                .join(APP)
+                .join("conversation_summaries.db")
+                .exists(),
+            "missing .aswap-active must fail closed"
+        );
+    }
+
+    #[test]
+    fn sweep_skips_orphaned_live_view_and_nonblocking_fifo_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let runtimes = t.path().join("runtimes/agy");
+
+        // 1. Unlocked view with an orphaned live provider process must be kept.
+        let orphan = runtimes.join("one").join("run-orphan-live");
+        std::fs::create_dir_all(orphan.join(APP)).unwrap();
+        std::fs::write(orphan.join(crate::shared::VIEW_LIFETIME_LOCK), "").unwrap();
+        for f in DISPOSABLE_INDEX_FILES {
+            std::fs::write(orphan.join(APP).join(f), b"in-use").unwrap();
+        }
+
+        // 2. View whose .aswap-active is a FIFO must not block and must be kept.
+        let fifo_run = runtimes.join("one").join("run-fifo-lock");
+        std::fs::create_dir_all(fifo_run.join(APP)).unwrap();
+        std::fs::write(
+            fifo_run.join(APP).join("conversation_summaries.db"),
+            b"keep",
+        )
+        .unwrap();
+        let fifo_path = fifo_run.join(crate::shared::VIEW_LIFETIME_LOCK);
+        let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        sweep_finished_views_with(&runtimes, |v| v == orphan.as_path(), |_, _| {});
+
+        for f in DISPOSABLE_INDEX_FILES {
+            assert!(
+                orphan.join(APP).join(f).exists(),
+                "orphaned live view must not lose {f}"
+            );
+        }
+        assert!(
+            fifo_run
+                .join(APP)
+                .join("conversation_summaries.db")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn remove_view_ephemera_refuses_replaced_directory_with_different_lock_inode() {
+        let t = tempfile::tempdir().unwrap();
+        let view = t.path().join("run-orig");
+        std::fs::create_dir_all(view.join(APP)).unwrap();
+        let orig_lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(view.join(crate::shared::VIEW_LIFETIME_LOCK))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&orig_lock).unwrap();
+
+        // Replace `view` with a brand-new directory carrying a distinct lock inode.
+        let moved = t.path().join("run-moved");
+        std::fs::rename(&view, &moved).unwrap();
+        std::fs::create_dir_all(view.join(APP)).unwrap();
+        std::fs::write(view.join(crate::shared::VIEW_LIFETIME_LOCK), "").unwrap();
+        std::fs::write(view.join(APP).join("conversation_summaries.db"), b"new").unwrap();
+
+        remove_view_ephemera(&view, &orig_lock);
+
+        assert_eq!(
+            std::fs::read(view.join(APP).join("conversation_summaries.db")).unwrap(),
+            b"new",
+            "replaced view with a different .aswap-active inode must not be cleaned"
+        );
     }
 
     #[test]
