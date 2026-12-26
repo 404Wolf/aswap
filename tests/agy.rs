@@ -149,9 +149,48 @@ if '--conversation' in args:
         # The resumed conversation redraws the error that ended it.
         sys.stdout.write(notice); sys.stdout.flush()
         time.sleep(17)
+    if mode=='idle-redraw':
+        # Idle interactive resume: redraws a historical quota notice on startup
+        # and waits >AGY_EARLY with zero user turns. Must not switch accounts.
+        (app/'presence').mkdir(exist_ok=True)
+        held=open(app/'presence'/(os.environ['ASWAP_TEST_ID']+'.lock'),'w')
+        transcript=app/'brain'/os.environ['ASWAP_TEST_ID']/'.system_generated'/'logs'/'transcript.jsonl'
+        transcript.parent.mkdir(parents=True,exist_ok=True)
+        transcript.write_text('{"type":"USER_INPUT","created_at":"2020-01-01T00:00:00Z"}\n')
+        sys.stdout.write(notice); sys.stdout.flush()
+        time.sleep(17)
+        sys.exit(0)
+    if mode=='pty-resume-prompt' and who=='two':
+        # Wait 0.4s before locking presence/<ID>.lock (simulating async
+        # GetConversationDetail); assert nothing arrives before the lock, then
+        # read the injected bracketed-paste prompt + CR after the lock.
+        import select, termios
+        attrs=termios.tcgetattr(0); attrs[3]&=~(termios.ECHO|termios.ICANON)
+        termios.tcsetattr(0, termios.TCSANOW, attrs)
+        time.sleep(0.4)
+        early_ready, _, _ = select.select([0], [], [], 0)
+        assert not early_ready, 'prompt arrived before presence lock'
+        (app/'presence').mkdir(exist_ok=True)
+        held=open(app/'presence'/(os.environ['ASWAP_TEST_ID']+'.lock'),'w')
+        buf=b''
+        deadline=time.time()+10
+        while time.time()<deadline and b'\r' not in buf and b'\n' not in buf:
+            r, _, _ = select.select([0], [], [], 0.2)
+            if r:
+                buf+=os.read(0, 4096)
+        (control/'injected-prompt').write_bytes(buf)
+        sys.exit(0)
     sys.exit(0)
 (app/'presence').mkdir(exist_ok=True)
 held=open(app/'presence'/(os.environ['ASWAP_TEST_ID']+'.lock'),'w')
+if mode=='presence-change':
+    # Simulate /clear or /resume: close old presence lock and open a new UUID lock.
+    time.sleep(1.5)
+    held.close()
+    new_id='22222222-2222-4222-8222-222222222222'
+    held=open(app/'presence'/(new_id+'.lock'),'w')
+    time.sleep(2.5)
+    sys.exit(0)
 transcript=app/'brain'/os.environ['ASWAP_TEST_ID']/'.system_generated'/'logs'/'transcript.jsonl'
 transcript.parent.mkdir(parents=True,exist_ok=True)
 transcript.write_text('{"type":"user"}\n')
@@ -184,8 +223,13 @@ if mode=='individual':
     time.sleep(16)
     sys.stdout.write(notice); sys.stdout.flush()
     time.sleep(40); sys.exit(9)
+if mode=='third-party':
+    tp='\u26a0 Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.\r\nError ID: 0000dddd-0000-4000-8000-00000000000d-19\r\n'
+    time.sleep(16)
+    sys.stdout.write(tp); sys.stdout.flush()
+    time.sleep(40); sys.exit(9)
 print('Quota exhausted', flush=True)
-if mode in ('partial', 'all', 'offline', 'stale'):
+if mode in ('partial', 'all', 'offline', 'stale', 'pty-resume-prompt'):
     # agy stays up at its prompt; aswap stops it to resume elsewhere.
     time.sleep(30); sys.exit(9)
 for _ in range(3):
@@ -215,6 +259,43 @@ fn child_with(
     let agy = bin.join("agy");
     fs::write(&agy, format!("#!{}\n{FAKE_AGY}", python.display())).unwrap();
     fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let hc_log = t.path().join("hc-labels.jsonl");
+    let path_env = if mode == "presence-change" {
+        let hc = bin.join("hc");
+        fs::write(
+            &hc,
+            format!(
+                r#"#!{}
+import json, os, pathlib, sys
+log = pathlib.Path(os.environ['ASWAP_TEST_HC_LOG'])
+if sys.argv[1:4] == ['get', 't9999', '--json']:
+    print(json.dumps({{
+        'address': 't9999',
+        'pid': os.getppid(),
+        'foreground': {{'pid': os.getppid()}},
+        'labels': {{
+            'agent.kind': 'agy',
+            'agent.session': '{}',
+            'agent.resume': 'aswap run agy --auto -- --conversation {}',
+        }},
+    }}))
+elif sys.argv[1:3] == ['label', 't9999']:
+    with log.open('a') as f:
+        f.write(json.dumps(sys.argv[3:]) + '\n')
+"#,
+                python.display(),
+                ID,
+                ID,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hc, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut entries = vec![bin.clone()];
+        entries.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        std::env::join_paths(entries).unwrap()
+    } else {
+        std::env::var_os("PATH").unwrap()
+    };
     let launches = t.path().join("launches.jsonl");
     let project = t.path().join("project");
     fs::create_dir(&project).unwrap();
@@ -222,7 +303,7 @@ fn child_with(
     out.args(["--exact", name, "--nocapture"])
         .current_dir(&project)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", path_env)
         .env("HOME", t.path().join("home"))
         .env("XDG_DATA_HOME", t.path().join("data"))
         .env("XDG_CONFIG_HOME", t.path().join("config"))
@@ -256,6 +337,10 @@ fn child_with(
         .env("ASWAP_TEST_ARGS", args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if mode == "presence-change" {
+        out.env("HC_TERMINAL_ID", "t9999")
+            .env("ASWAP_TEST_HC_LOG", &hc_log);
+    }
     // print-tty: stdin is a terminal (whose foreground group is aswap's), only
     // stdout is piped, as `aswap run agy --auto -- -p ... | cat` at a shell.
     let terminal = if mode == "print-tty" {
@@ -538,15 +623,12 @@ fn resumed_on_two(launches: &[Value], mode: &str) {
     assert_eq!(launches[1]["account"], "two");
     let first: Vec<String> = serde_json::from_value(launches[0]["args"].clone()).unwrap();
     assert!(first.contains(&"synthetic first prompt".to_owned()));
-    // The same conversation, and the user's first prompt is never replayed.
+    // The same conversation, and neither the user's first prompt nor
+    // --prompt-interactive (which races conversation load in agy) is passed.
     let resumed: Vec<String> = serde_json::from_value(launches[1]["args"].clone()).unwrap();
-    assert_eq!(resumed[..2], ["--conversation".to_owned(), ID.to_owned()]);
-    assert!(
-        resumed[2].starts_with("--prompt-interactive="),
-        "{resumed:?}"
-    );
-    assert_eq!(resumed.len(), 3, "{resumed:?}");
+    assert_eq!(resumed, ["--conversation".to_owned(), ID.to_owned()]);
     assert!(!resumed.iter().any(|a| a.contains("synthetic first prompt")));
+    assert!(!resumed.iter().any(|a| a.contains("--prompt-interactive")));
 }
 
 #[test]
@@ -1104,4 +1186,97 @@ fn busy_sync_child() {
     view.sync(&store, &one).unwrap();
     let saved: Value = store::json_read(&profile).unwrap();
     assert_eq!(saved["token"]["expiry"], "2099-06-01T00:00:00Z");
+}
+
+#[test]
+fn an_agy_switch_injects_resume_prompt_over_pty_after_presence_lock() {
+    let (launches, _home, temp, _stderr) = child_with(
+        "run_child",
+        "pty-resume-prompt",
+        r#"["-i","synthetic first prompt"]"#,
+    );
+    resumed_on_two(&launches, "pty-resume-prompt");
+    let injected = fs::read_to_string(temp.path().join("injected-prompt"))
+        .expect("resume prompt was injected over PTY after presence lock");
+    assert!(
+        injected.starts_with("\x1b[200~")
+            && injected.contains("\x1b[201~")
+            && (injected.ends_with('\r') || injected.ends_with('\n')),
+        "unexpected PTY payload: {injected:?}"
+    );
+    assert!(
+        injected.contains("usage-limit account switch"),
+        "missing default resume prompt: {injected:?}"
+    );
+}
+
+#[test]
+fn an_idle_agy_conversation_resume_redraw_does_not_switch() {
+    let (launches, _home, _temp, _stderr) = child_with(
+        "run_child",
+        "idle-redraw",
+        &format!(r#"["--conversation","{ID}"]"#),
+    );
+    assert_eq!(
+        launches.len(),
+        1,
+        "spurious switch on idle redraw: {launches:?}"
+    );
+    assert_eq!(launches[0]["account"], "one");
+}
+
+#[test]
+fn an_agy_presence_switch_syncs_herdr_session_and_resume_labels() {
+    let (_launches, _home, temp, _stderr) = child_with("run_child", "presence-change", "[]");
+    let recorded = fs::read_to_string(temp.path().join("hc-labels.jsonl"))
+        .expect("hc label was called on presence change");
+    let new_id = "22222222-2222-4222-8222-222222222222";
+    assert!(
+        recorded.contains(&format!("agent.session={new_id}")),
+        "missing updated agent.session: {recorded}"
+    );
+    assert!(
+        recorded.contains(&format!(
+            "agent.resume=aswap run agy --auto -- --conversation {new_id}"
+        )),
+        "missing updated agent.resume: {recorded}"
+    );
+}
+
+#[test]
+fn a_third_party_quota_notice_switches_and_keeps_gemini_bucket_healthy() {
+    let (launches, home, _temp, _stderr) = child_with(
+        "run_child",
+        "third-party",
+        r#"["--model","gemini-neon-high","-i","synthetic first prompt"]"#,
+    );
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    assert_eq!(launches[0]["account"], "one");
+    assert_eq!(launches[1]["account"], "two");
+    let resumed: Vec<String> = serde_json::from_value(launches[1]["args"].clone()).unwrap();
+    assert_eq!(resumed[..2], ["--conversation".to_owned(), ID.to_owned()]);
+    assert!(!resumed.iter().any(|a| a.contains("--prompt-interactive")));
+    let data = home.parent().unwrap().join("data/aswap/profiles/agy");
+    let one: aswap::usage::Cached = store::json_read(&data.join("one/usage-cache.json")).unwrap();
+    // Third-party quota exhaustion must not poison account `one` with a global
+    // provider-limit error for Gemini-only sessions.
+    assert!(one.error.is_none(), "unexpected global error: {one:?}");
+    let mut one_3p = one.clone();
+    aswap::agy::for_family(&mut one_3p, aswap::agy::Family::ThirdParty);
+    assert!(
+        one_3p.is_exhausted_or_unusable(u64::MAX / 2)
+            || one_3p
+                .usage
+                .windows
+                .iter()
+                .any(|w| w.name == "3p-weekly" && w.used_percent >= 100.0)
+            || !one_3p.unverified_limits.is_empty(),
+        "expected 3p-weekly marked exhausted: {one_3p:?}"
+    );
+    let mut one_gem = one;
+    aswap::agy::for_family(&mut one_gem, aswap::agy::Family::Gemini);
+    assert!(
+        one_gem.unverified_limits.is_empty(),
+        "3p unverified limit leaked into Gemini view: {one_gem:?}"
+    );
 }

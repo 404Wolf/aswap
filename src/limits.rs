@@ -441,7 +441,8 @@ impl Limits {
         &mut self,
         notice: bool,
         gone: bool,
-        turned: impl FnOnce(SystemTime) -> bool,
+        expecting_work: bool,
+        mut turned: impl FnMut(SystemTime) -> bool,
         progressed: impl FnOnce(Instant, SystemTime) -> bool,
     ) -> bool {
         if self.screen_seen {
@@ -466,7 +467,13 @@ impl Limits {
             && let Some((at, wall)) = self.agy_early
         {
             self.agy_judged = true;
-            self.screen_seen |= !progressed(at, wall);
+            // On an idle interactive resume (no initial prompt, no switch
+            // resume prompt, and no user turn since launch), an early startup
+            // notice can only be a redraw of historical scrollback — never a
+            // live quota limit of the current account.
+            if expecting_work || turned(self.launched_wall) {
+                self.screen_seen |= !progressed(at, wall);
+            }
         }
         self.screen_seen
     }
@@ -994,22 +1001,23 @@ mod agy_tests {
         let turned = |_: SystemTime| true;
         // The redraw: early, no new turn yet. Not counted.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        assert!(!limits.check_agy(true, false, true, no_turn, unasked));
         // The run's prompt is answered with the notice, still early.
-        assert!(limits.check_agy(true, false, turned, unasked));
+        assert!(limits.check_agy(true, false, true, turned, unasked));
         // Judged as a redraw already (the prompt counted as progress), the
         // next notice after a new turn still counts.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        assert!(!limits.check_agy(true, false, true, no_turn, unasked));
         limits.launched = Instant::now() - AGY_EARLY;
-        assert!(!limits.check_agy(false, false, no_turn, |_, _| true));
+        assert!(!limits.check_agy(false, false, true, no_turn, |_, _| true));
         let mut limits_later = limits;
-        assert!(limits_later.check_agy(true, false, turned, unasked));
+        assert!(limits_later.check_agy(true, false, true, turned, unasked));
         // A turn is asked about only for a notice inside the early window.
         let mut limits = launched(AGY_EARLY);
         assert!(limits.check_agy(
             true,
             false,
+            true,
             |_: SystemTime| -> bool { panic!("asked") },
             unasked
         ));
@@ -1019,40 +1027,54 @@ mod agy_tests {
     fn an_early_agy_notice_counts_unless_agy_moves_on() {
         let early = Duration::from_secs(2);
         let unasked = |_: Instant, _: SystemTime| -> bool { panic!("asked") };
-        // A stuck, unattended agy: the notice, then nothing until the window
-        // ends. It counts then.
+        // A stuck, unattended agy (with an active/resume prompt): the notice,
+        // then nothing until the window ends. It counts then.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, no_turn, unasked));
-        assert!(!limits.check_agy(false, false, no_turn, unasked));
+        assert!(!limits.check_agy(true, false, true, no_turn, unasked));
+        assert!(!limits.check_agy(false, false, true, no_turn, unasked));
         limits.launched = Instant::now() - AGY_EARLY;
-        assert!(limits.check_agy(false, false, no_turn, |_, _| false));
+        assert!(limits.check_agy(false, false, true, no_turn, |_, _| false));
         // A redraw on resume, then normal work: the transcript grew after
         // the notice. Ignored.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, no_turn, unasked));
+        assert!(!limits.check_agy(true, false, true, no_turn, unasked));
         limits.launched = Instant::now() - AGY_EARLY;
         let mut asked = None;
-        assert!(!limits.check_agy(false, false, no_turn, |at, _| {
+        assert!(!limits.check_agy(false, false, true, no_turn, |at, _| {
             asked = Some(at);
             true
         }));
         assert!(asked.is_some());
         // Asked once only; a later failed exit without a notice is not a
         // limit; shown again later, it counts.
-        assert!(!limits.check_agy(false, false, no_turn, unasked));
-        assert!(!limits.check_agy(false, true, no_turn, unasked));
-        assert!(limits.check_agy(true, false, no_turn, unasked));
+        assert!(!limits.check_agy(false, false, true, no_turn, unasked));
+        assert!(!limits.check_agy(false, true, true, no_turn, unasked));
+        assert!(limits.check_agy(true, false, true, no_turn, unasked));
         // A failed exit after an early notice counts.
         let mut limits = launched(early);
-        assert!(!limits.check_agy(true, false, no_turn, unasked));
-        assert!(limits.check_agy(false, true, no_turn, unasked));
+        assert!(!limits.check_agy(true, false, true, no_turn, unasked));
+        assert!(limits.check_agy(false, true, true, no_turn, unasked));
         // No notice: nothing, even at a failed exit or after the window.
-        assert!(!launched(early).check_agy(false, true, no_turn, unasked));
-        assert!(!launched(AGY_EARLY).check_agy(false, false, no_turn, unasked));
+        assert!(!launched(early).check_agy(false, true, true, no_turn, unasked));
+        assert!(!launched(AGY_EARLY).check_agy(false, false, true, no_turn, unasked));
         // After the window: at once, and it stays counted.
         let mut limits = launched(AGY_EARLY);
-        assert!(limits.check_agy(true, false, no_turn, unasked));
-        assert!(limits.check_agy(false, false, no_turn, unasked));
+        assert!(limits.check_agy(true, false, true, no_turn, unasked));
+        assert!(limits.check_agy(false, false, true, no_turn, unasked));
+    }
+
+    #[test]
+    fn an_idle_agy_resume_redraw_does_not_switch() {
+        let early = Duration::from_secs(2);
+        let unasked = |_: Instant, _: SystemTime| -> bool { panic!("asked") };
+        // Idle resume (`expecting_work = false`): redraws a historical quota
+        // notice during startup, nobody types for >AGY_EARLY. Must NOT switch.
+        let mut limits = launched(early);
+        assert!(!limits.check_agy(true, false, false, no_turn, unasked));
+        limits.launched = Instant::now() - AGY_EARLY;
+        assert!(!limits.check_agy(false, false, false, no_turn, unasked));
+        // Once a real quota notice happens later, it still switches.
+        assert!(limits.check_agy(true, false, false, no_turn, unasked));
     }
 }
 

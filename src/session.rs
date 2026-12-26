@@ -25,6 +25,9 @@ pub struct AutoArgs {
     pub sticky: Vec<String>,
     pub id: Option<String>,
     pub one_shot: bool,
+    /// Whether the initial launch itself carries a prompt to execute
+    /// (one-shot prompt or agy's `--prompt-interactive` / `-i`).
+    pub initial_prompt: bool,
     pub ambiguous: bool,
     /// Whether the initial invocation resumes or continues an existing
     /// conversation whose saved scrollback the provider may redraw on startup.
@@ -61,6 +64,7 @@ impl AutoArgs {
         let mut fork = false;
         let mut one_shot = false;
         let mut resuming = false;
+        let mut initial_prompt = false;
         if provider == Provider::Codex
             && args
                 .first()
@@ -134,6 +138,7 @@ impl AutoArgs {
             } else if provider == Provider::Agy && matches!(key, "--prompt-interactive" | "-i") {
                 // An interactive session started with a first prompt: the
                 // prompt is said once, never replayed on a restart.
+                initial_prompt = true;
                 if inline.is_none() {
                     i += 1;
                 }
@@ -280,6 +285,7 @@ impl AutoArgs {
             sticky,
             id,
             one_shot,
+            initial_prompt: initial_prompt || one_shot,
             ambiguous,
             resuming,
         })
@@ -306,13 +312,14 @@ impl AutoArgs {
             Provider::Agy => vec!["--conversation".into(), id.into()],
         };
         args.extend(self.sticky.clone());
-        if let Some(prompt) = prompt {
-            if provider == Provider::Agy {
-                // agy (Go flags) takes an interactive first prompt as a flag.
-                args.push(format!("--prompt-interactive={prompt}"));
-            } else {
-                args.extend(["--".into(), prompt.into()]);
-            }
+        if let Some(prompt) = prompt
+            && provider != Provider::Agy
+        {
+            // agy dispatches --prompt-interactive before GetConversationDetail
+            // finishes loading --conversation <id>, which races into a brand-new
+            // empty trajectory. For agy, the supervisor injects the resume prompt
+            // over the PTY only after presence/<id>.lock is held.
+            args.extend(["--".into(), prompt.into()]);
         }
         Ok(args)
     }
@@ -748,6 +755,34 @@ impl Tracker {
     }
     pub(crate) fn known_id(&self) -> Option<&str> {
         self.known.as_deref()
+    }
+    /// Whether the running `agy` process currently holds `presence/<id>.lock`,
+    /// proving it has loaded and attached to conversation `id` (not merely
+    /// inherited from launch arguments).
+    pub(crate) fn agy_presence_held(&self, pid: u32, id: &str) -> bool {
+        self.provider == Provider::Agy
+            && self.last_fd_scan.is_some_and(|(p, _)| p == pid)
+            && self
+                .held
+                .iter()
+                .any(|(_, path, _)| filename_id(Provider::Agy, path) == Some(id))
+    }
+    /// The session ID proven live by the running child process itself
+    /// (presence lock for agy, PID registry for Claude, writable rollout fd
+    /// for Codex) — never merely inherited from initial launch arguments.
+    pub(crate) fn live_id(&self, pid: u32) -> Option<&str> {
+        match self.provider {
+            Provider::Agy => self.known_id().filter(|id| self.agy_presence_held(pid, id)),
+            Provider::Claude => self
+                .registry
+                .as_ref()
+                .filter(|(p, _, _)| *p == pid)
+                .map(|(_, _, id)| id.as_str()),
+            Provider::Codex => self
+                .rollout_writer
+                .as_ref()
+                .and_then(|(_, path)| filename_id(Provider::Codex, path)),
+        }
     }
     pub fn id(&self) -> Result<&str> {
         self.known_id().ok_or(Error(

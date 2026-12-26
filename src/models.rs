@@ -367,6 +367,12 @@ impl Gate {
             self.agy_family = crate::agy::model_family(&model);
         }
     }
+    /// Override the agy model family directly (e.g. when a `Third-party quota
+    /// reached` notice proves the session needs `3p-*` headroom, such as a
+    /// third-party `/model` switch or swarm worker).
+    pub fn set_agy_family(&mut self, family: crate::agy::Family) {
+        self.agy_family = Some(family);
+    }
     /// The agy session's model family, if known.
     pub fn agy_family(&self) -> Option<crate::agy::Family> {
         self.agy_family

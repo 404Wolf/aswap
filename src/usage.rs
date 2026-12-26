@@ -299,7 +299,7 @@ pub enum UnverifiedLimit {
     Legacy(Window),
 }
 impl UnverifiedLimit {
-    fn window(&self) -> &Window {
+    pub(crate) fn window(&self) -> &Window {
         match self {
             Self::Observed { window, .. } | Self::Legacy(window) => window,
         }
@@ -2049,6 +2049,47 @@ pub fn mark_limited(store: &Store, account: &Account) -> Result<()> {
     }
     entry.last_attempt = now();
     entry.next_poll_at = entry.next_poll_at.max(now().saturating_add(TTL));
+    store::json_write(&path, &entry)
+}
+
+/// Mark only one `agy` quota family (`gemini-*` or `3p-*`) as exhausted in the
+/// shared cache without poisoning the other family's buckets with a global
+/// `provider-limit` error.
+pub fn mark_agy_family_limited(
+    store: &Store,
+    account: &Account,
+    family: crate::agy::Family,
+) -> Result<()> {
+    let _lock = store.lock()?;
+    let path = store
+        .profile(account.provider, &account.label)?
+        .join("usage-cache.json");
+    let mut entry: Cached = if path.exists() {
+        store::json_read(&path)?
+    } else {
+        Cached::default()
+    };
+    let mut touched = false;
+    for window in &mut entry.usage.windows {
+        if crate::agy::bucket_family(&window.name) == Some(family) {
+            window.used_percent = 100.0;
+            touched = true;
+        }
+    }
+    if !touched {
+        let name = match family {
+            crate::agy::Family::Gemini => "gemini-weekly",
+            crate::agy::Family::ThirdParty => "3p-weekly",
+        };
+        entry.usage.windows.push(Window {
+            name: name.into(),
+            used_percent: 100.0,
+            resets_at: None,
+            duration_minutes: Some(10080),
+            codex_slot: None,
+        });
+    }
+    entry.last_attempt = now();
     store::json_write(&path, &entry)
 }
 
