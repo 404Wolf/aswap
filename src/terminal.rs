@@ -530,9 +530,13 @@ impl Terminal {
             self.pump_inner(wait_ms, !self.childless, Some(child))
                 .map(|(limits, _)| limits)?
         };
-        limits.notice |= self.diagnostics.agy_settle(AGY_ID_WAIT);
+        let (settled, third_party) = self.diagnostics.agy_settle(AGY_ID_WAIT);
+        limits.notice |= settled;
+        limits.agy_third_party |= third_party;
         if let Some(pass) = &mut self.pass {
-            limits.notice |= pass.err_diagnostics.agy_settle(AGY_ID_WAIT);
+            let (settled, third_party) = pass.err_diagnostics.agy_settle(AGY_ID_WAIT);
+            limits.notice |= settled;
+            limits.agy_third_party |= third_party;
         }
         Ok(limits)
     }
@@ -610,6 +614,33 @@ impl Terminal {
             last_forwarded: self.last_input,
             waiting: ready < 0 || input.revents & libc::POLLIN != 0,
         }
+    }
+
+    /// Inject a prompt into a live interactive PTY child using bracketed paste
+    /// followed by Enter (CR). Used for `agy` after `presence/<id>.lock` proves
+    /// the resumed conversation has loaded, avoiding the `--prompt-interactive`
+    /// startup race that opens a fresh trajectory.
+    pub(crate) fn write_prompt(&mut self, prompt: &str) -> Result<()> {
+        if self.pass.is_some() || self.childless || prompt.is_empty() {
+            return Ok(());
+        }
+        // Strip bracketed-paste markers so prompt text cannot break out.
+        let clean = prompt.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        let payload = format!("\x1b[200~{clean}\x1b[201~");
+        self.master
+            .write_all(payload.as_bytes())
+            .safe("cannot write resume prompt to provider terminal")?;
+        self.master
+            .flush()
+            .safe("cannot flush resume prompt to provider terminal")?;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        self.master
+            .write_all(b"\r")
+            .safe("cannot submit resume prompt to provider terminal")?;
+        self.master
+            .flush()
+            .safe("cannot flush resume prompt submit")?;
+        Ok(())
     }
 
     // The second result indicates that the PTY may still have output to read.
@@ -758,6 +789,7 @@ impl Drop for Terminal {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScreenLimits {
     pub(crate) notice: bool,
+    pub(crate) agy_third_party: bool,
     pub(crate) claude_compaction: bool,
     pub(crate) claude_menu: bool,
 }
@@ -768,6 +800,7 @@ impl ScreenLimits {
 
     pub(crate) fn merge(&mut self, next: Self) {
         self.notice |= next.notice;
+        self.agy_third_party |= next.agy_third_party;
         self.claude_compaction |= next.claude_compaction;
         self.claude_menu |= next.claude_menu;
     }
@@ -787,8 +820,9 @@ struct Diagnostics {
     /// The last limit notice's text (whitespace removed), if any.
     notice_text: Option<String>,
     /// agy: rows read since a quota notice whose "Error ID" row is still
-    /// to come (the notice counts once it is known not to be a redraw).
-    agy_pending: Option<(u8, std::time::Instant)>,
+    /// to come (the notice counts once it is known not to be a redraw), and
+    /// whether it was specifically a third-party quota notice.
+    agy_pending: Option<(u8, std::time::Instant, bool)>,
     /// agy: the error ids of the quota notices this run has shown, kept
     /// across its relaunches: a resumed conversation redraws its old ones.
     agy_errors: std::collections::BTreeSet<String>,
@@ -860,7 +894,10 @@ impl Diagnostics {
         let mut signals = (ScreenLimits::default(), false, false);
         self.finish_row(&mut signals);
         // An agy notice whose error id never came counts as it is.
-        signals.0.notice |= self.agy_pending.take().is_some();
+        if let Some((_, _, third_party)) = self.agy_pending.take() {
+            signals.0.notice = true;
+            signals.0.agy_third_party |= third_party;
+        }
         signals
     }
 
@@ -870,7 +907,7 @@ impl Diagnostics {
         self.finish_row_inner(&mut row);
         if self.agy {
             // The notice's own row is the needle, though it counts later.
-            if self.agy_pending.is_some_and(|(rows, _)| rows == 0) && !text.is_empty() {
+            if self.agy_pending.is_some_and(|(rows, _, _)| rows == 0) && !text.is_empty() {
                 self.notice_text = Some(text.chars().take(NEEDLE).collect());
             }
         } else if row.0.notice {
@@ -963,23 +1000,32 @@ const AGY_ID_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl Diagnostics {
     /// An agy notice still waiting for its id `wait` after it was drawn
     /// counts as it is (agy draws none for it).
-    fn agy_settle(&mut self, wait: std::time::Duration) -> bool {
-        let settled = self.agy_pending.is_some_and(|(_, at)| at.elapsed() >= wait);
-        if settled {
+    fn agy_settle(&mut self, wait: std::time::Duration) -> (bool, bool) {
+        if let Some((_, at, third_party)) = self.agy_pending
+            && at.elapsed() >= wait
+        {
             self.agy_pending = None;
+            return (true, third_party);
         }
-        settled
+        (false, false)
     }
     /// agy: a quota notice counts once its "Error ID" row shows it is new to
     /// this run. One whose id was already shown is a redraw (a resumed
     /// conversation, a resize). A notice without an id row counts as it is.
     fn agy_row(&mut self, line: &str, signals: &mut (ScreenLimits, bool, bool)) {
         if crate::agy::limit_notice(line) {
-            signals.0.notice |= self.agy_pending.is_some();
-            self.agy_pending = Some((0, std::time::Instant::now()));
+            if let Some((_, _, prev_3p)) = self.agy_pending {
+                signals.0.notice = true;
+                signals.0.agy_third_party |= prev_3p;
+            }
+            self.agy_pending = Some((
+                0,
+                std::time::Instant::now(),
+                crate::agy::third_party_limit_notice(line),
+            ));
             return;
         }
-        let Some((rows, at)) = self.agy_pending else {
+        let Some((rows, at, third_party)) = self.agy_pending else {
             return;
         };
         if let Some(id) = crate::agy::error_id(line) {
@@ -989,13 +1035,15 @@ impl Diagnostics {
                     self.agy_errors.insert(id.to_owned());
                 }
                 signals.0.notice = true;
+                signals.0.agy_third_party |= third_party;
             }
         } else if !line.is_empty() {
             if rows + 1 >= AGY_ID_ROWS {
                 self.agy_pending = None;
                 signals.0.notice = true;
+                signals.0.agy_third_party |= third_party;
             } else {
-                self.agy_pending = Some((rows + 1, at));
+                self.agy_pending = Some((rows + 1, at, third_party));
             }
         }
     }
@@ -1626,9 +1674,16 @@ mod review_fixture_tests {
         // Or when none comes for a while (a stuck agy draws nothing more).
         let mut detector = agy();
         assert!(!agy_feed(&mut detector, b"Quota exhausted\r\n"));
-        assert!(!detector.agy_settle(std::time::Duration::from_secs(60)));
-        assert!(detector.agy_settle(std::time::Duration::ZERO));
-        assert!(!detector.agy_settle(std::time::Duration::ZERO));
+        assert!(!detector.agy_settle(std::time::Duration::from_secs(60)).0);
+        assert!(detector.agy_settle(std::time::Duration::ZERO).0);
+        assert!(!detector.agy_settle(std::time::Duration::ZERO).0);
+        // Third-party quota notice sets both `notice` and `agy_third_party`.
+        let mut detector = agy();
+        let tp = detector.feed(
+            "\u{26a0} Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.\r\nError ID: 0000cccc-0000-4000-8000-00000000000c-11\r\n"
+                .as_bytes(),
+        );
+        assert!(tp.0.notice && tp.0.agy_third_party);
         // agy's older notices still count at once... after their id window.
         let mut detector = agy();
         assert!(!agy_feed(&mut detector, b"Quota exhausted\r\n"));

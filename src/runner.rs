@@ -288,6 +288,15 @@ pub fn run(
     let mut next_sync = 0;
     let mut syncing: Option<std::thread::JoinHandle<bool>> = None;
     let mut auth_restarts = 0;
+    let mut next_agy_prompt: Option<(String, String)> = None;
+    let herdr_terminal = (auto && !pass)
+        .then(|| {
+            std::env::var("HC_TERMINAL_ID")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let mut herdr_synced: Option<String> = None;
     let wake_seed = RandomState::new().hash_one(std::process::id());
     // A follower learns of a rotation from the owner, a moment after the old
     // token stopped working: give it this long to arrive before deciding
@@ -311,6 +320,11 @@ pub fn run(
         // the login error that ended the previous one; hold its login errors
         // until the transcript shows which ones are live.
         let resumed = switches > 0;
+        let mut pending_agy_prompt = next_agy_prompt
+            .take()
+            .map(|(id, prompt)| PendingAgyPrompt::new(id, prompt));
+        let mut agy_prompt_sent = false;
+        let initial_prompt = !resumed && auto_args.as_ref().is_some_and(|a| a.initial_prompt);
         let mut quiet = Quiet::new(tracker.as_ref());
         let mut limits = crate::limits::Limits::new(tracker.as_ref()).with_owner_quota(follower);
         let mut cmd = store.command(provider, &view.path)?;
@@ -364,6 +378,7 @@ pub fn run(
             );
         }
         let mut limited = false;
+        let mut agy_third_party = false;
         let mut expired = false;
         let mut unsupported = false;
         let mut reported_none = false;
@@ -435,6 +450,9 @@ pub fn run(
                 // Refresh while the provider still owns its descriptors. A
                 // diagnostic can be followed immediately by provider exit.
                 let fresh = (screen_limit.any() && !limited)
+                    || pending_agy_prompt
+                        .as_ref()
+                        .is_some_and(|pending| pending.presence_seen.is_none())
                     || terminal.as_ref().is_some_and(|t| {
                         (t.auth_expired && auth_seen.is_none())
                             || (t.model_unsupported && !unsupported)
@@ -445,7 +463,41 @@ pub fn run(
                     tracker.observe(child.0.id())
                 };
                 hiccups.note("tracking the conversation", observed);
+                if let Some(term_id) = &herdr_terminal
+                    && let Some(live_id) = tracker.live_id(child.0.id())
+                    && herdr_synced.as_deref() != Some(live_id)
+                {
+                    let id_owned = live_id.to_owned();
+                    sync_herdr_session(term_id.clone(), supervisor, provider, id_owned.clone());
+                    herdr_synced = Some(id_owned);
+                }
             }
+            if let (Some(pending), Some(tracker), Some(terminal)) =
+                (&mut pending_agy_prompt, &tracker, &mut terminal)
+            {
+                if terminal.input_activity().last_forwarded.is_some()
+                    || pending.armed_at.elapsed() >= AGY_PROMPT_TIMEOUT
+                {
+                    pending_agy_prompt = None;
+                } else if tracker.agy_presence_held(child.0.id(), &pending.id) {
+                    let seen = *pending.presence_seen.get_or_insert_with(Instant::now);
+                    if seen.elapsed() >= AGY_PROMPT_SETTLE {
+                        let prompt = pending.prompt.clone();
+                        pending_agy_prompt = None;
+                        if hiccups
+                            .note(
+                                "injecting agy resume prompt",
+                                terminal.write_prompt(&prompt),
+                            )
+                            .is_some()
+                        {
+                            agy_prompt_sent = true;
+                        }
+                    }
+                }
+            }
+            let expecting_work = initial_prompt || pending_agy_prompt.is_some() || agy_prompt_sent;
+            agy_third_party |= screen_limit.agy_third_party;
             if !limited {
                 limited = limit_seen(
                     store,
@@ -457,6 +509,7 @@ pub fn run(
                     Moment {
                         exited: None,
                         launched: launched.as_deref(),
+                        expecting_work,
                     },
                 );
             }
@@ -550,7 +603,15 @@ pub fn run(
                     if rejected_as.is_none() || (rejected_as == Some(true) && !limit) {
                         rejected.reject(store, &account, limit)?;
                         if limit {
-                            usage::mark_limited(store, &account)?;
+                            if provider == Provider::Agy && agy_third_party {
+                                usage::mark_agy_family_limited(
+                                    store,
+                                    &account,
+                                    crate::agy::Family::ThirdParty,
+                                )?;
+                            } else {
+                                usage::mark_limited(store, &account)?;
+                            }
                         }
                         rejected_as = Some(limit);
                     }
@@ -570,6 +631,9 @@ pub fn run(
                                 .and_then(|t| t.transcript())
                                 .and_then(|p| crate::agy::transcript_model(&p)),
                         );
+                        if agy_third_party {
+                            models.set_agy_family(crate::agy::Family::ThirdParty);
+                        }
                     }
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
@@ -653,6 +717,7 @@ pub fn run(
         hiccups.running = false;
         if let Some(terminal) = &mut terminal {
             let screen_limit = terminal.child_exit_signals()?;
+            agy_third_party |= screen_limit.agy_third_party;
             // Refresh only for Claude limit detection or unresolved held errors.
             let needs_transcript = (!limited && provider == Provider::Claude)
                 || (terminal.quiet_auth
@@ -662,6 +727,8 @@ pub fn run(
                 tracker.transcript_now();
             }
             if !limited {
+                let expecting_work =
+                    initial_prompt || pending_agy_prompt.is_some() || agy_prompt_sent;
                 limited = limit_seen(
                     store,
                     &account,
@@ -672,6 +739,7 @@ pub fn run(
                     Moment {
                         exited: Some(!status.success()),
                         launched: launched.as_deref(),
+                        expecting_work,
                     },
                 );
             }
@@ -729,9 +797,12 @@ pub fn run(
             if pass && (status.success() || !terminal.as_ref().is_some_and(Terminal::may_rerun)) {
                 return Ok(status.code().unwrap_or(1));
             }
-            let resume_args = match prepared_resume.take() {
-                _ if pass => first_args.clone(),
-                Some(args) => args,
+            let resume = match prepared_resume.take() {
+                _ if pass => PreparedResume {
+                    args: first_args.clone(),
+                    agy_prompt: None,
+                },
+                Some(prepared) => prepared,
                 None => prepare_resume(
                     store,
                     provider,
@@ -747,7 +818,8 @@ pub fn run(
             patiently("handing over the new token", || view.sync(store, &account))?;
             omit_one_shot(auto_args.as_ref().unwrap(), &mut terminal)?;
             switch_slot(store, &mut gate, &mut terminal)?;
-            launch_args = resume_args;
+            launch_args = resume.args;
+            next_agy_prompt = resume.agy_prompt;
             switches += 1;
             restarts.record();
             auth_restarts += 1;
@@ -780,7 +852,16 @@ pub fn run(
                 if recorded.is_some() {
                     rejected_as = Some(limit);
                     if limit {
-                        hiccups.note("recording the limit", usage::mark_limited(store, &account));
+                        let mark = if provider == Provider::Agy && agy_third_party {
+                            usage::mark_agy_family_limited(
+                                store,
+                                &account,
+                                crate::agy::Family::ThirdParty,
+                            )
+                        } else {
+                            usage::mark_limited(store, &account)
+                        };
+                        hiccups.note("recording the limit", mark);
                     }
                 }
             }
@@ -811,6 +892,9 @@ pub fn run(
                                 .and_then(|t| t.transcript())
                                 .and_then(|p| crate::agy::transcript_model(&p)),
                         );
+                        if agy_third_party {
+                            models.set_agy_family(crate::agy::Family::ThirdParty);
+                        }
                     }
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
@@ -864,10 +948,13 @@ pub fn run(
             models.report_none();
             return Ok(status.code().filter(|code| *code != 0).unwrap_or(1));
         }
-        let resume_args = match prepared_resume {
+        let resume = match prepared_resume {
             // The same call, with the same input, on the next account.
-            _ if pass => first_args.clone(),
-            Some(args) => args,
+            _ if pass => PreparedResume {
+                args: first_args.clone(),
+                agy_prompt: None,
+            },
+            Some(prepared) => prepared,
             None => prepare_resume(
                 store,
                 provider,
@@ -891,7 +978,15 @@ pub fn run(
                     let decided = (|| -> Result<Option<Account>> {
                         if rejected_as.is_none() {
                             rejected.reject(store, &account, true)?;
-                            usage::mark_limited(store, &account)?;
+                            if provider == Provider::Agy && agy_third_party {
+                                usage::mark_agy_family_limited(
+                                    store,
+                                    &account,
+                                    crate::agy::Family::ThirdParty,
+                                )?;
+                            } else {
+                                usage::mark_limited(store, &account)?;
+                            }
                             rejected_as = Some(true);
                         }
                         if target.is_none() {
@@ -912,6 +1007,9 @@ pub fn run(
                                     .and_then(|t| t.transcript())
                                     .and_then(|p| crate::agy::transcript_model(&p)),
                             );
+                            if agy_third_party {
+                                models.set_agy_family(crate::agy::Family::ThirdParty);
+                            }
                         }
                         let (entries, settings) = observations(store, provider)?;
                         wake.schedule(&entries, rejected.next_lapse(now()), now());
@@ -1058,7 +1156,8 @@ pub fn run(
         })?;
         hiccups.note("recording the session's view", lease.view(&view.path));
         omit_one_shot(auto_args.as_ref().unwrap(), &mut terminal)?;
-        launch_args = resume_args;
+        launch_args = resume.args;
+        next_agy_prompt = resume.agy_prompt;
         switches += 1;
         restarts.record();
     }
@@ -1166,6 +1265,7 @@ impl Hiccups {
 struct Moment<'a> {
     exited: Option<bool>,
     launched: Option<&'a [u8]>,
+    expecting_work: bool,
 }
 /// Claude usually confirms limits in its transcript. Its active limit menu
 /// and compaction failure can also be corroborated by the account's quota.
@@ -1215,7 +1315,13 @@ fn limit_seen(
                 .and_then(crate::session::Tracker::transcript)
                 .is_some_and(|path| crate::agy::user_turn_since(&path, launched))
         };
-        return limits.check_agy(screen.notice, failed, turned, progressed);
+        return limits.check_agy(
+            screen.notice,
+            failed,
+            moment.expecting_work,
+            turned,
+            progressed,
+        );
     }
     // A notice counts once a fresh quota read confirms it.
     let gate = |limits: &mut crate::limits::Limits, rotated: bool| {
@@ -2225,14 +2331,46 @@ impl Restarts {
     }
 }
 
+/// How long after `presence/<id>.lock` appears to let agy finish redrawing its
+/// resumed conversation before injecting the switch resume prompt over the PTY.
+const AGY_PROMPT_SETTLE: Duration = Duration::from_millis(750);
+/// Give up injecting the switch resume prompt if agy never locks the expected
+/// conversation (e.g. failed startup or user closed it).
+const AGY_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PreparedResume {
+    args: Vec<String>,
+    /// For `agy`, `(conversation_id, resume_prompt)` to inject over the PTY
+    /// once `presence/<id>.lock` proves the conversation loaded.
+    agy_prompt: Option<(String, String)>,
+}
+
+struct PendingAgyPrompt {
+    id: String,
+    prompt: String,
+    armed_at: Instant,
+    presence_seen: Option<Instant>,
+}
+
+impl PendingAgyPrompt {
+    fn new(id: String, prompt: String) -> Self {
+        Self {
+            id,
+            prompt,
+            armed_at: Instant::now(),
+            presence_seen: None,
+        }
+    }
+}
+
 fn prepare_live_resume(
     store: &Store,
     provider: Provider,
     args: &crate::session::AutoArgs,
     tracker: &mut crate::session::Tracker,
     pid: u32,
-) -> Result<Vec<String>> {
-    if provider == Provider::Codex {
+) -> Result<PreparedResume> {
+    if matches!(provider, Provider::Codex | Provider::Agy) {
         tracker.observe_now(pid)?;
     }
     prepare_resume(store, provider, args, tracker)
@@ -2245,7 +2383,7 @@ fn prepare_resume(
     provider: Provider,
     args: &crate::session::AutoArgs,
     tracker: &crate::session::Tracker,
-) -> Result<Vec<String>> {
+) -> Result<PreparedResume> {
     let prompt = {
         let _lock = store.lock()?;
         store
@@ -2256,7 +2394,119 @@ fn prepare_resume(
             .unwrap_or_default()
             .resume_prompt
     };
-    args.resume(provider, tracker.id()?, prompt.as_deref())
+    let id = tracker.id()?.to_owned();
+    let argv = args.resume(provider, &id, prompt.as_deref())?;
+    let agy_prompt = if provider == Provider::Agy {
+        prompt.filter(|p| !p.is_empty()).map(|p| (id, p))
+    } else {
+        None
+    };
+    Ok(PreparedResume {
+        args: argv,
+        agy_prompt,
+    })
+}
+
+/// Replace an outdated session/conversation UUID inside a `herdr` `agent.resume`
+/// label command string without disturbing surrounding flags or quoting.
+/// Returns `Some(updated)` only when an existing different valid UUID was found.
+fn rewrite_resume_session(resume: &str, provider: Provider, new_id: &str) -> Option<String> {
+    if !crate::session::valid_id(new_id) {
+        return None;
+    }
+    let flags: &[&str] = match provider {
+        Provider::Agy => &["--conversation", "--resume", "-r"],
+        Provider::Claude => &["--resume", "-r", "--session-id"],
+        Provider::Codex => &["resume"],
+    };
+    let bytes = resume.as_bytes();
+    for flag in flags {
+        let mut search = 0;
+        while let Some(rel) = resume[search..].find(flag) {
+            let start = search + rel;
+            let after_flag = start + flag.len();
+            let boundary_before = start == 0 || bytes[start - 1].is_ascii_whitespace();
+            if boundary_before && after_flag < bytes.len() {
+                let sep = bytes[after_flag];
+                if sep == b'=' || sep.is_ascii_whitespace() {
+                    let mut val_start = after_flag + 1;
+                    if sep.is_ascii_whitespace() {
+                        while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                            val_start += 1;
+                        }
+                    }
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && !matches!(bytes[val_end], b'\'' | b'"')
+                    {
+                        val_end += 1;
+                    }
+                    let existing = &resume[val_start..val_end];
+                    if crate::session::valid_id(existing) {
+                        if existing.eq_ignore_ascii_case(new_id) {
+                            return None;
+                        }
+                        let mut out = String::with_capacity(resume.len());
+                        out.push_str(&resume[..val_start]);
+                        out.push_str(new_id);
+                        out.push_str(&resume[val_end..]);
+                        return Some(out);
+                    }
+                }
+            }
+            search = after_flag;
+        }
+    }
+    None
+}
+
+/// Best-effort background sync of `herdr-core` `agent.session` (and
+/// `agent.resume` when present) for the terminal directly owning this `aswap`
+/// supervisor. Runs off the PTY thread and verifies terminal ownership via
+/// `hc get <id> --json` so nested subshells/subagents can never hijack labels.
+fn sync_herdr_session(term_id: String, supervisor_pid: u32, provider: Provider, live_id: String) {
+    std::thread::spawn(move || {
+        let Ok(out) = std::process::Command::new("hc")
+            .args(["get", &term_id, "--json"])
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let Ok(info) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return;
+        };
+        let pid_u64 = u64::from(supervisor_pid);
+        let owns_terminal = info.get("pid").and_then(serde_json::Value::as_u64) == Some(pid_u64)
+            || info
+                .pointer("/foreground/pid")
+                .and_then(serde_json::Value::as_u64)
+                == Some(pid_u64);
+        if !owns_terminal {
+            return;
+        }
+        let labels = info.get("labels");
+        let current_session = labels
+            .and_then(|l| l.get("agent.session"))
+            .and_then(serde_json::Value::as_str);
+        let needs_session = current_session != Some(live_id.as_str());
+        let new_resume = labels
+            .and_then(|l| l.get("agent.resume"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|r| rewrite_resume_session(r, provider, &live_id));
+        if !needs_session && new_resume.is_none() {
+            return;
+        }
+        let mut cmd = std::process::Command::new("hc");
+        cmd.args(["label", &term_id, &format!("agent.session={live_id}")]);
+        if let Some(resume) = new_resume {
+            cmd.arg(format!("agent.resume={resume}"));
+        }
+        let _ = cmd.output();
+    });
 }
 
 /// Poll the refresh owner on a helper thread; true unless the poll failed
@@ -3351,9 +3601,46 @@ mod screen_gate_tests {
                 Moment {
                     exited: None,
                     launched: None,
+                    expecting_work: false,
                 },
             ));
         }
+    }
+
+    #[test]
+    fn rewrite_resume_session_updates_agy_claude_and_codex_ids() {
+        let old = "10e970aa-ffe6-4301-8eb0-f0590a1bb6ec";
+        let fresh = "31970350-f2a9-4cd4-abe3-46b9ad2afc9b";
+        let agy_cmd = format!(
+            "/home/wolf/.nix-profile/bin/aswap run agy --auto -- --mode auto --conversation {old}"
+        );
+        assert_eq!(
+            rewrite_resume_session(&agy_cmd, Provider::Agy, fresh).as_deref(),
+            Some(
+                "/home/wolf/.nix-profile/bin/aswap run agy --auto -- --mode auto --conversation 31970350-f2a9-4cd4-abe3-46b9ad2afc9b"
+            )
+        );
+        // Same ID is a no-op.
+        assert_eq!(rewrite_resume_session(&agy_cmd, Provider::Agy, old), None);
+        // Inline `--conversation=<id>` also works.
+        let inline = format!("aswap run agy --auto -- --conversation={old} --mode auto");
+        assert_eq!(
+            rewrite_resume_session(&inline, Provider::Agy, fresh).as_deref(),
+            Some(
+                "aswap run agy --auto -- --conversation=31970350-f2a9-4cd4-abe3-46b9ad2afc9b --mode auto"
+            )
+        );
+        // Claude `--resume` and Codex `resume`.
+        let claude = format!("aswap run claude --auto -- --resume {old}");
+        assert_eq!(
+            rewrite_resume_session(&claude, Provider::Claude, fresh).as_deref(),
+            Some("aswap run claude --auto -- --resume 31970350-f2a9-4cd4-abe3-46b9ad2afc9b")
+        );
+        let codex = format!("aswap run codex --auto -- resume {old}");
+        assert_eq!(
+            rewrite_resume_session(&codex, Provider::Codex, fresh).as_deref(),
+            Some("aswap run codex --auto -- resume 31970350-f2a9-4cd4-abe3-46b9ad2afc9b")
+        );
     }
 }
 

@@ -157,6 +157,9 @@ pub fn for_family(cache: &mut crate::usage::Cached, family: Family) {
         .usage
         .windows
         .retain(|w| bucket_family(&w.name).is_none_or(|f| f == family));
+    cache
+        .unverified_limits
+        .retain(|u| bucket_family(&u.window().name).is_none_or(|f| f == family));
 }
 
 pub fn current_home() -> Result<PathBuf> {
@@ -1139,14 +1142,17 @@ pub(crate) fn check_view_settings(view: &Path) -> Result<()> {
 }
 
 /// agy's quota notices, as normalize() leaves them (lowercase, trimmed).
-/// Antigravity CLI 1.5 draws its personal-plan limit as a warning row,
-/// "⚠ Individual quota reached. Please upgrade your subscription ...
-/// Resets in 1h23m45s.", followed by an "Error ID: ..." row; only that
-/// marked form counts, so prose quoting the sentence never does.
+/// Antigravity CLI 1.5 draws its personal-plan and third-party limits as a
+/// warning row, "⚠ Individual quota reached. ..." or "⚠ Third-party quota
+/// reached. ...", followed by an "Error ID: ..." row; only that marked form
+/// counts, so prose quoting the sentence never does.
 pub fn limit_notice(line: &str) -> bool {
     line.strip_prefix('\u{26a0}')
         .map(|rest| rest.trim_start_matches('\u{fe0f}').trim_start())
-        .is_some_and(|rest| rest.starts_with("individual quota reached"))
+        .is_some_and(|rest| {
+            rest.starts_with("individual quota reached")
+                || rest.starts_with("third-party quota reached")
+        })
         || line
             .strip_prefix("model ")
             .is_some_and(|rest| rest.contains(" is out of quota until "))
@@ -1157,6 +1163,15 @@ pub fn limit_notice(line: &str) -> bool {
         || line
             .strip_prefix("error:")
             .is_some_and(|rest| rest.contains("resource_exhausted"))
+}
+
+/// Whether a normalized agy screen row is specifically a third-party quota
+/// notice (`⚠ Third-party quota reached...`), which proves the session needs
+/// an account with `3p-*` headroom even if its primary model is Gemini.
+pub fn third_party_limit_notice(line: &str) -> bool {
+    line.strip_prefix('\u{26a0}')
+        .map(|rest| rest.trim_start_matches('\u{fe0f}').trim_start())
+        .is_some_and(|rest| rest.starts_with("third-party quota reached"))
 }
 
 /// The id on the "Error ID: <id>" row agy draws under an error notice (as
@@ -2300,9 +2315,17 @@ esac
             "\u{26a0} individual quota reached. please upgrade your subscription to increase your limits. resets in 1h23m53s.",
             "\u{26a0} individual quota reached. please upgrade your subscription to increase your",
             "\u{26a0}\u{fe0f} individual quota reached.",
+            "\u{26a0} third-party quota reached. please switch to gemini models or upgrade your subscription to increase your limits.",
+            "\u{26a0}\u{fe0f} third-party quota reached.",
         ] {
             assert!(limit_notice(notice), "{notice}");
         }
+        assert!(third_party_limit_notice(
+            "\u{26a0} third-party quota reached. please switch to gemini models"
+        ));
+        assert!(!third_party_limit_notice(
+            "\u{26a0} individual quota reached. please upgrade"
+        ));
         for prose in [
             "the model is out of quota until tomorrow, they said",
             "what does resource_exhausted mean?",
@@ -2310,9 +2333,11 @@ esac
             // Quoted by an agent message, or wrapped onto a row of its own.
             "> <hc from=\"tB2\">tB2 hit an error: individual quota reached. please upgrade",
             "individual quota reached. please upgrade your subscription to increase your",
+            "third-party quota reached. please switch to gemini models",
             "tC3 is out again: its neon quota is reached, resetting in about 1h24m",
         ] {
             assert!(!limit_notice(prose), "{prose}");
+            assert!(!third_party_limit_notice(prose), "{prose}");
         }
     }
 
