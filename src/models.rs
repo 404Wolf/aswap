@@ -431,9 +431,20 @@ mod tests {
     /// Live recovery after a quota notice: which account `choose` moves to.
     fn agy_recovery(args: &[&str], entries: Vec<(Account, Cached)>) -> Option<String> {
         let t = tempfile::tempdir().unwrap();
+        agy_recovery_in(t.path(), args, entries)
+    }
+    fn agy_recovery_in(
+        home: &Path,
+        args: &[&str],
+        entries: Vec<(Account, Cached)>,
+    ) -> Option<String> {
+        let t = tempfile::tempdir().unwrap();
         let store = Store::open(t.path().join("store")).unwrap();
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let mut gate = Gate::new(Provider::Agy, &args).unwrap();
+        let mut gate = Gate {
+            agy_family: crate::agy::launch_family(&args, home),
+            ..Gate::default()
+        };
         let entries = gate.filter(&store, "current", entries);
         let settings = store::Auto::default();
         usage::choose("current", &entries, &settings, AGY_AT + 5, true, None)
@@ -541,6 +552,17 @@ mod tests {
             pool[2] = agy_entry("third-party-room", 95.0, 100.0);
             assert_eq!(agy_recovery(args, pool), None, "{args:?}");
         }
+    }
+    #[test]
+    fn a_missing_model_flag_uses_agy_settings_json_model_family() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("antigravity-cli").join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"model":"Gemini Neon (High)"}"#).unwrap();
+        assert_eq!(
+            agy_recovery_in(home.path(), &[], agy_pool()).as_deref(),
+            Some("gemini-room")
+        );
     }
     #[test]
     fn profile_overlay_preserves_base_and_overrides_nested_values() {

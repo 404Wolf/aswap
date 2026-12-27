@@ -299,7 +299,7 @@ pub enum UnverifiedLimit {
     Legacy(Window),
 }
 impl UnverifiedLimit {
-    fn window(&self) -> &Window {
+    pub(crate) fn window(&self) -> &Window {
         match self {
             Self::Observed { window, .. } | Self::Legacy(window) => window,
         }
@@ -1930,6 +1930,50 @@ pub fn mark_limited(store: &Store, account: &Account) -> Result<()> {
     store::json_write(&path, &entry)
 }
 
+/// Mark only one `agy` quota family (`gemini-*` or `3p-*`) as exhausted in the
+/// shared cache without poisoning the other family or overwriting the weekly
+/// bucket when a shorter window exists. Resets `next_poll_at = 0` so the next
+/// `observations()` call fetches authoritative server percentages and resets.
+pub fn mark_agy_family_limited(
+    store: &Store,
+    account: &Account,
+    family: crate::agy::Family,
+) -> Result<()> {
+    let _lock = store.lock()?;
+    let path = store
+        .profile(account.provider, &account.label)?
+        .join("usage-cache.json");
+    let mut entry: Cached = if path.exists() {
+        store::json_read(&path)?
+    } else {
+        Cached::default()
+    };
+    let target = entry
+        .usage
+        .windows
+        .iter_mut()
+        .filter(|w| crate::agy::bucket_family(&w.name) == Some(family))
+        .min_by_key(|w| w.duration_minutes.unwrap_or(u64::MAX));
+    if let Some(window) = target {
+        window.used_percent = 100.0;
+    } else {
+        let name = match family {
+            crate::agy::Family::Gemini => "gemini-5h",
+            crate::agy::Family::ThirdParty => "3p-5h",
+        };
+        entry.usage.windows.push(Window {
+            name: name.into(),
+            used_percent: 100.0,
+            resets_at: None,
+            duration_minutes: Some(300),
+            codex_slot: None,
+        });
+    }
+    entry.last_attempt = now();
+    entry.next_poll_at = 0;
+    store::json_write(&path, &entry)
+}
+
 /// After `aswap reauth`: the account's usage errors and backoff are gone,
 /// so its next read uses the new login; a provider's Retry-After still
 /// holds. A login of another account drops the old account's reading too.
@@ -2507,6 +2551,99 @@ mod merge_tests {
         // Without that, a failure backs off as usual.
         let backed = merged(&stale, stale.clone(), Err(Failure::http(401, 0)), at, TTL);
         assert!(backed.next_poll_at > at);
+    }
+
+    #[test]
+    fn mark_agy_family_limited_marks_short_window_only_preserves_weekly_and_other_family_and_triggers_repoll()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let account = Account {
+            provider: Provider::Agy,
+            label: "personal".into(),
+        };
+        let profile = store.profile(Provider::Agy, "personal").unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        let at = now();
+        let initial = Cached {
+            usage: Usage {
+                windows: vec![
+                    Window {
+                        name: "gemini-weekly".into(),
+                        used_percent: 23.0,
+                        resets_at: Some(at + 6 * 86_400),
+                        duration_minutes: Some(10080),
+                        codex_slot: None,
+                    },
+                    Window {
+                        name: "gemini-5h".into(),
+                        used_percent: 85.0,
+                        resets_at: Some(at + 480),
+                        duration_minutes: Some(300),
+                        codex_slot: None,
+                    },
+                    Window {
+                        name: "3p-weekly".into(),
+                        used_percent: 0.0,
+                        resets_at: None,
+                        duration_minutes: Some(10080),
+                        codex_slot: None,
+                    },
+                    Window {
+                        name: "3p-5h".into(),
+                        used_percent: 0.0,
+                        resets_at: None,
+                        duration_minutes: Some(300),
+                        codex_slot: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            fetched_at: at,
+            fresh_until: Some(at + 900),
+            next_poll_at: at + 900,
+            last_attempt: at,
+            ..Default::default()
+        };
+        let path = profile.join("usage-cache.json");
+        store::json_write(&path, &initial).unwrap();
+
+        mark_agy_family_limited(&store, &account, crate::agy::Family::Gemini).unwrap();
+
+        let updated: Cached = store::json_read(&path).unwrap();
+        assert_eq!(updated.error, None);
+        assert_eq!(updated.next_poll_at, 0);
+        let win = |name: &str| {
+            updated
+                .usage
+                .windows
+                .iter()
+                .find(|w| w.name == name)
+                .unwrap()
+                .used_percent
+        };
+        assert_eq!(win("gemini-5h"), 100.0);
+        assert_eq!(win("gemini-weekly"), 23.0);
+        assert_eq!(win("3p-weekly"), 0.0);
+        assert_eq!(win("3p-5h"), 0.0);
+
+        let mut gemini_view = updated.clone();
+        crate::agy::for_family(&mut gemini_view, crate::agy::Family::Gemini);
+        assert_eq!(gemini_view.used(at + 1), Some(100.0));
+
+        let mut tp_view = updated;
+        crate::agy::for_family(&mut tp_view, crate::agy::Family::ThirdParty);
+        assert_eq!(tp_view.used(at + 1), Some(0.0));
+
+        // When the cache has no windows for that family yet, synthesize the 5h bucket.
+        store::json_write(&path, &Cached::default()).unwrap();
+        mark_agy_family_limited(&store, &account, crate::agy::Family::ThirdParty).unwrap();
+        let synth: Cached = store::json_read(&path).unwrap();
+        assert_eq!(synth.error, None);
+        assert_eq!(synth.next_poll_at, 0);
+        assert_eq!(synth.usage.windows.len(), 1);
+        assert_eq!(synth.usage.windows[0].name, "3p-5h");
+        assert_eq!(synth.usage.windows[0].used_percent, 100.0);
     }
 }
 #[cfg(test)]

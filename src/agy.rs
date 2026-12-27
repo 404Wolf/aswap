@@ -112,16 +112,30 @@ pub fn session_model(args: &[String]) -> Option<&str> {
     None
 }
 /// The model family an agy launch runs: its `--model`, else the model the
-/// conversation it resumes (`--conversation <id>`, under `home`) last ran.
-/// None when neither says (agy's own default applies).
+/// conversation it resumes (`--conversation <id>`, under `home`) last ran,
+/// else the default `"model"` in `home/antigravity-cli/settings.json`.
+/// None when none of those names a known family.
 pub fn launch_family(args: &[String], home: &Path) -> Option<Family> {
-    match session_model(args) {
-        Some(model) => model_family(model),
-        None => conversation_arg(args)
-            .filter(|id| conversation_id(id))
-            .and_then(|id| transcript_model(&transcript(home, id)))
-            .and_then(|model| model_family(&model)),
+    if let Some(model) = session_model(args) {
+        return model_family(model);
     }
+    if let Some(model) = conversation_arg(args)
+        .filter(|id| conversation_id(id))
+        .and_then(|id| transcript_model(&transcript(home, id)))
+    {
+        return model_family(&model);
+    }
+    settings_model(home).and_then(|model| model_family(&model))
+}
+/// The default `"model"` configured in `home/antigravity-cli/settings.json`
+/// (regular file only, no symlinks).
+fn settings_model(home: &Path) -> Option<String> {
+    let settings: Value = store::json_read(&home.join(APP).join("settings.json")).ok()?;
+    settings
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
 }
 /// The model an agy session last ran: the newest model step (source MODEL)
 /// that names one (it follows an in-session /model). None when the
@@ -157,6 +171,9 @@ pub fn for_family(cache: &mut crate::usage::Cached, family: Family) {
         .usage
         .windows
         .retain(|w| bucket_family(&w.name).is_none_or(|f| f == family));
+    cache
+        .unverified_limits
+        .retain(|u| bucket_family(&u.window().name).is_none_or(|f| f == family));
 }
 
 pub fn current_home() -> Result<PathBuf> {
@@ -2236,6 +2253,84 @@ esac
             None
         );
         assert_eq!(family(&["--conversation", "../../etc"]), None);
+    }
+
+    #[test]
+    fn a_launch_falls_back_to_settings_json_model_family() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join(APP).join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"model":"Gemini Neon (High)"}"#).unwrap();
+
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let family = |a: &[&str]| launch_family(&args(a), home.path());
+
+        // New launch without --model uses settings.json's configured model.
+        assert_eq!(family(&[]), Some(Family::Gemini));
+        // Explicit --model overrides settings.json.
+        assert_eq!(
+            family(&["--model", "claude-sonnet-4-6"]),
+            Some(Family::ThirdParty)
+        );
+        // Resumed conversation transcript overrides settings.json.
+        let id = "0d0d0d0d-1111-4222-8333-444455556666";
+        let path = transcript(home.path(), id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"claude-sonnet-4-6"}"#
+                .to_owned()
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(family(&["--conversation", id]), Some(Family::ThirdParty));
+        // Symlinked settings.json is ignored.
+        let target = home.path().join("other.json");
+        std::fs::write(&target, r#"{"model":"Gemini Neon (High)"}"#).unwrap();
+        std::fs::remove_file(&settings).unwrap();
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+        assert_eq!(family(&[]), None);
+    }
+
+    #[test]
+    fn for_family_filters_unverified_limits_by_family() {
+        let mut cache = crate::usage::Cached {
+            usage: crate::usage::Usage {
+                windows: vec![
+                    crate::usage::Window {
+                        name: "gemini-5h".into(),
+                        used_percent: 20.0,
+                        resets_at: Some(4_000_000_000),
+                        duration_minutes: Some(300),
+                        codex_slot: None,
+                    },
+                    crate::usage::Window {
+                        name: "3p-weekly".into(),
+                        used_percent: 100.0,
+                        resets_at: Some(4_000_000_000),
+                        duration_minutes: Some(10080),
+                        codex_slot: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            unverified_limits: vec![crate::usage::UnverifiedLimit::Observed {
+                window: crate::usage::Window {
+                    name: "3p-weekly".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(4_000_000_000),
+                    duration_minutes: Some(10080),
+                    codex_slot: None,
+                },
+                observed_at: 1_800_000_000,
+            }],
+            fetched_at: 1_800_000_000,
+            fresh_until: Some(1_800_000_900),
+            ..Default::default()
+        };
+        for_family(&mut cache, Family::Gemini);
+        assert!(cache.unverified_limits.is_empty());
+        assert_eq!(cache.used(1_800_000_010), Some(20.0));
     }
 
     /// A transcript that is not a regular file (a symlink, even to a real

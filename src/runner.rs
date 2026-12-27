@@ -547,13 +547,6 @@ pub fn run(
             {
                 let decided = (|| -> Result<Option<Account>> {
                     let limit = !expired && !unsupported;
-                    if rejected_as.is_none() || (rejected_as == Some(true) && !limit) {
-                        rejected.reject(store, &account, limit)?;
-                        if limit {
-                            usage::mark_limited(store, &account)?;
-                        }
-                        rejected_as = Some(limit);
-                    }
                     view.sync(store, &account)?;
                     // At a switch only: resume the model the session last ran.
                     models.follow(
@@ -570,6 +563,13 @@ pub fn run(
                                 .and_then(|t| t.transcript())
                                 .and_then(|p| crate::agy::transcript_model(&p)),
                         );
+                    }
+                    if rejected_as.is_none() || (rejected_as == Some(true) && !limit) {
+                        rejected.reject(store, &account, limit, models.agy_family())?;
+                        if limit {
+                            mark_provider_limit(store, &account, models.agy_family())?;
+                        }
+                        rejected_as = Some(limit);
                     }
                     let (entries, settings) = observations(store, provider)?;
                     wake.schedule(&entries, rejected.next_lapse(now()), now());
@@ -772,15 +772,26 @@ pub fn run(
         store::set_patience(PREPARE_PATIENCE);
         if did_limit {
             let limit = !expired && !unsupported;
+            if provider == Provider::Agy {
+                models.follow_agy(
+                    tracker
+                        .as_ref()
+                        .and_then(|t| t.transcript())
+                        .and_then(|p| crate::agy::transcript_model(&p)),
+                );
+            }
             if rejected_as.is_none() || (rejected_as == Some(true) && !limit) {
                 let recorded = hiccups.note(
                     "rejecting the account",
-                    rejected.reject(store, &account, limit),
+                    rejected.reject(store, &account, limit, models.agy_family()),
                 );
                 if recorded.is_some() {
                     rejected_as = Some(limit);
                     if limit {
-                        hiccups.note("recording the limit", usage::mark_limited(store, &account));
+                        hiccups.note(
+                            "recording the limit",
+                            mark_provider_limit(store, &account, models.agy_family()),
+                        );
                     }
                 }
             }
@@ -889,11 +900,6 @@ pub fn run(
                 }
                 if wake.due(now()) {
                     let decided = (|| -> Result<Option<Account>> {
-                        if rejected_as.is_none() {
-                            rejected.reject(store, &account, true)?;
-                            usage::mark_limited(store, &account)?;
-                            rejected_as = Some(true);
-                        }
                         if target.is_none() {
                             reset_step(store, provider);
                         }
@@ -912,6 +918,11 @@ pub fn run(
                                     .and_then(|t| t.transcript())
                                     .and_then(|p| crate::agy::transcript_model(&p)),
                             );
+                        }
+                        if rejected_as.is_none() {
+                            rejected.reject(store, &account, true, models.agy_family())?;
+                            mark_provider_limit(store, &account, models.agy_family())?;
+                            rejected_as = Some(true);
                         }
                         let (entries, settings) = observations(store, provider)?;
                         wake.schedule(&entries, rejected.next_lapse(now()), now());
@@ -2063,6 +2074,39 @@ impl Lapse {
         }
     }
 }
+fn mark_provider_limit(
+    store: &Store,
+    account: &Account,
+    agy_family: Option<crate::agy::Family>,
+) -> Result<()> {
+    if account.provider == Provider::Agy
+        && let Some(family) = agy_family
+    {
+        usage::mark_agy_family_limited(store, account, family)
+    } else {
+        usage::mark_limited(store, account)
+    }
+}
+
+/// The window reset time that should release a limit rejection early.
+/// Projects `agy` caches to the session's model family so an unrelated
+/// family's sooner reset never wakes a rejected account early, and prefers
+/// the exhausted window(s)'s own reset over non-exhausted windows' resets.
+fn rejection_reset(
+    cache: &usage::Cached,
+    agy_family: Option<crate::agy::Family>,
+    at: u64,
+) -> Option<u64> {
+    let mut projected = cache.clone();
+    if let Some(family) = agy_family {
+        crate::agy::for_family(&mut projected, family);
+    }
+    projected
+        .limit_block(at)
+        .flatten()
+        .or_else(|| projected.reset_times().filter(|reset| *reset > at).min())
+}
+
 impl Rejected {
     /// Consuming a verified reset is one recovery. If this new provider hits
     /// a limit too, begin a new, doubled hold even before the old hold ends.
@@ -2082,7 +2126,13 @@ impl Rejected {
     }
     /// Reject `account` (and its aliases and identity) for the run, or, for
     /// a `limit`, until the rejection lapses.
-    fn reject(&mut self, store: &Store, account: &Account, limit: bool) -> Result<()> {
+    fn reject(
+        &mut self,
+        store: &Store,
+        account: &Account,
+        limit: bool,
+        agy_family: Option<crate::agy::Family>,
+    ) -> Result<()> {
         let at = now();
         let mut keys = vec![account.label.clone()];
         let (identity, reset) = {
@@ -2102,7 +2152,13 @@ impl Rejected {
             };
             (
                 Self::key(store, account),
-                cache.reset_times().filter(|reset| *reset > at).min(),
+                rejection_reset(
+                    &cache,
+                    (account.provider == Provider::Agy)
+                        .then_some(agy_family)
+                        .flatten(),
+                    at,
+                ),
             )
         };
         let mark = |map: &mut std::collections::BTreeMap<String, Option<Lapse>>, key: String| {
@@ -2313,9 +2369,6 @@ pub fn observations(
 /// Auto changes the launcher's active account. Existing isolated runs retain
 /// their profile; explicit --activate-live swaps the default Claude login.
 pub fn tick(store: &Store, provider: Provider, activate_live: bool) -> Result<Option<String>> {
-    if provider == Provider::Agy {
-        return Ok(None);
-    }
     {
         let _lock = store.lock()?;
         if !store.load()?.auto.get(&provider).is_some_and(|s| s.enabled) {
@@ -2323,6 +2376,12 @@ pub fn tick(store: &Store, provider: Provider, activate_live: bool) -> Result<Op
         }
     }
     let (entries, _) = observations(store, provider)?;
+    // Agy selects per-launch by model family rather than mutating the global
+    // default account, but the monitor still refreshes due/post-reset usage
+    // caches above so launches see fresh quota readings.
+    if provider == Provider::Agy {
+        return Ok(None);
+    }
     let _lock = store.lock()?;
     let mut state = store.load()?;
     let settings = state.auto.get(&provider).cloned().unwrap_or_default();
@@ -2481,6 +2540,62 @@ mod rejection_tests {
                 "{ordinary:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejection_reset_ignores_other_agy_family_and_prefers_exhausted_window() {
+        let at = 1_800_000_000;
+        let w = |name: &str, used: f64, resets_at: u64, minutes: u64| usage::Window {
+            name: name.into(),
+            used_percent: used,
+            resets_at: Some(resets_at),
+            duration_minutes: Some(minutes),
+            codex_slot: None,
+        };
+        let split = usage::Cached {
+            usage: usage::Usage {
+                windows: vec![
+                    w("gemini-weekly", 66.0, at + 7200, 10080),
+                    w("gemini-5h", 100.0, at + 5400, 300),
+                    w("3p-5h", 13.0, at + 300, 300),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            rejection_reset(&split, Some(crate::agy::Family::Gemini), at),
+            Some(at + 5400)
+        );
+        let weekly_out = usage::Cached {
+            usage: usage::Usage {
+                windows: vec![
+                    w("gemini-weekly", 100.0, at + 7200, 10080),
+                    w("gemini-5h", 20.0, at + 300, 300),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            rejection_reset(&weekly_out, Some(crate::agy::Family::Gemini), at),
+            Some(at + 7200)
+        );
+        let stale = usage::Cached {
+            usage: usage::Usage {
+                windows: vec![
+                    w("gemini-weekly", 40.0, at + 86_400, 10080),
+                    w("gemini-5h", 95.0, at + 600, 300),
+                    w("3p-5h", 10.0, at + 60, 300),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            rejection_reset(&stale, Some(crate::agy::Family::Gemini), at),
+            Some(at + 600)
+        );
     }
 
     #[test]

@@ -1105,3 +1105,74 @@ fn busy_sync_child() {
     let saved: Value = store::json_read(&profile).unwrap();
     assert_eq!(saved["token"]["expiry"], "2099-06-01T00:00:00Z");
 }
+
+#[test]
+fn tick_refreshes_due_agy_usage_caches_without_changing_default() {
+    let (_, home, _t, _) = child("tick_refresh_child", "partial");
+    let reads = fs::read_to_string(home.parent().unwrap().join("usage-reads")).unwrap_or_default();
+    let seen: Vec<&str> = reads.lines().collect();
+    assert!(
+        seen.contains(&"one"),
+        "expected tick to refresh due agy account 'one', got {seen:?}"
+    );
+    assert!(
+        seen.contains(&"two"),
+        "expected tick to refresh due agy account 'two', got {seen:?}"
+    );
+}
+
+#[test]
+fn tick_refresh_child() {
+    if !is_child("tick_refresh_child") {
+        return;
+    }
+    let store = two_accounts();
+    let mut state = store.load().unwrap();
+    state.active.insert(Provider::Agy, "one".into());
+    state.auto.entry(Provider::Agy).or_default().enabled = true;
+    store.save(&state).unwrap();
+    let past = aswap::now().saturating_sub(60);
+    for label in ["one", "two"] {
+        let stale = aswap::usage::Cached {
+            usage: aswap::usage::Usage {
+                windows: vec![aswap::usage::Window {
+                    name: "gemini-weekly".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(past),
+                    duration_minutes: Some(10080),
+                    codex_slot: None,
+                }],
+                ..Default::default()
+            },
+            fetched_at: past.saturating_sub(300),
+            next_poll_at: past,
+            last_attempt: past.saturating_sub(300),
+            ..Default::default()
+        };
+        let profile = store.profile(Provider::Agy, label).unwrap();
+        store::json_write(&profile.join("usage-cache.json"), &stale).unwrap();
+    }
+    assert!(
+        aswap::runner::tick(&store, Provider::Agy, false)
+            .unwrap()
+            .is_none()
+    );
+    // Active default stays unchanged, while the due cache for 'two' now shows fresh 0% usage.
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .active
+            .get(&Provider::Agy)
+            .map(String::as_str),
+        Some("one")
+    );
+    let two_cache: aswap::usage::Cached = store::json_read(
+        &store
+            .profile(Provider::Agy, "two")
+            .unwrap()
+            .join("usage-cache.json"),
+    )
+    .unwrap();
+    assert_eq!(two_cache.used(aswap::now()), Some(0.0));
+}
